@@ -717,7 +717,7 @@ func (d *providerDesktop) project(thread string, b *desktopBinding, state M) {
 		for _, item := range turnMessages[i] {
 			present[S(item, "id")] = true
 			if S(item, "type") == "collabAgentToolCall" && S(item, "tool") == "spawnAgent" {
-				for _, child := range providerAnswerList(item["receiverThreadIds"]) {
+				for _, child := range codexAgentItemThreads(item) {
 					card := b.children[child]
 					if card == "" {
 						card = S(item, "id")
@@ -831,7 +831,7 @@ func (d *providerDesktop) project(thread string, b *desktopBinding, state M) {
 				if name == "" {
 					name = "Subagent"
 				}
-				entry := M{"id": card, "kind": "tool", "tool": "Agent", "title": name}
+				entry := M{"id": card, "kind": "tool", "tool": "Agent", "title": name, "codexAgentThreadIds": []string{child}}
 				if b.parent != "" {
 					entry["parent"] = b.parent
 				}
@@ -859,18 +859,23 @@ func (d *providerDesktop) project(thread string, b *desktopBinding, state M) {
 			}
 			d.p.addCodexItem(b.sid, item, completed, b.parent, d.p.store.addDesktopEntry)
 			if S(item, "type") == "collabAgentToolCall" && S(item, "tool") == "spawnAgent" {
-				for _, child := range providerAnswerList(item["receiverThreadIds"]) {
+				for _, child := range codexAgentItemThreads(item) {
 					go d.followChild(child, b.sid, entryID)
 				}
 			}
 			for child, raw := range providerMap(item["agentsStates"]) {
 				if card := b.children[child]; card != "" {
 					state := providerMap(raw)
-					patch := M{"status": providerStatus(S(state, "status"))}
+					patch := M{}
+					if status := S(state, "status"); status != "" {
+						patch["status"] = providerStatus(status)
+					}
 					if text := S(state, "message"); text != "" {
 						patch["progress"] = providerTruncate(text, 180)
 					}
-					d.p.store.Patch(b.sid, card, patch)
+					if len(patch) != 0 {
+						d.p.store.Patch(b.sid, card, patch)
+					}
 				}
 			}
 		}
@@ -911,13 +916,16 @@ func (d *providerDesktop) project(thread string, b *desktopBinding, state M) {
 	b.items = items
 	b.itemTurns = itemTurns
 	if b.parent != "" {
-		status := "done"
-		for _, turn := range turns {
-			if S(turn, "status") == "inProgress" {
-				status = "running"
-			}
+		status := codexAgentTurnStatus(turns)
+		runtime := S(providerMap(state["threadRuntimeStatus"]), "type")
+		if runtime == "active" {
+			status = "running"
+		} else if runtime == "idle" && status == "running" {
+			status = "unknown"
 		}
-		d.p.store.Patch(b.sid, b.parent, M{"status": status})
+		if status != "" {
+			d.p.store.Patch(b.sid, b.parent, M{"status": status})
+		}
 		return
 	}
 	pending := d.projectRequests(thread, b.sid, providerRows(state["requests"]))

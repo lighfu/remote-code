@@ -64,6 +64,15 @@ func (s *Store) claudeWorkflowSnapshot(sid string) (string, []M, bool) {
 		if id == "" || !(isClaudeWorkflowEntry(entry) || S(entry, "kind") == "user" && S(entry, "parent") == "") {
 			continue
 		}
+		if S(entry, "kind") == "user" && S(entry, "title") == "From PC" {
+			if text, events := splitClaudeTaskNotifications(S(entry, "text")); len(events) > 0 {
+				if text == "" {
+					continue
+				}
+				entry = snapshotMap(entry)
+				entry["text"] = text
+			}
+		}
 		projected := M{"id": id, "kind": S(entry, "kind"), "ts": N(entry, "ts")}
 		for _, field := range []string{"parent", "tool", "title", "status", "messageOrigin", "claudeTaskId", "claudeWorkflowRunId"} {
 			if value := S(entry, field); value != "" {
@@ -86,13 +95,16 @@ func (s *Store) claudeWorkflowSnapshot(sid string) (string, []M, bool) {
 				projected[field] = providerTruncate(value, limit)
 			}
 		}
-		for _, field := range []string{"streaming", "ok"} {
+		for _, field := range []string{"streaming", "ok", "claudeTaskResumed"} {
 			if value, ok := entry[field].(bool); ok {
 				projected[field] = value
 			}
 		}
 		if stamp := N(entry, "activityAt"); stamp > 0 {
 			projected["activityAt"] = stamp
+		}
+		if stamp := N(entry, "claudeTaskStatusAt"); stamp > 0 {
+			projected["claudeTaskStatusAt"] = stamp
 		}
 		if isClaudeWorkflowEntry(entry) {
 			workByID[id] = projected

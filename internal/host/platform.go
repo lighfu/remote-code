@@ -96,6 +96,14 @@ func platformPair(a *App, target string) string {
 	return "remotecode://pair?" + q.Encode()
 }
 
+func platformPairQR(a *App, target string) string {
+	link := platformPair(a, target)
+	if a.claudeMod != nil {
+		link += "#composerKey=" + a.claudeModKeys.ComposerKey
+	}
+	return link
+}
+
 func platformQR(value string) {
 	if !term.IsTerminal(int(os.Stdout.Fd())) {
 		return
@@ -149,7 +157,7 @@ func platformDisplay(a *App, args []string, target string) {
 		fmt.Printf("    Token: %s\n", a.Config.Token)
 	}
 	if !platformFlag(args, "--no-qr") {
-		platformQR(platformPair(a, target))
+		platformQR(platformPairQR(a, target))
 	}
 	if !platformFlag(args, "--no-qr") && !platformFlag(args, "--no-apk-qr") {
 		if info := platformAPK(a); info != nil {

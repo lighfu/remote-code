@@ -33,6 +33,43 @@ class DesktopInputQueueTest {
         assertFalse(queue.offer(move(0.25)))
     }
 
+    @Test fun stoppingGlideRemovesOnlyUnsentGlideAndKeepsManualInputInOrder() = runBlocking {
+        val queue = DesktopInputQueue()
+        fun move(x: Double, glide: Boolean) = DesktopCommand(
+            DesktopInput("moveBy", DesktopPoint(x, 0.0)), "A", 100, glide = glide,
+        ) {}
+        queue.offer(move(0.125, true))
+        queue.offer(move(0.25, true))
+        val inFlight = queue.next()!!
+        assertTrue(inFlight.glide)
+        assertEquals(0.375, inFlight.input.point!!.x, 0.0)
+
+        val manual = move(0.125, false)
+        val click = DesktopCommand(DesktopInput("cursorClick"), "A", 100) {}
+        val release = DesktopCommand(DesktopInput("cursorDragEnd", dragId = "drag"), "A", 100) {}
+        queue.offer(move(0.25, true))
+        queue.offer(manual)
+        queue.offer(move(0.25, true))
+        queue.offer(click)
+        queue.offer(move(-0.25, true))
+        queue.offer(release)
+
+        assertNotNull(queue.cancelPendingGlide())
+        assertNull(queue.cancelPendingGlide())
+        assertEquals(listOf(manual, click, release), List(3) { queue.next() })
+        assertFalse(queue.hasPending)
+        queue.close()
+    }
+
+    @Test fun multiDisplayMotionRetainsEachStepAcrossGaps() = runBlocking {
+        val queue = DesktopInputQueue(mergeRelativeMotion = false)
+        val move = DesktopCommand(DesktopInput("moveBy", DesktopPoint(0.06, 0.0)), "all", 100) {}
+        repeat(2) { queue.offer(move) }
+        assertEquals(move, queue.next())
+        assertEquals(move, queue.next())
+        queue.close()
+    }
+
     @Test fun wheelTicksBatchWithoutCrossingDirectionClicksOrLayouts() = runBlocking {
         val queue = DesktopInputQueue()
         var accepted = 0

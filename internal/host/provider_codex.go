@@ -138,7 +138,7 @@ func (p *nativeProvider) codexMessage(msg M) {
 				if title == "" {
 					title = "Subagent"
 				}
-				p.store.Add(parentSID, M{"id": card, "kind": "tool", "tool": "Agent", "title": title, "status": "running"})
+				p.store.Add(parentSID, M{"id": card, "kind": "tool", "tool": "Agent", "title": title, "status": "running", "codexAgentThreadIds": []string{external}})
 			}
 		}
 	}
@@ -162,13 +162,9 @@ func (p *nativeProvider) codexMessage(msg M) {
 		p.codexRequest(sid, msg)
 		return
 	}
-	if r != nil && parent == "" && strings.HasPrefix(method, "item/") && r.Turn() == "" {
-		if turn := S(params, "turnId"); turn != "" {
-			r.SetTurn(turn)
-			if p.store.codexPending(sid) == 0 {
-				p.store.Update(sid, M{"status": "running"}, false)
-			}
-		}
+	if r != nil && parent == "" && strings.HasPrefix(method, "item/") &&
+		r.inferCodexTurn(S(params, "turnId")) && p.store.codexPending(sid) == 0 {
+		p.store.Update(sid, M{"status": "running"}, false)
 	}
 	switch method {
 	case "turn/started":
@@ -185,8 +181,11 @@ func (p *nativeProvider) codexMessage(msg M) {
 		if parent != "" {
 			p.store.Patch(sid, parent, M{"status": providerStatus(S(turn, "status")), "progress": S(providerMap(turn["error"]), "message")})
 		} else {
+			var revision uint64
 			if r != nil {
-				if active, completed := r.Turn(), S(turn, "id"); active != "" && completed != "" && active != completed {
+				var applies bool
+				revision, applies = r.beginCodexTurnCompletion(S(turn, "id"))
+				if !applies {
 					return
 				}
 			}
@@ -198,7 +197,7 @@ func (p *nativeProvider) codexMessage(msg M) {
 			p.cancelPending(sid)
 			p.settle(sid, ok, text)
 			if r != nil {
-				r.SetTurn("")
+				r.finishCodexTurnCompletion(revision)
 			}
 		}
 	case "item/started", "item/completed":
@@ -478,6 +477,10 @@ func (p *nativeProvider) codexItem(sid string, item M, completed bool, parent st
 }
 
 func (p *nativeProvider) addCodexItem(sid string, item M, completed bool, parent string, add func(string, M) M) {
+	p.projectCodexItem(sid, item, completed, parent, add, true)
+}
+
+func (p *nativeProvider) projectCodexItem(sid string, item M, completed bool, parent string, add func(string, M) M, track bool) {
 	id := S(item, "id")
 	if id == "" {
 		return
@@ -532,7 +535,7 @@ func (p *nativeProvider) addCodexItem(sid string, item M, completed bool, parent
 		if strings.TrimSpace(content) != "" {
 			entry["text"] = content
 		} else if !p.hasEntry(sid, id) {
-			if completed {
+			if completed && track {
 				p.addCodexInlineQuestions(sid, item, parent)
 			}
 			return
@@ -559,20 +562,29 @@ func (p *nativeProvider) addCodexItem(sid string, item M, completed bool, parent
 			entry["detail"] = S(item, "prompt")
 			entry["text"] = S(item, "model")
 			entry["status"] = "running"
-			if ids, ok := item["receiverThreadIds"].([]any); ok {
-				for _, v := range ids {
-					if tid, ok := v.(string); ok {
-						r := p.session(sid)
-						if r != nil {
-							r.SetParent("child:"+tid, id)
-						}
-						p.mu.Lock()
-						p.byExternal[tid] = sid
-						p.mu.Unlock()
-						go p.loadCodexChild(sid, tid, id)
+			if ids := codexAgentItemThreads(item); len(ids) != 0 {
+				entry["codexAgentThreadIds"] = ids
+				if len(ids) == 1 {
+					state := providerMap(providerMap(item["agentsStates"])[ids[0]])
+					if agentStatus := S(state, "status"); agentStatus != "" {
+						entry["status"] = providerStatus(agentStatus)
+					}
+					if progress := S(state, "message"); progress != "" {
+						entry["progress"] = progress
+					}
+				}
+				if track {
+					for _, tid := range ids {
+						p.trackCodexChild(sid, tid, id)
 					}
 				}
 			}
+			if status == "error" {
+				entry["status"] = "error"
+			}
+		}
+		if !track {
+			break
 		}
 		for tid, value := range providerMap(item["agentsStates"]) {
 			r := p.session(sid)
@@ -582,41 +594,46 @@ func (p *nativeProvider) addCodexItem(sid string, item M, completed bool, parent
 			card := r.Parent("child:" + tid)
 			if card != "" {
 				state := providerMap(value)
-				patch := M{"status": providerStatus(S(state, "status"))}
+				patch := M{}
+				if status := S(state, "status"); status != "" {
+					patch["status"] = providerStatus(status)
+				}
 				if progress := S(state, "message"); progress != "" {
 					patch["progress"] = progress
 				}
-				p.store.Patch(sid, card, patch)
+				if len(patch) != 0 {
+					p.store.Patch(sid, card, patch)
+				}
 			}
 		}
 	case "subAgentActivity":
-		child := S(item, "threadId")
-		if child == "" {
-			child = S(item, "agentId")
-		}
-		if child == "" {
+		ids := codexAgentItemThreads(item)
+		if len(ids) == 0 {
 			return
 		}
+		child := ids[0]
 		card := "agent:" + child
-		r := p.session(sid)
-		if r != nil {
-			if v := r.Parent("child:" + child); v != "" {
-				card = v
+		if track {
+			if r := p.session(sid); r != nil {
+				if v := r.Parent("child:" + child); v != "" {
+					card = v
+				}
 			}
-			r.SetParent("child:"+child, card)
+			p.trackCodexChild(sid, child, card)
 		}
 		entry["id"] = card
 		entry["kind"] = "tool"
 		entry["tool"] = "Agent"
+		entry["codexAgentThreadIds"] = ids
 		entry["title"] = S(item, "agentNickname")
 		if S(entry, "title") == "" {
 			entry["title"] = "Subagent"
 		}
-		entry["status"] = providerStatus(S(item, "status"))
-		p.mu.Lock()
-		p.byExternal[child] = sid
-		p.mu.Unlock()
-		go p.loadCodexChild(sid, child, card)
+		state := S(item, "status")
+		if state == "" {
+			state = S(item, "kind")
+		}
+		entry["status"] = providerStatus(state)
 	case "contextCompaction":
 		if !completed {
 			return
@@ -724,12 +741,22 @@ func (p *nativeProvider) addCodexItem(sid string, item M, completed bool, parent
 		}
 	}
 	add(sid, entry)
-	if completed && (kind == "agentMessage" || kind == "plan") {
+	if track && completed && (kind == "agentMessage" || kind == "plan") {
 		p.addCodexInlineQuestions(sid, item, parent)
 	}
-	if completed && parent != "" && S(entry, "text") != "" {
+	if track && completed && parent != "" && S(entry, "text") != "" {
 		p.store.Patch(sid, parent, M{"progress": providerTruncate(S(entry, "text"), 180)})
 	}
+}
+
+func (p *nativeProvider) trackCodexChild(sid, thread, card string) {
+	if r := p.session(sid); r != nil {
+		r.SetParent("child:"+thread, card)
+	}
+	p.mu.Lock()
+	p.byExternal[thread] = sid
+	p.mu.Unlock()
+	go p.loadCodexChild(sid, thread, card)
 }
 func (p *nativeProvider) loadCodexChild(sid, thread, card string) {
 	if rec := p.store.Get(sid); rec != nil && B(rec.Info, "desktop") {

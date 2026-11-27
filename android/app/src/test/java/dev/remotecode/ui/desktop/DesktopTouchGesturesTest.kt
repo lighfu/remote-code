@@ -21,7 +21,7 @@ class DesktopTouchGesturesTest {
         gestures.move(finger(75, 50))
         assertEquals(listOf(DesktopInput("moveBy", DesktopPoint(0.125, 0.0))), inputs)
         gestures.move(finger(75, 25))
-        gestures.up(finger(75, 25), 100)
+        assertTrue(gestures.up(finger(75, 25), 100))
         gestures.advance(800)
         assertEquals(listOf("moveBy", "moveBy"), inputs.map { it.type })
         assertEquals(DesktopPoint(0.0, -0.25), inputs.last().point)
@@ -30,7 +30,7 @@ class DesktopTouchGesturesTest {
     @Test fun aSmallTouchpadMovementStartsBeforeTheFullTouchSlop() {
         gestures.down(finger(50, 50), 0)
         gestures.move(finger(53, 50), time = 50)
-        gestures.up(finger(53, 50), 80)
+        assertFalse(gestures.up(finger(53, 50), 80))
         gestures.advance(500)
         assertEquals("moveBy", inputs.single().type)
         assertEquals(0.015, inputs.single().point!!.x, 0.0001)
@@ -40,16 +40,34 @@ class DesktopTouchGesturesTest {
         val a = finger(11, 12)
         val b = finger(31, 14, 7)
         gestures.down(a, 10)
-        gestures.up(a, 50)
+        assertFalse(gestures.up(a, 50))
         gestures.advance(351)
         gestures.down(a, 400)
         gestures.secondDown(a, b, 420)
         gestures.move(b, a) // pointer index order can change
         gestures.move(finger(8, 12), finger(34, 14, 7)) // Both contacts remain within tap slop.
-        gestures.up(b, 510)
+        gestures.pointerUp(finger(8, 12), finger(34, 14, 7), 500)
+        assertFalse(gestures.up(b, 510))
         gestures.advance(850)
         assertEquals(listOf(DesktopInput("cursorClick"), DesktopInput("cursorRightClick")), inputs)
         assertTrue(transforms.isEmpty())
+    }
+
+    @Test fun aRemainingFingerCanMoveThePointerAfterPinchWithoutClickingOrGliding() {
+        val a = finger(10, 20)
+        val b = finger(90, 20, 1)
+        gestures.down(a, 0)
+        gestures.secondDown(a, b, 10)
+        gestures.move(finger(0, 20), finger(100, 20, 1), 30)
+        gestures.pointerUp(finger(0, 20), finger(100, 20, 1), 50)
+        gestures.move(finger(110, 20, 1), time = 70)
+        assertFalse(gestures.up(finger(110, 20, 1), 80))
+        gestures.advance(500)
+        assertEquals(1, transforms.size)
+        val move = inputs.single()
+        assertEquals("moveBy", move.type)
+        assertEquals(0.05, move.point!!.x, 0.000001)
+        assertEquals(0.0, move.point.y, 0.0)
     }
 
     @Test fun directTouchUsesTheLocationOfTheFirstFingerForTwoFingerTap() {
@@ -220,7 +238,7 @@ class DesktopTouchGesturesTest {
         assertEquals(-0.005, inputs[2].point!!.x, 0.0001)
         gestures.advance(1570)
         assertEquals(DesktopPoint(0.0, 0.0), inputs.last().point)
-        gestures.up(start, 1580)
+        assertFalse(gestures.up(start, 1580))
         assertEquals("cursorDragEnd", inputs.last().type)
         assertTrue(inputs.first().dragId.orEmpty().isNotEmpty())
         assertTrue(inputs.all { it.dragId == inputs.first().dragId })
@@ -262,7 +280,7 @@ class DesktopTouchGesturesTest {
         gestures.up(start, 700)
         gestures.down(start, 1000)
         gestures.move(finger(90, 55))
-        gestures.up(finger(110, 75), 1400)
+        assertFalse(gestures.up(finger(110, 75), 1400))
         assertEquals(listOf("rightClick", "drag"), inputs.map { it.type })
         assertEquals(DesktopPoint(0.55f.toDouble(), 0.75), inputs.last().end)
     }

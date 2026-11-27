@@ -19,6 +19,7 @@ internal data class FrameHeaders(
     val cursor: DesktopCursor,
     val captureMs: Long?,
     val frameAt: Long?,
+    val paused: Boolean = false,
 ) {
     companion object {
         fun read(headers: Headers): FrameHeaders {
@@ -39,7 +40,8 @@ internal data class FrameHeaders(
             }
             return FrameHeaders(layout, headers[prefix + "Capture"] ?: "gdi", headers["ETag"], cursor,
                 headers[prefix + "Frame-Ms"]?.toDoubleOrNull()?.takeIf { it.isFinite() && it >= 0 }?.toLong(),
-                headers[prefix + "Frame-At"]?.toLongOrNull()?.takeIf { it > 0 })
+                headers[prefix + "Frame-At"]?.toLongOrNull()?.takeIf { it > 0 },
+                paused = headers[prefix + "Paused"] == "1")
         }
     }
 
@@ -171,6 +173,9 @@ internal class DesktopFrameReader(
         } else if (baseETag != null) throw IOException("Unexpected desktop patch validator")
         val length = headers["Content-Length"]?.toLongOrNull() ?: throw IOException("Missing desktop frame length")
         if (length !in 0..limit) throw IOException("Invalid desktop frame length")
+        if (meta.paused && length != 0L) throw IOException("Paused desktop stream included an image")
+        if (previous?.headers?.paused == true && !meta.paused && (length == 0L || regions.isNotEmpty()))
+            throw IOException("Desktop stream resumed without a full image")
         val receivedAt = now()
         val bytes = when {
             length > 0 && headers["Content-Type"] == "image/$codec" -> ByteArray(length.toInt()).also { source.readFully(it) }

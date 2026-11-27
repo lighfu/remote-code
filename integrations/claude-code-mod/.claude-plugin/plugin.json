@@ -1,0 +1,5 @@
+{
+  "name": "remote-code-bridge",
+  "description": "Deliver prompts typed in Remote Code to the matching local Claude Code Desktop session.",
+  "version": "1.0.0"
+}

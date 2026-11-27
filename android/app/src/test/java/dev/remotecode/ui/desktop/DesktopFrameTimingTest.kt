@@ -1,5 +1,9 @@
 package dev.remotecode.ui.desktop
 
+import dev.remotecode.data.ApiException
+import dev.remotecode.data.DesktopStreamHttpError
+import java.io.InterruptedIOException
+import javax.net.ssl.SSLHandshakeException
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertFalse
@@ -29,13 +33,40 @@ class DesktopFrameTimingTest {
             assertFalse(retry.due(now - 1))
             assertTrue(retry.due(now))
         }
-        retry.connected()
+        retry.received(now)
+        retry.interrupted(now + 100)
+        now += 30_100
+        assertFalse(retry.due(now - 1))
+        assertTrue(retry.due(now))
+
+        retry.received(now)
+        now += 10_000
+        retry.received(now)
         retry.interrupted(now)
+        assertEquals(3000L, retry.pollBudgetMs(now))
+        assertFalse(retry.due(now + 999))
         assertTrue(retry.due(now + 1000))
         retry.unsupported()
         assertFalse(retry.due(now + 2_000_000))
+        assertNull(retry.pollBudgetMs(now))
         assertFalse(DesktopStreamRetry(false).due(now))
     }
+
+    @Test fun temporaryGatewayErrorsAndInterruptedBodiesRecoverWithoutRetryingAuthorizationErrors() {
+        for (status in listOf(408, 423, 429, 503, 520, 522, 524, 530)) {
+            assertTrue(temporaryDesktopFailure(ApiException("Temporary", status)))
+            assertTrue(temporaryDesktopFailure(DesktopStreamHttpError(status)))
+        }
+        for (status in listOf(401, 403, 404, 501, 526)) {
+            assertFalse(temporaryDesktopFailure(ApiException("Permanent", status)))
+            assertFalse(temporaryDesktopFailure(DesktopStreamHttpError(status)))
+        }
+        val interrupted = InterruptedIOException("Response body stopped")
+        assertTrue(temporaryDesktopFailure(interrupted))
+        assertTrue(temporaryDesktopFailure(ApiException("Connection failed").apply { initCause(interrupted) }))
+        assertFalse(temporaryDesktopFailure(SSLHandshakeException("Certificate rejected")))
+    }
+
     @Test fun captureAndTransferTimeArePartOfTheFpsBudget() {
         assertEquals(76L, nextFrameDelay(1000, 1024, 10))
         assertEquals(0L, nextFrameDelay(1000, 1100, 10))

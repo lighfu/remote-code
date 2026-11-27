@@ -190,6 +190,7 @@
     <string name="chat_context_sheet_012">"窗口外（仅在需要时加载）"</string>
     <string name="chat_context_sheet_014">" · 达到 %1$s 时自动压缩"</string>
     <string name="chat_context_sheet_015">"%1$s / %2$s Token"</string>
+    <string name="chat_context_used_tokens">"已使用 %1$s 个 Token"</string>
     <string name="chat_context_sheet_016">"压缩总结"</string>
     <string name="chat_context_sheet_017">"压缩失败"</string>
     <string name="chat_context_sheet_018">"总结中希望保留的内容（可选）"</string>

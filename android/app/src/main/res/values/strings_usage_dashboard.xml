@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="usage_dashboard_open">利用状況の詳細</string>
+    <string name="usage_dashboard_account">アカウント情報</string>
+    <string name="usage_dashboard_remaining_percent">%1$d%%</string>
+    <string name="usage_dashboard_change_amount">%1$+dpt</string>
+    <string name="usage_dashboard_change_increased">残量が%1$dポイント増えました</string>
+    <string name="usage_dashboard_change_decreased">残量が%1$dポイント減りました</string>
+    <string name="usage_dashboard_reset_pending">リセット待ち</string>
+    <string name="usage_dashboard_reset_unknown">リセット時刻不明</string>
+    <string name="usage_dashboard_sort">並び替え</string>
+    <string name="usage_dashboard_sort_remaining">残量が少ない順</string>
+    <string name="usage_dashboard_sort_reset">リセットが近い順</string>
+</resources>

@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="claude_history_other_sessions">Claude sessions on other devices</string>
+    <string name="claude_history_server_update">Update the connected Remote Code server to open the Claude session list.</string>
+</resources>

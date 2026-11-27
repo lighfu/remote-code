@@ -298,7 +298,10 @@ fun TerminalScreen(id: String, onBack: () -> Unit) {
                     "screen" -> applyScreen(m)
                     "info" -> {
                         val i = m["info"]?.let { runCatching { AppJson.decodeFromJsonElement(TerminalInfo.serializer(), it) }.getOrNull() }
-                        main.post { info = i }
+                        main.post {
+                            info = i
+                            if (i?.claudeSessionList == true && !i.alive) exited = i.exitCode ?: -1
+                        }
                     }
                     "exit" -> main.post { exited = m["code"]?.jsonPrimitive?.intOrNull ?: -1 }
                     "error" -> main.post { scope.launch { snackbar.showSnackbar(m["message"]?.jsonPrimitive?.contentOrNull ?: appString(R.string.screen_terminal_002)) } }
@@ -449,6 +452,24 @@ fun TerminalScreen(id: String, onBack: () -> Unit) {
                         contentPadding = PaddingValues(horizontal = 14.dp),
                         modifier = Modifier.height(36.dp),
                     ) { Text(k.label, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.labelLarge) }
+                }
+            }
+            if (info?.claudeSessionList == true && info?.alive == true && exited == null) {
+                Row(
+                    Modifier.fillMaxWidth().padding(start = 12.dp, end = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        stringResource(R.string.claude_session_terminal_hint),
+                        modifier = Modifier.weight(1f),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = scheme.onSurfaceVariant,
+                    )
+                    TextButton(
+                        enabled = connected && loaded && input.isEmpty(),
+                        onClick = { if (input.isEmpty()) input = "/list-agents" },
+                    ) { Text(stringResource(R.string.claude_session_terminal_fill_command)) }
                 }
             }
             Row(

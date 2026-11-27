@@ -70,22 +70,6 @@ import dev.remotecode.data.FsListing
 import dev.remotecode.ui.theme.Mono
 import kotlinx.coroutines.launch
 
-private fun crumbs(path: String): List<Pair<String, String>> {
-    if (path.isBlank()) return emptyList()
-    val win = path.length >= 2 && path[1] == ':'
-    val sep = if (win) "\\" else "/"
-    val parts = path.replace('/', '\\').split('\\').filter { it.isNotEmpty() }
-    val out = mutableListOf<Pair<String, String>>()
-    var acc = if (win) "" else "/"
-    parts.forEachIndexed { i, p ->
-        acc = if (win) (if (i == 0) "$p\\" else acc.trimEnd('\\') + "\\" + p) else acc.trimEnd('/') + "/" + p
-        out += p to acc
-    }
-    if (!win) out.add(0, "/" to "/")
-    @Suppress("UNUSED_VARIABLE") val unused = sep
-    return out
-}
-
 @Composable
 fun DirectoryPicker(start: String, onDismiss: () -> Unit, onPick: (String) -> Unit) {
     val repo = RemoteCodeApp.instance.repository
@@ -156,7 +140,7 @@ fun DirectoryPicker(start: String, onDismiss: () -> Unit, onPick: (String) -> Un
                 },
             ) { pad ->
                 Column(Modifier.padding(pad).fillMaxSize()) {
-                    val cs = crumbs(listing?.path.orEmpty())
+                    val cs = sessionFolderBreadcrumbs(listing?.path.orEmpty())
                     LazyRow(contentPadding = PaddingValues(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                         item {
                             TextButton(onClick = { path = "" }) { Text("PC") }
@@ -168,7 +152,10 @@ fun DirectoryPicker(start: String, onDismiss: () -> Unit, onPick: (String) -> Un
                             }
                         }
                     }
-                    val quick = (dirs?.favorites.orEmpty().map { it.name to it.path } + if (listing?.path.isNullOrEmpty()) dirs?.roots.orEmpty().map { it.name to it.path } else emptyList())
+                    val quick = dirs?.favorites.orEmpty().map { sessionFolderName(it.path, it.name) to it.path } +
+                        if (listing?.path.isNullOrEmpty()) {
+                            dirs?.roots.orEmpty().map { sessionFolderName(it.path, it.name) to it.path }
+                        } else emptyList()
                     if (quick.isNotEmpty()) {
                         LazyRow(contentPadding = PaddingValues(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             items(quick) { (name, p) ->
@@ -193,7 +180,7 @@ fun DirectoryPicker(start: String, onDismiss: () -> Unit, onPick: (String) -> Un
                         )
                     }
                     Box(Modifier.fillMaxSize()) {
-                        val shown = all.filter { filter.isBlank() || it.name.contains(filter, ignoreCase = true) }
+                        val shown = all.filter { filter.isBlank() || sessionFolderName(it.path, it.name).contains(filter, ignoreCase = true) }
                         LazyColumn(contentPadding = PaddingValues(bottom = 16.dp)) {
                             error?.let { item { Text(it, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(16.dp)) } }
                             items(shown, key = { it.path }) { d ->
@@ -212,7 +199,7 @@ fun DirectoryPicker(start: String, onDismiss: () -> Unit, onPick: (String) -> Un
                                             }
                                         }
                                     },
-                                ) { Text(d.name, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                                ) { Text(sessionFolderName(d.path, d.name), maxLines = 1, overflow = TextOverflow.Ellipsis) }
                             }
                             if (!loading && shown.isEmpty() && error == null) {
                                 item {

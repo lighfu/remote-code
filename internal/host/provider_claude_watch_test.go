@@ -2,11 +2,141 @@ package host
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 )
+
+func TestWatchedClaudeTimelineStreamsThinkingBeforeFinalBlock(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", home)
+	a := testApp(t)
+	p := NewProvider("claude", a.Store, a.DataDir).(*nativeProvider)
+	a.Providers["claude"] = p
+	external := NewID()
+	writeClaudeWorkflowFixture(t, filepath.Join(home, "projects", "example"), external+".jsonl",
+		"{\"type\":\"bridge-session\",\"bridgeSessionId\":\"cse-example\"}\n")
+	session := a.Store.Create(M{"provider": "claude", "externalId": external, "live": false, "watching": true, "status": "running"})
+	sid := S(session.Info, "id")
+	events, unsubscribe := a.Store.Subscribe()
+	defer unsubscribe()
+	type frame struct {
+		event   string
+		payload M
+	}
+	frames := make(chan frame, 8)
+	initialized := make(chan struct{}, 1)
+	var connects atomic.Int32
+	rt := providerRemoteTestTransport(func(req *http.Request) (*http.Response, error) {
+		if req.Method == http.MethodGet {
+			connects.Add(1)
+			reader, writer := io.Pipe()
+			go func() {
+				defer writer.Close()
+				for sequence := 1; ; sequence++ {
+					select {
+					case <-req.Context().Done():
+						return
+					case row := <-frames:
+						data, _ := json.Marshal(M{"source": "worker", "payload": row.payload})
+						if _, err := fmt.Fprintf(writer, "event: %s\nid: %d\ndata: %s\n\n", row.event, sequence, data); err != nil {
+							return
+						}
+					}
+				}
+			}()
+			return &http.Response{StatusCode: http.StatusOK, Body: reader}, nil
+		}
+		var body M
+		if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+			return nil, err
+		}
+		payload := providerMap(providerRows(body["events"])[0]["payload"])
+		if S(providerMap(payload["request"]), "subtype") != "initialize" {
+			t.Error("Opening a watched timeline must only initialize its existing bridge")
+		}
+		frames <- frame{"client_event", M{"type": "control_response", "response": M{
+			"subtype": "success", "request_id": S(payload, "request_id"), "response": M{}}}}
+		initialized <- struct{}{}
+		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+	})
+	p.claudeRemoteConnect = func(ctx context.Context, bridge string, receive func(M)) (*providerWire, error) {
+		if bridge != "cse-example" {
+			t.Errorf("Unexpected bridge %q", bridge)
+		}
+		return startRemoteProviderWire(ctx, &http.Client{Transport: rt}, "http://remote.test/events", bridge, testClaudeRemoteToken, receive)
+	}
+	for range 2 {
+		if response := testRequest(a, http.MethodGet, "/api/sessions/"+sid, ""); response.Code != http.StatusOK {
+			t.Fatalf("GET watched timeline returned %d", response.Code)
+		}
+	}
+	delta := func(text string) {
+		frames <- frame{"ephemeral_event", M{"type": "stream_event", "event": M{
+			"type": "content_block_delta", "index": 0, "delta": M{"type": "thinking_delta", "thinking": text}}}}
+	}
+	waitForThought := func(want string, streaming bool) M {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			entries := a.Store.Get(sid).Entries
+			if len(entries) == 1 && S(entries[0], "kind") == "thinking" && S(entries[0], "text") == want &&
+				B(entries[0], "streaming") == streaming {
+				return entries[0]
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Fatalf("Expected a single thinking row with text %q and streaming=%v, got %v", want, streaming, a.Store.Get(sid).Entries)
+		return nil
+	}
+	// The watcher joins a turn that started on PC before the app was opened.
+	select {
+	case <-initialized:
+	case <-time.After(8 * time.Second):
+		t.Fatal("Opening the watched timeline did not initialize the bridge")
+	}
+	delta("first")
+	partial := waitForThought("first", true)
+	delta(" and second")
+	waitForThought("first and second", true)
+	timeout := time.After(3 * time.Second)
+live:
+	for {
+		select {
+		case event := <-events:
+			if S(event, "type") == "delta" && S(event, "sessionId") == sid && S(event, "entryId") == S(partial, "id") &&
+				S(event, "field") == "text" && S(event, "text") == " and second" {
+				break live
+			}
+		case <-timeout:
+			t.Fatal("The stream update was not delivered before the final response")
+		}
+	}
+	frames <- frame{"client_event", M{"type": "assistant", "uuid": "block", "message": M{"id": "message", "content": []M{
+		{"type": "thinking", "thinking": "Beginning, first and second"},
+	}}}}
+	if final := waitForThought("Beginning, first and second", false); S(final, "id") != "message-0" {
+		t.Fatalf("Final thought still uses a provisional identity: %v", final)
+	}
+	runtime := p.session(sid)
+	if connects.Load() != 1 || runtime == nil || !runtime.Remote() {
+		t.Fatal("Timeline reads did not reuse the bridge connection")
+	}
+	a.Store.Add(sid, M{"kind": "tool", "id": "pc-tool", "status": "running"})
+	p.onExit(sid, runtime, "connection lost")
+	_ = runtime.Wire().close()
+	after := a.Store.Get(sid)
+	if !B(after.Info, "live") || !B(after.Info, "watching") || S(after.Info, "status") != "running" ||
+		len(after.Entries) != 2 || S(after.Entries[1], "status") != "running" {
+		t.Fatalf("Losing the view stream changed PC-owned activity: %v", after)
+	}
+}
 
 func TestClaudeWatcherFollowsPCAgentActivity(t *testing.T) {
 	store := providerTestStore(t)
@@ -186,5 +316,54 @@ func TestClaudeExitPlanModeAndPermissionSuggestions(t *testing.T) {
 	updates = providerRows(reply["updatedPermissions"])
 	if len(updates) != 1 || S(updates[0], "type") != "addRules" {
 		t.Fatalf("suggested rules were not forwarded: %v", reply)
+	}
+}
+
+func TestClaudeRemotePermissionCancellationSettlesOnlyTheMatchingRequest(t *testing.T) {
+	store := providerTestStore(t)
+	p := NewProvider("claude", store, t.TempDir()).(*nativeProvider)
+	rec := store.Create(M{"provider": "claude", "live": true, "watching": true})
+	sid := S(rec.Info, "id")
+	other := S(store.Create(M{"provider": "claude", "live": true, "watching": true}).Info, "id")
+	buffer := &providerBuffer{}
+	wire := &providerWire{claude: true, in: buffer}
+	runtime := &nativeSession{remote: true, wire: wire}
+	request := func(session, rawID string) M {
+		p.claudeMessage(session, runtime, M{"type": "control_request", "request_id": rawID,
+			"request": M{"subtype": "can_use_tool", "tool_name": "Bash", "input": M{"command": "echo example"}}})
+		entries := store.Get(session).Entries
+		return entries[len(entries)-1]
+	}
+	cancel := func(runtime *nativeSession, rawID string) {
+		p.claudeMessage(sid, runtime, M{"type": "control_cancel_request", "request_id": rawID})
+	}
+	request(sid, "shared")
+	local := request(sid, "local")
+	request(other, "shared")
+	cancel(&nativeSession{remote: true, wire: &providerWire{}}, "local")
+	cancel(runtime, "shared")
+	cancel(runtime, "shared") // Replayed cancellation must be harmless.
+	state := store.Get(sid)
+	if N(state.Info, "pending") != 1 || S(state.Info, "status") != "waiting" ||
+		S(state.Entries[0], "status") != "cancelled" || S(state.Entries[1], "status") != "pending" ||
+		N(store.infoRecord(other).Info, "pending") != 1 || len(buffer.messages()) != 0 {
+		t.Fatalf("remote cancellation affected unrelated approvals or sent a response: %v %v %v", state.Info, state.Entries, buffer.messages())
+	}
+	if err := p.respond(rec, M{"requestId": S(local, "requestId"), "choice": "allow"}); err != nil {
+		t.Fatal(err)
+	}
+	request(sid, "last")
+	cancel(runtime, "last")
+	state = store.Get(sid)
+	if N(state.Info, "pending") != 0 || S(state.Info, "status") != "running" || S(state.Entries[1], "status") != "resolved" || S(state.Entries[2], "status") != "cancelled" {
+		t.Fatalf("last cancellation did not preserve the running session and local approval: %v %v", state.Info, state.Entries)
+	}
+	messages := buffer.messages()
+	if len(messages) != 1 {
+		t.Fatalf("expected only the local approval response, got %v", messages)
+	}
+	reply := providerMap(messages[0]["response"])
+	if S(reply, "request_id") != "local" || S(providerMap(reply["response"]), "behavior") != "allow" {
+		t.Fatalf("local approval reply = %v", reply)
 	}
 }

@@ -262,6 +262,9 @@ func applyDesktopInput(input desktopInput) error {
 	if input.Type == "cursorDragEnd" {
 		return injectDesktopInput(input, nil)
 	}
+	if input.FrameAt != 0 && input.FrameAt <= desktopPausedAt.Load() {
+		return errDesktopPaused
+	}
 	monitors, err := desktopMonitors()
 	if err != nil {
 		return err

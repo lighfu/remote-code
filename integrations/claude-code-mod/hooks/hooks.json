@@ -1,0 +1,4 @@
+{
+  "description": "Remote Code's local Claude Code Desktop prompt bridge",
+  "modules": ["./register.js"]
+}

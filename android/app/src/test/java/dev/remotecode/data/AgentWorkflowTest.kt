@@ -61,6 +61,8 @@ class AgentWorkflowTest {
             Entry("peer", kind = "user", messageOrigin = "peer"),
             Entry("legacy-peer", kind = "user", title = "From PC", text = "<cross-session-message from=\"worker\">status</cross-session-message>"),
             Entry("system", kind = "user", messageOrigin = "system"),
+            Entry("task-notification", kind = "user", title = "From PC", messageOrigin = "human",
+                text = "<task-notification>\n<task-id>worker</task-id>\n<status>completed</status>\n</task-notification>"),
             tool("workflow", name = "Workflow"),
             tool("research-phase", "workflow", name = "WorkflowPhase"),
             tool("review-phase", "workflow", name = "WorkflowPhase"),

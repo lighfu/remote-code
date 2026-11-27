@@ -226,17 +226,25 @@ private fun ContextBody(d: ContextDetail, header: @Composable () -> Unit = {}) {
             else -> Palette[i % Palette.size]
         }
     }
-    val window = d.maxTokens.coerceAtLeast(1)
+    val window = d.maxTokens.takeIf { it > 0 }
     LazyColumn(Modifier.fillMaxWidth(), contentPadding = androidx.compose.foundation.layout.PaddingValues(start = 24.dp, end = 24.dp, bottom = 32.dp)) {
         item {
-            Row(verticalAlignment = Alignment.Bottom) {
-                Text("${d.percentage.toInt()}%", style = MaterialTheme.typography.displaySmall, fontWeight = FontWeight.SemiBold)
-                Spacer(Modifier.width(10.dp))
+            if (window != null) {
+                Row(verticalAlignment = Alignment.Bottom) {
+                    Text("${d.percentage.toInt()}%", style = MaterialTheme.typography.displaySmall, fontWeight = FontWeight.SemiBold)
+                    Spacer(Modifier.width(10.dp))
+                    Text(
+                        stringResource(R.string.chat_context_sheet_015, tokensText(d.totalTokens), tokensText(window)),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(bottom = 6.dp),
+                    )
+                }
+            } else {
                 Text(
-                    stringResource(R.string.chat_context_sheet_015, tokensText(d.totalTokens), tokensText(d.maxTokens)),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(bottom = 6.dp),
+                    stringResource(R.string.chat_context_used_tokens, tokensText(d.totalTokens)),
+                    style = MaterialTheme.typography.headlineSmall,
+                    fontWeight = FontWeight.SemiBold,
                 )
             }
             Text(
@@ -244,11 +252,13 @@ private fun ContextBody(d: ContextDetail, header: @Composable () -> Unit = {}) {
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            Spacer(Modifier.height(12.dp))
-            Row(Modifier.fillMaxWidth().height(14.dp).clip(RoundedCornerShape(7.dp))) {
-                colors.forEach { (c, color) ->
-                    val w = c.tokens.toFloat() / window
-                    if (w > 0f) Box(Modifier.weight(w).fillMaxHeight().background(color))
+            if (window != null) {
+                Spacer(Modifier.height(12.dp))
+                Row(Modifier.fillMaxWidth().height(14.dp).clip(RoundedCornerShape(7.dp))) {
+                    colors.forEach { (c, color) ->
+                        val w = c.tokens.toFloat() / window
+                        if (w > 0f) Box(Modifier.weight(w).fillMaxHeight().background(color))
+                    }
                 }
             }
             Spacer(Modifier.height(16.dp))

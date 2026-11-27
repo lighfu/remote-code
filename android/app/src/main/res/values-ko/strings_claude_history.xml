@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="claude_history_other_sessions">다른 환경의 Claude 세션</string>
+    <string name="claude_history_server_update">Claude 세션 목록을 열려면 연결된 Remote Code 서버를 업데이트하세요.</string>
+</resources>

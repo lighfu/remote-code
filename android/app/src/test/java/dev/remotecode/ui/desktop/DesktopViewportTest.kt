@@ -74,6 +74,29 @@ class DesktopViewportTest {
         assertEquals(DesktopViewport(0f, 0f, 1000f, 800f), nearEdge.followNearEdge(DesktopPoint(0.0, 0.0), 400, 300))
     }
 
+    @Test fun edgeFollowingMovesGraduallyAndKeepsTheCursorInView() {
+        val initial = DesktopViewport(-300f, -250f, 1000f, 800f)
+        val cursor = DesktopPoint(0.8, 0.7)
+        val target = initial.followNearEdge(cursor, 400, 300)
+        var current = initial.easeFollow(cursor, 400, 300, 16)
+        assertTrue(current.left > target.left)
+        assertTrue(current.left < initial.left)
+        assertTrue(current.left + cursor.x * current.width <= 400)
+        repeat(40) { current = current.easeFollow(cursor, 400, 300, 16) }
+        assertEquals(target, current)
+    }
+
+    @Test fun streamResolutionChangesKeepTheZoomedCenter() {
+        val original = DesktopViewport(-190f, -90f, 800f, 450f)
+        val next = DesktopViewport(-200f, -100f, 800f, 449f)
+        val resized = original.keepCenterIn(next, 400, 300)
+        val oldCenter = original.point(200f, 150f)!!
+        val newCenter = resized.point(200f, 150f)!!
+        assertEquals(oldCenter.x, newCenter.x, 0.000001)
+        assertEquals(oldCenter.y, newCenter.y, 0.000001)
+        assertEquals(next.height, resized.height)
+    }
+
     @Test fun zoomCentersOnTheCursorEvenWithDistantFingersOrAfterManualPan() {
         val before = DesktopViewport(-20f, -40f, 800f, 600f)
         val cursor = DesktopPoint(0.75, 0.625)

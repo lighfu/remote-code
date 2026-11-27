@@ -5,6 +5,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"time"
 )
 
 func isClaudeTaskEvent(subtype string) bool {
@@ -17,18 +18,18 @@ func isClaudeTaskEvent(subtype string) bool {
 }
 
 func claudeWorkflowTool(tool string) bool {
-	return tool == "Agent" || tool == "Workflow"
+	return tool == "Agent" || tool == "Task" || tool == "Workflow"
 }
 
 func claudeTaskStatus(status string) string {
 	switch status {
 	case "pending", "running":
 		return status
-	case "completed", "success":
+	case "completed", "done", "success":
 		return "done"
 	case "failed", "error":
 		return "error"
-	case "stopped", "killed", "cancelled", "interrupted":
+	case "stopped", "killed", "cancelled", "canceled", "interrupted":
 		return "cancelled"
 	default:
 		return ""
@@ -37,6 +38,22 @@ func claudeTaskStatus(status string) string {
 
 func claudeTaskFinished(status string) bool {
 	return status == "done" || status == "error" || status == "cancelled" || status == "declined"
+}
+
+func claudeTaskTimestamp(value any) int64 {
+	switch stamp := value.(type) {
+	case string:
+		if at, err := time.Parse(time.RFC3339Nano, stamp); err == nil {
+			return at.UnixMilli()
+		}
+	case int64, int, float64, json.Number:
+		at := N(M{"at": stamp}, "at")
+		if at > 0 && at < 1e12 {
+			at *= 1000
+		}
+		return int64(at)
+	}
+	return 0
 }
 
 func (s *Store) claudeTaskMessage(sid string, msg M) {
@@ -128,7 +145,8 @@ func (s *Store) updateClaudeTaskLocked(rec *Record, event M, subtype string) {
 	}
 	// Earlier versions rendered every task as Agent, including Workflow runs.
 	legacyWorkflow := tool == "Workflow" && S(toolEntry, "tool") == "Agent" && S(toolEntry, "claudeTaskId") == ""
-	if toolID != "" && (toolID == parent || toolEntry != nil && (S(toolEntry, "tool") != tool && !legacyWorkflow || S(toolEntry, "claudeTaskId") != "" && S(toolEntry, "claudeTaskId") != taskID)) {
+	legacyTask := tool == "Agent" && S(toolEntry, "tool") == "Task"
+	if toolID != "" && (toolID == parent || toolEntry != nil && (S(toolEntry, "tool") != tool && !legacyWorkflow && !legacyTask || S(toolEntry, "claudeTaskId") != "" && taskID != "" && S(toolEntry, "claudeTaskId") != taskID)) {
 		// Synthetic children cannot overwrite the tool card their events refer to.
 		toolID, toolEntry = "", nil
 	}
@@ -171,9 +189,25 @@ func (s *Store) updateClaudeTaskLocked(rec *Record, event M, subtype string) {
 		}
 		status = claudeTaskStatus(S(fields, "status"))
 	}
+	statusAt := claudeTaskTimestamp(event["timestamp"])
+	previousStatusAt := int64(N(taskEntry, "claudeTaskStatusAt"))
+	resumed := subtype == "task_resumed"
+	statusEvent := resumed || subtype == "task_started" || subtype == "task_updated" || subtype == "task_notification"
+	if statusEvent && statusAt != 0 && (statusAt < previousStatusAt || statusAt == previousStatusAt && resumed && claudeTaskFinished(S(taskEntry, "status"))) {
+		return
+	}
 	newRun := run > currentRun && (currentRun != "" || subtype == "task_snapshot")
-	if status != "" && (claudeTaskFinished(status) || !claudeTaskFinished(S(taskEntry, "status")) || newRun) {
+	if status != "" && (claudeTaskFinished(status) || !claudeTaskFinished(S(taskEntry, "status")) || newRun || resumed) {
 		patch["status"] = status
+		if statusEvent && statusAt != 0 {
+			patch["claudeTaskStatusAt"] = statusAt
+		}
+		if resumed || claudeTaskFinished(status) || newRun {
+			patch["claudeTaskResumed"] = resumed
+		}
+		if resumed && statusAt > previousStatusAt {
+			patch["progress"], patch["activityAt"], patch["ok"] = "", 0, nil
+		}
 	}
 	if subtype == "task_snapshot" {
 		patch["claudeTaskInSnapshot"] = true
@@ -230,7 +264,7 @@ func (s *Store) updateClaudeTaskLocked(rec *Record, event M, subtype string) {
 		s.addEntryLocked(sid, patch, false, false)
 	} else {
 		for key, value := range patch {
-			if reflect.DeepEqual(taskEntry[key], value) {
+			if reflect.DeepEqual(taskEntry[key], snapshotValue(value)) {
 				delete(patch, key)
 			}
 		}
@@ -246,6 +280,34 @@ func (s *Store) updateClaudeTaskLocked(rec *Record, event M, subtype string) {
 			}
 		}
 	}
+}
+
+func (s *Store) claudeTaskResumeResult(sid string, msg, block M) {
+	if B(block, "is_error") {
+		return
+	}
+	output := providerMap(msg["tool_use_result"])
+	if len(output) == 0 {
+		output = providerMap(msg["toolUseResult"])
+	}
+	if !B(output, "success") {
+		return
+	}
+	id := S(output, "resumedAgentId")
+	if id == "" {
+		id = S(output, "revivedAgentId")
+	}
+	if !claudeWorkflowAgentID.MatchString(id) {
+		return
+	}
+	stamp := claudeTaskTimestamp(msg["timestamp"])
+	if stamp == 0 {
+		if S(msg, "_transcript_hash") != "" {
+			return
+		}
+		stamp = nowMS()
+	}
+	s.claudeTaskMessage(sid, M{"subtype": "task_resumed", "task_id": id, "timestamp": stamp})
 }
 
 func (s *Store) claudeTaskLaunchResult(sid, toolID string, msg, block M) bool {

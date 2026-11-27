@@ -14,6 +14,8 @@ class ChatTimelineTest {
             Entry(id = "stream", kind = "thinking", streaming = true),
             Entry(id = "thinking", kind = "thinking", text = "Thought"),
             Entry(id = "approval", kind = "approval", status = "pending"),
+            Entry(id = "task-notification", kind = "user", title = "From PC", messageOrigin = "human",
+                text = "<task-notification>\n<task-id>worker</task-id>\n<status>completed</status>\n</task-notification>"),
             Entry(id = "reply", kind = "assistant", text = "Reply"),
             Entry(id = "image", kind = "assistant", media = listOf("asset")),
         )
@@ -28,12 +30,14 @@ class ChatTimelineTest {
             Entry(id = "agent", kind = "tool", tool = "Agent"),
             Entry(id = "parented", kind = "assistant", text = "Agent reply", parent = "agent"),
             Entry(id = "hidden-child", kind = "thinking", parent = "agent"),
+            Entry(id = "task", kind = "tool", tool = "Task"),
+            Entry(id = "task-reply", kind = "assistant", text = "Task reply", parent = "task"),
             Entry(id = "tool", kind = "tool", tool = "Read"),
             Entry(id = "not-an-agent", kind = "user", text = "Follow-up", parent = "tool"),
         )
 
         val timeline = chatTimeline(rows, "full")
-        assertEquals(listOf("missing-parent", "agent", "tool", "not-an-agent"), timeline.entries.map { it.id })
-        assertEquals(mapOf("agent" to listOf(rows[2])), timeline.children)
+        assertEquals(listOf("missing-parent", "agent", "task", "tool", "not-an-agent"), timeline.entries.map { it.id })
+        assertEquals(mapOf("agent" to listOf(rows[2]), "task" to listOf(rows[5])), timeline.children)
     }
 }

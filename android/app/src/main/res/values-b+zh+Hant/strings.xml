@@ -190,6 +190,7 @@
     <string name="chat_context_sheet_012">"視窗之外（需要時才載入）"</string>
     <string name="chat_context_sheet_014">" · 達 %1$s 時自動摘要"</string>
     <string name="chat_context_sheet_015">"%1$s / %2$s 個 Token"</string>
+    <string name="chat_context_used_tokens">"已使用 %1$s 個 Token"</string>
     <string name="chat_context_sheet_016">"摘要"</string>
     <string name="chat_context_sheet_017">"無法產生摘要"</string>
     <string name="chat_context_sheet_018">"摘要時希望保留的內容（選填）"</string>

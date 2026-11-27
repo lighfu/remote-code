@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="chat_claude_composer_pair_again">The Claude send credential cannot be used for this connection. Scan the pairing QR code on your PC again.</string>
+    <string name="chat_claude_composer_attachments">Personal messages to watched Claude sessions support text. Remove attachments before sending.</string>
+    <string name="chat_claude_composer_send_now">Use the regular send button in watched Claude sessions. The message will reach Claude on its next turn.</string>
+    <string name="chat_claude_composer_queued">Waiting for Claude to receive the message</string>
+    <string name="chat_claude_composer_rejected">Claude did not accept the message. Your draft is still here.</string>
+    <string name="chat_claude_composer_unavailable">Personal sending in Claude is unavailable. Check your connection and the Remote Code server version on the PC.</string>
+</resources>

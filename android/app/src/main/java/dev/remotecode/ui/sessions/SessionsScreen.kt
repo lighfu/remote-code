@@ -91,6 +91,7 @@ import dev.remotecode.RemoteCodeApp
 import dev.remotecode.data.ConnState
 import dev.remotecode.data.Providers
 import dev.remotecode.data.ServerConfig
+import dev.remotecode.data.connectionIdentity
 import dev.remotecode.data.routeLabel
 import dev.remotecode.data.SessionInfo
 import dev.remotecode.ui.common.ProviderBadge
@@ -102,11 +103,20 @@ import kotlinx.coroutines.launch
 private var askedNotificationPermission = false
 
 @Composable
-fun SessionsScreen(onOpen: (String) -> Unit, onHistory: () -> Unit, onSettings: () -> Unit, onPairing: () -> Unit, onDesktop: () -> Unit) {
+fun SessionsScreen(
+    onOpen: (String) -> Unit,
+    onOpenTerminal: (String) -> Unit,
+    onOpenUsage: () -> Unit,
+    onHistory: () -> Unit,
+    onSettings: () -> Unit,
+    onPairing: () -> Unit,
+    onDesktop: () -> Unit,
+) {
     val repo = RemoteCodeApp.instance.repository
     val sessions by repo.sessions.collectAsState()
     val conn by repo.connection.collectAsState()
     val usage by repo.usage.collectAsState()
+    val serverIdentity by repo.activeServerIdentity.collectAsState()
     val route by repo.route.collectAsState()
     val settings by repo.settings.collectAsState()
     val scope = rememberCoroutineScope()
@@ -137,6 +147,8 @@ fun SessionsScreen(onOpen: (String) -> Unit, onHistory: () -> Unit, onSettings: 
 
     val displayedServer = settings?.server?.token
     fun sessionTarget() = repo.api.server?.takeIf { it.token == displayedServer }
+
+    UsageAutoRefresh(enabled = !showArchived)
 
     fun act(block: suspend (ServerConfig) -> Unit) {
         val target = sessionTarget() ?: return
@@ -280,7 +292,16 @@ fun SessionsScreen(onOpen: (String) -> Unit, onHistory: () -> Unit, onSettings: 
         val usageHeader: androidx.compose.foundation.lazy.LazyListScope.() -> Unit = {
             if (!showArchived && conn is ConnState.Connected) {
                 item(key = "__usage") {
-                    UsageCards(usage, onRefresh = { scope.launch { repo.refreshUsage(force = true) } }, modifier = Modifier.padding(bottom = 8.dp))
+                    UsageCards(
+                        usage,
+                        onOpenUsage = onOpenUsage,
+                        onRefresh = {
+                            sessionTarget()?.takeIf { it.connectionIdentity() == serverIdentity }?.let { target ->
+                                scope.launch { repo.refreshUsage(force = true, expectedServer = target) }
+                            }
+                        },
+                        modifier = Modifier.padding(bottom = 8.dp),
+                    )
                 }
             }
         }
@@ -302,6 +323,7 @@ fun SessionsScreen(onOpen: (String) -> Unit, onHistory: () -> Unit, onSettings: 
             if (showHistory) listStates.SaveableStateProvider("history") {
                 dev.remotecode.ui.history.HistoryContent(
                     onOpen = onOpen,
+                    onOpenTerminal = onOpenTerminal,
                     modifier = Modifier.weight(1f),
                     reloadKey = conn is ConnState.Connected,
                     header = {

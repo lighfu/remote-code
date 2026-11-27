@@ -17,7 +17,7 @@ import (
 	"time"
 )
 
-var Version = "0.19.25"
+var Version = "0.19.37"
 
 type M = map[string]any
 
@@ -210,6 +210,8 @@ type App struct {
 	dependencies      dependencyInstaller
 	dependencyRun     func(context.Context, string, func(string)) error
 	dependencyResolve func(string) (string, error)
+	claudeModKeys     claudeModKeys
+	claudeMod         *claudeModBroker
 }
 
 func NewApp(dataDir string) (*App, error) {
@@ -232,6 +234,13 @@ func NewApp(dataDir string) (*App, error) {
 	}
 	store.usagePrices = c.Raw
 	a := &App{DataDir: abs, Config: c, Store: store, Providers: map[string]Provider{}, InstanceID: NewID(), StartedAt: nowMS(), usage: M{}, usageLoading: map[string]bool{}, usageAt: map[string]time.Time{}, btw: map[string][]M{}, closed: make(chan struct{})}
+	if keys, keyErr := loadClaudeModKeys(abs); keyErr != nil {
+		consoleLogf("[claude] Desktop mod unavailable: %v", keyErr)
+	} else if broker, brokerErr := openClaudeModBroker(abs); brokerErr != nil {
+		consoleLogf("[claude] Desktop mod unavailable: %v", brokerErr)
+	} else {
+		a.claudeModKeys, a.claudeMod = keys, broker
+	}
 	a.usageSeenAt = map[string]time.Time{}
 	a.taskCtx, a.taskCancel = context.WithCancel(context.Background())
 	a.pendingDetails = make(map[string]detailChange)

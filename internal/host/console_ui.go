@@ -13,13 +13,13 @@ import (
 )
 
 type ConsoleSnapshot struct {
-	Version, Host, URL, PairLink, APKURL, APKVersion string
-	Port                                             int
-	Providers                                        map[string]bool
-	Sessions, Running, Waiting, Terminals            int
-	Logs                                             []string
-	Dependencies                                     []ConsoleDependency
-	InstallerSupported                               bool
+	Version, Host, URL, PairLink, PairQR, APKURL, APKVersion string
+	Port                                                     int
+	Providers                                                map[string]bool
+	Sessions, Running, Waiting, Terminals                    int
+	Logs                                                     []string
+	Dependencies                                             []ConsoleDependency
+	InstallerSupported                                       bool
 }
 
 type ConsoleDependency struct {
@@ -651,7 +651,11 @@ func (m *consoleModel) draw(screen tcell.Screen, s ConsoleSnapshot) {
 			consoleText(screen, 2, contentY+i, w-4, line, style)
 		}
 	case m.tab == 1:
-		m.drawQR(screen, s.PairLink, "Scan with Remote Code to connect.", contentY, contentH, rows, false)
+		pairQR := s.PairQR
+		if pairQR == "" {
+			pairQR = s.PairLink
+		}
+		m.drawQR(screen, pairQR, "Scan with Remote Code to connect.", contentY, contentH, rows, false)
 	case m.tab == 2:
 		caption := "Scan to install the Android app."
 		if s.APKVersion != "" {

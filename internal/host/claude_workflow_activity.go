@@ -3,6 +3,7 @@ package host
 import (
 	"bufio"
 	"bytes"
+	"encoding/json"
 	"io"
 	"os"
 	"path/filepath"
@@ -17,6 +18,7 @@ const (
 	claudeWorkflowPromptBytes   = 32 << 10
 	claudeWorkflowActivityBytes = 128 << 10
 	claudeWorkflowDetailRefresh = time.Minute
+	claudeSubagentActivityAge   = 10 * time.Minute
 )
 
 var claudeWorkflowAgentID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,159}$`)
@@ -48,6 +50,7 @@ type claudeWorkflowLogActivity struct {
 	prompt, latest    string
 	result            string
 	at                int64
+	requestAt, endAt  int64
 	active            bool
 	usage             *claudeWorkflowUsage
 }
@@ -116,6 +119,7 @@ func (cache *claudeWorkflowActivityCache) enrich(sessionDir string, runs []claud
 				continue
 			}
 			activity := read(path, id, active)
+			entry["status"] = activity.status(S(entry, "status"), int64(N(entry, "claudeTaskStatusAt")), B(entry, "claudeTaskResumed"), now)
 			if activity.usage != nil {
 				entry["agentUsage"] = activity.usage
 			}
@@ -136,6 +140,68 @@ func (cache *claudeWorkflowActivityCache) enrich(sessionDir string, runs []claud
 			}
 		}
 	}
+}
+
+func (cache *claudeWorkflowActivityCache) agentStatus(source claudeWorkflowAgentSource) string {
+	if !source.resumed && (!claudeTaskFinished(source.status) || source.statusAt == 0) {
+		return source.status
+	}
+	if source.path == "" {
+		return (claudeWorkflowLogActivity{}).status(source.status, source.statusAt, source.resumed, time.Now())
+	}
+	root, err := os.OpenRoot(source.sessionDir)
+	if err != nil {
+		return (claudeWorkflowLogActivity{}).status(source.status, source.statusAt, source.resumed, time.Now())
+	}
+	defer root.Close()
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	if cache.sessionDir != source.sessionDir {
+		cache.sessionDir, cache.workers = source.sessionDir, make(map[string]claudeWorkflowLogActivity)
+	}
+	now := time.Now()
+	previous, cached := cache.workers[source.path]
+	activity := readClaudeWorkflowLogActivity(root, source.path, source.agentID, previous, now)
+	if cached || len(cache.workers) < claudeWorkflowDetailWorkers {
+		cache.workers[source.path] = activity
+	}
+	return activity.status(source.status, source.statusAt, source.resumed, now)
+}
+
+func (p *nativeProvider) applyClaudeAgentStatuses(rec *Record) {
+	sessionDir := p.claudeWorkflowSessionDir(S(rec.Info, "externalId"))
+	if sessionDir == "" {
+		return
+	}
+	for _, entry := range rec.Entries {
+		if !isClaudeWorkflowAgent(entry) {
+			continue
+		}
+		agentID := S(entry, "claudeTaskId")
+		status := p.claudeWorkflow.agentStatus(claudeWorkflowAgentSource{
+			sessionDir: sessionDir, path: claudeWorkflowLocalAgentLogPath(agentID), agentID: agentID,
+			status: S(entry, "status"), statusAt: int64(N(entry, "claudeTaskStatusAt")), resumed: B(entry, "claudeTaskResumed"),
+		})
+		if status != "" {
+			entry["status"] = status
+		}
+	}
+}
+
+func (activity claudeWorkflowLogActivity) status(status string, statusAt int64, resumed bool, now time.Time) string {
+	// Only a request starting after the last terminal signal demonstrates a new run.
+	// Late assistant blocks from the stopped run and filesystem writes cannot reopen it.
+	if !resumed && (!claudeTaskFinished(status) || statusAt == 0 || activity.requestAt <= statusAt) {
+		return status
+	}
+	latest := max(activity.requestAt, statusAt)
+	if activity.endAt >= latest && activity.endAt > statusAt {
+		return "done"
+	}
+	if at := time.UnixMilli(latest); !at.After(now) && now.Sub(at) <= claudeSubagentActivityAge {
+		return "running"
+	}
+	return "unknown"
 }
 
 func claudeWorkflowLocalAgents(entries []M, runs []claudeWorkflowRun) map[string]string {
@@ -174,6 +240,7 @@ func readClaudeWorkflowLogActivity(root *os.Root, path, id string, previous clau
 	activity := claudeWorkflowLogActivity{size: size, modified: info.ModTime(), checked: now}
 	if size > previous.size {
 		activity.prompt, activity.latest, activity.result, activity.at = previous.prompt, previous.latest, previous.result, previous.at
+		activity.requestAt, activity.endAt = previous.requestAt, previous.endAt
 		activity.usage = previous.usage
 	}
 	if activity.prompt == "" {
@@ -209,6 +276,17 @@ func claudeWorkflowLogPrompt(input io.Reader, id string) string {
 func readClaudeWorkflowLogTail(data []byte, id string, activity *claudeWorkflowLogActivity, partial bool) {
 	var samples claudeWorkflowUsageSamples
 	for line := range bytes.Lines(data) {
+		if bytes.Contains(line, []byte(`"api-request"`)) {
+			var request struct {
+				Type      string          `json:"type"`
+				AgentID   string          `json:"agentId"`
+				Timestamp json.RawMessage `json:"timestamp"`
+			}
+			if json.Unmarshal(line, &request) == nil && request.Type == "api-request" && (request.AgentID == "" || request.AgentID == id) {
+				activity.requestAt = max(activity.requestAt, claudeWorkflowTimestamp(request.Timestamp))
+				continue
+			}
+		}
 		if !bytes.Contains(line, []byte(`"assistant"`)) {
 			continue
 		}
@@ -219,6 +297,9 @@ func readClaudeWorkflowLogTail(data []byte, id string, activity *claudeWorkflowL
 		samples.addRequest(row.Message.ID, row.UUID, row.Message.Usage)
 		if !ok {
 			continue
+		}
+		if row.Message.StopReason == "end_turn" {
+			activity.endAt = max(activity.endAt, claudeWorkflowTimestamp(row.Timestamp))
 		}
 		for _, block := range blocks {
 			latest := ""

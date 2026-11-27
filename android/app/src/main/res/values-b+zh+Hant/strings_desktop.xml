@@ -5,7 +5,7 @@
     <string name="desktop_primary_display">%1$s（主螢幕）</string>
     <string name="desktop_refresh_displays">重新整理畫面清單</string>
     <string name="desktop_help">畫面操作方式</string>
-    <string name="desktop_gestures">單指滑動可移動滑鼠游標。單指輕觸為按左鍵，雙指同時輕觸為按右鍵。連點兩下為雙擊，第二下輕觸後滑動再放開可拖曳。雙指上下滑動可執行滾輪捲動，左右滑動可平移顯示範圍。雙指張開或捏合以滑鼠游標為中心縮放。</string>
+    <string name="desktop_gestures">單指滑動可移動滑鼠游標。快速滑動並抬起手指時，游標會繼續滑行一小段距離。單指輕觸為按左鍵，雙指同時輕觸為按右鍵。連點兩下為雙擊，第二下輕觸後滑動再放開可拖曳。雙指上下滑動可執行滾輪捲動，左右滑動可平移顯示範圍。雙指張開或捏合以滑鼠游標為中心縮放。</string>
     <string name="desktop_scroll_up">向上捲動</string>
     <string name="desktop_scroll_down">向下捲動</string>
     <string name="desktop_keyboard">鍵盤</string>
@@ -104,4 +104,6 @@
     <string name="desktop_decode_latest_hint">開啟時，會略過被新影像完全取代的未處理影像，以降低顯示延遲。關閉時，會依序解碼接收到的影像。</string>
     <string name="desktop_pixelated">放大時清晰顯示像素</string>
     <string name="desktop_pixelated_hint">放大時，接收影像的每個像素會呈方形顯示。若要查看與 PC 螢幕相同的像素，請選擇完整解析度與 PNG。</string>
+    <string name="desktop_connection_reduced">連線恢復期間，畫質會暫時降低。</string>
+    <string name="desktop_paused">Windows 桌面恢復可用後將自動繼續。</string>
 </resources>

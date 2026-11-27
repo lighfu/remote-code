@@ -25,7 +25,7 @@ internal fun SessionClaudeWorkflowSheet(
     onDismiss: () -> Unit,
     canJumpToEntry: (String) -> Boolean,
     onJumpToEntry: (String) -> Unit,
-    onOpenAgent: (Entry) -> Unit,
+    openAgent: OpenAgentAction,
 ) {
     var snapshot by remember(sessionId, serverIdentity) { mutableStateOf<List<Entry>?>(null) }
     var unavailable by remember(sessionId, serverIdentity) { mutableStateOf(false) }
@@ -44,7 +44,7 @@ internal fun SessionClaudeWorkflowSheet(
                 return@LaunchedEffect
             }
             snapshot = updated
-            val active = updated.any { it.kind == "tool" && isActiveAgent(it.status, it.streaming) }
+            val active = updated.any { it.kind == "tool" && isActiveAgent(it.status, it.streaming, it.ok) }
             if (active || running) delay(2_500) else break
         } while (true)
     }
@@ -74,6 +74,6 @@ internal fun SessionClaudeWorkflowSheet(
         canJumpToEntry = canJumpToEntry,
         loading = connected && serverIdentity != null && snapshot == null && !unavailable,
         refreshError = unavailable,
-        onOpenAgent = onOpenAgent,
+        openAgent = openAgent,
     )
 }

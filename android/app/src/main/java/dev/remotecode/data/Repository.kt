@@ -15,6 +15,7 @@ import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.collectLatest
@@ -50,6 +51,8 @@ data class Timeline(
 )
 
 data class EntryEvent(val sessionId: String, val entry: Entry, val server: ServerConfig)
+
+internal data class ComposerDeliveryEvent(val sessionId: String, val clientMessageId: String, val accepted: Boolean, val server: ServerConfig)
 
 /** アプリ全体で接続と会話状態を共有する。 */
 class Repository(context: Context, private val scope: CoroutineScope) {
@@ -119,11 +122,13 @@ class Repository(context: Context, private val scope: CoroutineScope) {
     private val _usage = MutableStateFlow<UsageInfo?>(null)
     val usage: StateFlow<UsageInfo?> = _usage.asStateFlow()
 
-    suspend fun refreshUsage(force: Boolean = false, expectedServer: ServerConfig? = null) {
+    suspend fun refreshUsage(force: Boolean = false, expectedServer: ServerConfig? = null, live: Boolean = false) {
         val target = expectedServer ?: api.server ?: return
         val server = target.connectionIdentity()
-        reads.run(ReadKey(server, "usage:$force")) {
-            runCatching { api.usage(force, expectedServer = target) }.onSuccess { usage ->
+        if (api.server?.connectionIdentity() != server) return
+        val refreshLive = live && !force
+        reads.run(ReadKey(server, "usage:$force:$refreshLive")) {
+            runCatching { api.usage(force, expectedServer = target, live = refreshLive) }.onSuccess { usage ->
                 synchronized(this@Repository) {
                     if (api.server?.connectionIdentity() == server) _usage.update { mergeUsage(it, usage) }
                 }
@@ -193,6 +198,8 @@ class Repository(context: Context, private val scope: CoroutineScope) {
 
     private val _events = MutableSharedFlow<EntryEvent>(extraBufferCapacity = 64)
     val events: SharedFlow<EntryEvent> = _events
+    private val _composerDeliveries = MutableSharedFlow<ComposerDeliveryEvent>(extraBufferCapacity = 16)
+    internal val composerDeliveries = _composerDeliveries.asSharedFlow()
 
     /** 通知の抑制対象。 */
     val visibleSession = MutableStateFlow<String?>(null)
@@ -489,6 +496,16 @@ class Repository(context: Context, private val scope: CoroutineScope) {
                 val itemId = obj.str("itemId")
                 btwSnapshots.remove(sid, itemId)
             }
+            "composer_delivery" -> {
+                val sid = obj.str("sessionId") ?: return
+                val id = obj.str("clientMessageId") ?: return
+                val accepted = when (obj.str("status")) {
+                    "accepted" -> true
+                    "rejected" -> false
+                    else -> return
+                }
+                _composerDeliveries.tryEmit(ComposerDeliveryEvent(sid, id, accepted, source))
+            }
             "entries_removed" -> {
                 val sid = obj.str("sessionId") ?: return
                 val fromId = obj.str("fromId")
@@ -527,6 +544,18 @@ class Repository(context: Context, private val scope: CoroutineScope) {
     }
 
     fun session(id: String): SessionInfo? = sessions.value.firstOrNull { it.id == id }
+
+    internal suspend fun openAgentChat(id: String, provider: String, entry: Entry, target: ServerConfig): SessionInfo {
+        val started = sessionSnapshots.beginRead()
+        val child = api.openAgentChat(id, provider, entry.id, entry.title, target)
+        synchronized(this) {
+            if (api.server?.connectionIdentity() != target.connectionIdentity()) {
+                throw ApiException(appString(R.string.core_server_changed))
+            }
+            sessionSnapshots.applyRead(started, child)
+        }
+        return child
+    }
 
     suspend fun refreshGit(id: String, force: Boolean = false) {
         val server = api.server?.connectionIdentity() ?: return

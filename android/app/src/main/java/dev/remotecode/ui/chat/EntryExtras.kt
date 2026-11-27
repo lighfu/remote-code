@@ -25,6 +25,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Chat
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Lightbulb
@@ -32,6 +33,8 @@ import androidx.compose.material.icons.rounded.SmartToy
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialShapes
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
@@ -49,6 +52,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -62,10 +66,11 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
+import dev.remotecode.data.AgentWorkflowState
 import dev.remotecode.data.Entry
 import dev.remotecode.data.ToolWrapPreferences
 import dev.remotecode.data.agentSections
-import dev.remotecode.data.isActiveAgent
+import dev.remotecode.data.agentState
 import dev.remotecode.ui.common.EntryMedia
 import dev.remotecode.ui.theme.Extra
 import dev.remotecode.ui.theme.ChatFont
@@ -130,7 +135,7 @@ fun ThinkingView(e: Entry, mode: String) {
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val summaryByDefault = if (mode == "summary") {
             true
-        } else if (text.isNotEmpty() && '\n' !in text && '\r' !in text && constraints.hasBoundedWidth) {
+        } else if (!e.streaming && text.isNotEmpty() && '\n' !in text && '\r' !in text && constraints.hasBoundedWidth) {
             val bodyWidth = with(LocalDensity.current) {
                 constraints.maxWidth - 2 * horizontalPadding.roundToPx() - bodyIndent.roundToPx()
             }
@@ -300,19 +305,40 @@ internal fun ToolCard(e: Entry, wrap: ToolWrapPreferences, detailed: Boolean) {
     }
 }
 
-private fun agentStatusLabel(s: String?, streaming: Boolean = false) = when {
-    s == "waiting" || s == "awaiting_input" || s == "awaiting_approval" -> appString(R.string.chat_waiting)
-    isActiveAgent(s, streaming) -> appString(R.string.chat_working)
-    s == "error" || s == "failed" -> appString(R.string.chat_failed)
-    s in setOf("declined", "stopped", "cancelled", "canceled", "interrupted") -> appString(R.string.chat_entry_extras_012)
-    else -> appString(R.string.chat_completed)
+private fun agentStatusLabel(status: String?, state: AgentWorkflowState) = when (state) {
+    AgentWorkflowState.ACTIVE -> when (status) {
+        "waiting", "awaiting_input", "awaiting_approval" -> appString(R.string.chat_waiting)
+        else -> appString(R.string.chat_working)
+    }
+    AgentWorkflowState.FAILED -> appString(R.string.chat_failed)
+    AgentWorkflowState.CANCELLED -> appString(R.string.chat_entry_extras_012)
+    AgentWorkflowState.COMPLETED -> appString(R.string.chat_completed)
+    AgentWorkflowState.UNKNOWN -> appString(R.string.chat_workflow_status_unknown)
+}
+
+internal data class OpenAgentAction(val openingId: String?, val connected: Boolean, val open: (Entry) -> Unit)
+
+internal val LocalOpenAgent = staticCompositionLocalOf<OpenAgentAction?> { null }
+
+@Composable
+internal fun AgentChatButton(entry: Entry, action: OpenAgentAction) {
+    val title = entry.title?.takeIf { it.isNotBlank() } ?: stringResource(R.string.chat_subagent)
+    val label = stringResource(R.string.chat_workflow_open_conversation, title)
+    IconButton(onClick = { action.open(entry) }, enabled = action.connected && action.openingId == null) {
+        if (action.openingId == entry.id) {
+            LoadingIndicator(Modifier.size(22.dp))
+        } else {
+            Icon(Icons.AutoMirrored.Rounded.Chat, label)
+        }
+    }
 }
 
 @Composable
 fun AgentCard(e: Entry, children: List<Entry>, display: Display, respond: Responder, allChildren: Map<String, List<Entry>>) {
     var open by rememberSaveable(e.id) { mutableStateOf(false) }
     var shownChildren by rememberSaveable(e.id) { mutableIntStateOf(40) }
-    val running = isActiveAgent(e.status, e.streaming)
+    val state = agentState(e.status, e.streaming, e.ok)
+    val running = state == AgentWorkflowState.ACTIVE
     val tools = children.filter { it.kind == "tool" }
     Card(
         onClick = { open = !open },
@@ -328,13 +354,20 @@ fun AgentCard(e: Entry, children: List<Entry>, display: Display, respond: Respon
                 ) { Icon(Icons.Rounded.SmartToy, null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSecondary) }
                 Spacer(Modifier.size(12.dp))
                 Column(Modifier.weight(1f)) {
-                    Text(stringResource(R.string.chat_entry_extras_011, agentStatusLabel(e.status, e.streaming)), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSecondaryContainer)
+                    Text(stringResource(R.string.chat_entry_extras_011, agentStatusLabel(e.status, state)), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSecondaryContainer)
                     Text(e.title ?: stringResource(R.string.chat_subagent), style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     e.text?.takeIf { it.isNotBlank() }?.let {
                         Text(it, style = MaterialTheme.typography.labelSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     }
                 }
-                StatusIcon(if (running) "running" else e.status)
+                when (state) {
+                    AgentWorkflowState.ACTIVE -> StatusIcon("running")
+                    AgentWorkflowState.FAILED -> StatusIcon("error")
+                    AgentWorkflowState.CANCELLED -> StatusIcon("declined")
+                    AgentWorkflowState.COMPLETED -> StatusIcon("done")
+                    AgentWorkflowState.UNKNOWN -> Unit
+                }
+                LocalOpenAgent.current?.let { AgentChatButton(e, it) }
             }
             e.progress?.takeIf { it.isNotBlank() }?.let {
                 Text(it, style = MaterialTheme.typography.bodySmall.copy(fontFamily = ChatFont, fontStyle = FontStyle.Italic), color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = if (open) 12 else 2, overflow = TextOverflow.Ellipsis)

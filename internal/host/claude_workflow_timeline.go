@@ -25,6 +25,11 @@ type claudeAgentTimelinePosition struct {
 	block  int
 }
 
+type claudeAgentTimelineResult struct {
+	block claudeAgentLogBlock
+	edit  claudeEditResult
+}
+
 func (a *App) claudeWorkflowAgentTimeline(sid, entryID, before string) (M, error) {
 	source, err := a.claudeWorkflowAgentSource(sid, entryID)
 	if err != nil {
@@ -35,17 +40,9 @@ func (a *App) claudeWorkflowAgentTimeline(sid, entryID, before string) (M, error
 	if !ok || stored && !source.stored {
 		return nil, &HTTPError{400, "Invalid agent timeline cursor"}
 	}
-	var page []M
-	var older claudeAgentTimelinePosition
-	if !stored && source.path != "" {
-		page, older, err = readClaudeAgentTimelinePage(source, position)
-		if err != nil {
-			return nil, err
-		}
-	}
-	if source.stored && (stored || before == "" && len(page) == 0 && older == (claudeAgentTimelinePosition{})) {
-		page, older = a.Store.claudeStoredAgentTimelinePage(sid, entryID, source.prompt, position)
-		stored = true
+	page, older, stored, err := a.Store.claudeAgentTimelinePage(sid, entryID, source, position, stored)
+	if err != nil {
+		return nil, err
 	}
 	if page == nil {
 		page = []M{}
@@ -61,6 +58,23 @@ func (a *App) claudeWorkflowAgentTimeline(sid, entryID, before string) (M, error
 		result["active"] = false
 	}
 	return result, nil
+}
+
+func (s *Store) claudeAgentTimelinePage(sid, entryID string, source claudeWorkflowAgentSource, position claudeAgentTimelinePosition, stored bool) ([]M, claudeAgentTimelinePosition, bool, error) {
+	var page []M
+	var older claudeAgentTimelinePosition
+	if !stored && source.path != "" {
+		var err error
+		page, older, err = readClaudeAgentTimelinePage(source, position)
+		if err != nil {
+			return nil, older, false, err
+		}
+	}
+	if source.stored && (stored || position.offset < 0 && len(page) == 0 && older == (claudeAgentTimelinePosition{})) {
+		page, older = s.claudeStoredAgentTimelinePage(sid, entryID, source.prompt, position)
+		stored = true
+	}
+	return page, older, stored, nil
 }
 
 func encodeClaudeAgentTimelineCursor(scope []byte, position claudeAgentTimelinePosition, stored bool) string {
@@ -128,7 +142,7 @@ func readClaudeAgentTimelinePage(source claudeWorkflowAgentSource, before claude
 func collectClaudeAgentTimelinePage(data []byte, from, start int64, before claudeAgentTimelinePosition, agentID string) ([]M, claudeAgentTimelinePosition) {
 	var entries []M
 	seen := make(map[string]bool)
-	results := make(map[string]claudeAgentLogBlock)
+	results := make(map[string]claudeAgentTimelineResult)
 	older := claudeAgentTimelinePosition{offset: start}
 readLogs:
 	for len(data) > 0 {
@@ -147,11 +161,30 @@ readLogs:
 		if !ok || record.AgentID != "" && record.AgentID != agentID {
 			continue
 		}
+		var edit claudeEditResult
+		if record.Type == "user" && len(record.ToolUseResult) != 0 {
+			count := 0
+			for _, block := range blocks {
+				if block.Type == "tool_result" {
+					count++
+				}
+			}
+			if count == 1 {
+				if json.Unmarshal(record.ToolUseResult, &edit) != nil {
+					edit = claudeEditResult{}
+				}
+			}
+		}
 		for index := len(blocks) - 1; index >= 0; index-- {
 			block := blocks[index]
 			if block.Type == "tool_result" && record.Type == "user" && block.ToolUseID != "" {
-				if _, exists := results[block.ToolUseID]; !exists {
-					results[block.ToolUseID] = block
+				result, exists := results[block.ToolUseID]
+				if !exists {
+					results[block.ToolUseID] = claudeAgentTimelineResult{block: block, edit: edit}
+				} else if !result.block.IsError && !block.IsError && len(result.edit.StructuredPatch) == 0 && len(edit.StructuredPatch) != 0 {
+					// Retained copies can omit metadata from the original result.
+					result.edit = edit
+					results[block.ToolUseID] = result
 				}
 				continue
 			}
@@ -173,7 +206,7 @@ readLogs:
 	return entries, older
 }
 
-func claudeAgentTimelineEntry(record claudeAgentLogRecord, block claudeAgentLogBlock, results map[string]claudeAgentLogBlock, offset int64, index int) M {
+func claudeAgentTimelineEntry(record claudeAgentLogRecord, block claudeAgentLogBlock, results map[string]claudeAgentTimelineResult, offset int64, index int) M {
 	id := record.UUID
 	if id == "" {
 		id = fmt.Sprintf("line-%d", offset)
@@ -193,8 +226,13 @@ func claudeAgentTimelineEntry(record claudeAgentLogRecord, block claudeAgentLogB
 		if description := strings.TrimSpace(block.Input.Description); description != "" {
 			entry["text"] = providerTruncate(description, 240)
 		}
-		if block.Input.FilePath != "" {
-			entry["path"] = providerTruncate(block.Input.FilePath, claudeAgentTimelineTool)
+		path := block.Input.FilePath
+		if path == "" && name == "NotebookEdit" {
+			path = block.Input.NotebookPath
+		}
+		if path != "" {
+			path = providerTruncate(path, claudeAgentTimelineTool)
+			entry["path"], entry["files"] = path, []string{path}
 		}
 		for _, value := range []string{block.Input.Command, block.Input.FilePath, block.Input.Path, block.Input.Pattern} {
 			if value != "" {
@@ -202,14 +240,36 @@ func claudeAgentTimelineEntry(record claudeAgentLogRecord, block claudeAgentLogB
 				break
 			}
 		}
-		if result, exists := results[block.ID]; exists {
+		result, exists := results[block.ID]
+		if exists {
 			entry["status"] = "done"
-			if result.IsError {
+			if result.block.IsError {
 				entry["status"] = "error"
 			}
-			if output := claudeAgentTimelineToolOutput(result.Content); output != "" {
+			if output := claudeAgentTimelineToolOutput(result.block.Content); output != "" {
 				entry["output"] = output
 			}
+		}
+		var edit string
+		switch name {
+		case "Edit", "MultiEdit":
+			if !result.block.IsError {
+				edit = claudeStructuredEditDiff(path, result.edit.StructuredPatch)
+			}
+			if edit == "" {
+				edits := block.Input.Edits
+				if name == "Edit" {
+					edits = []claudeEditStrings{block.Input.claudeEditStrings}
+				}
+				edit = claudeEditSnippetDiff(edits)
+			}
+		case "Write":
+			edit = block.Input.Content
+		case "NotebookEdit":
+			edit = block.Input.NewSource
+		}
+		if edit != "" {
+			entry["detail"] = providerTruncate(edit, claudeAgentTimelineTool)
 		}
 	default:
 		return nil
@@ -271,8 +331,15 @@ func (s *Store) claudeStoredAgentTimelinePage(sid, entryID, prompt string, befor
 			}
 			for _, field := range []string{"detail", "output", "path"} {
 				if value := S(entry, field); value != "" {
-					row[field] = providerTruncate(value, claudeAgentTimelineTool)
+					if field == "detail" && claudeFileEditTool(S(entry, "tool")) {
+						row[field] = value
+					} else {
+						row[field] = providerTruncate(value, claudeAgentTimelineTool)
+					}
 				}
+			}
+			if files := providerAnswerList(entry["files"]); len(files) != 0 {
+				row["files"] = slices.Clone(files)
 			}
 		default:
 			continue

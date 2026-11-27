@@ -83,13 +83,6 @@ import kotlinx.coroutines.launch
 
 private data class FolderChoice(val path: String, val name: String, val sub: String, val git: Boolean, val favorite: Boolean)
 
-private fun baseName(path: String) = path.replace('\\', '/').trimEnd('/').substringAfterLast('/').ifBlank { path }
-
-private fun parentOf(path: String): String {
-    val p = path.replace('\\', '/').trimEnd('/')
-    return if (p.contains('/')) p.substringBeforeLast('/') else ""
-}
-
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun NewSessionSheet(provider: String, onDismiss: () -> Unit, onCreated: (SessionInfo) -> Unit) {
@@ -120,13 +113,17 @@ fun NewSessionSheet(provider: String, onDismiss: () -> Unit, onCreated: (Session
     }
     LaunchedEffect(Unit) { reloadDirs() }
 
-    val favorites = dirs?.favorites.orEmpty().map { FolderChoice(it.path, it.name, shortPath(parentOf(it.path), 3), it.git, true) }
+    val favorites = dirs?.favorites.orEmpty().map {
+        FolderChoice(it.path, sessionFolderName(it.path, it.name), shortPath(sessionFolderParent(it.path), 3), it.git, true)
+    }
     val favKeys = favorites.map { it.path.lowercase() }.toSet()
     val recent = dirs?.recent.orEmpty()
         .filter { it.path.lowercase() !in favKeys }
         .map { r ->
             val who = r.providers.joinToString("/") { Providers.label(it) }
-            FolderChoice(r.path, r.name, listOf(shortPath(parentOf(r.path), 3), who, relativeTime(r.lastUsed)).filter { it.isNotBlank() }.joinToString(" · "), r.git, false)
+            val subtitle = listOf(shortPath(sessionFolderParent(r.path), 3), who, relativeTime(r.lastUsed))
+                .filter { it.isNotBlank() }.joinToString(" · ")
+            FolderChoice(r.path, sessionFolderName(r.path, r.name), subtitle, r.git, false)
         }
     val choices = favorites + if (showAll) recent else recent.take(6)
 
@@ -188,7 +185,7 @@ fun NewSessionSheet(provider: String, onDismiss: () -> Unit, onCreated: (Session
                     Column(Modifier.weight(1f)) {
                         Text(stringResource(R.string.screen_new_session_sheet_003), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSecondaryContainer)
                         Text(
-                            if (cwd.isBlank()) appString(R.string.screen_new_session_sheet_004) else baseName(cwd),
+                            if (cwd.isBlank()) appString(R.string.screen_new_session_sheet_004) else sessionFolderName(cwd),
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.SemiBold,
                             maxLines = 1,

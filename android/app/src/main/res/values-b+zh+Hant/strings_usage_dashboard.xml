@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="usage_dashboard_open">用量詳情</string>
+    <string name="usage_dashboard_account">帳戶資訊</string>
+    <string name="usage_dashboard_remaining_percent">%1$d%%</string>
+    <string name="usage_dashboard_change_amount">%1$+d 點</string>
+    <string name="usage_dashboard_change_increased">剩餘額度增加了 %1$d 個百分點</string>
+    <string name="usage_dashboard_change_decreased">剩餘額度減少了 %1$d 個百分點</string>
+    <string name="usage_dashboard_reset_pending">等待重設</string>
+    <string name="usage_dashboard_reset_unknown">重設時間未知</string>
+    <string name="usage_dashboard_sort">排序</string>
+    <string name="usage_dashboard_sort_remaining">剩餘最少</string>
+    <string name="usage_dashboard_sort_reset">即將重設</string>
+</resources>

@@ -35,6 +35,12 @@ func (p *nativeProvider) ensureWithCodexSettings(ctx context.Context, rec *Recor
 			rec = current
 		}
 	}
+	if p.name == "codex" && S(rec.Info, "codexAgentThread") != "" {
+		// Another request can have already forked this mirrored source.
+		if current := p.store.infoRecord(sid); current != nil {
+			rec = current
+		}
+	}
 	if p.name == "codex" && B(rec.Info, "desktop") {
 		return nil, errors.New("This conversation is open in Codex Desktop. It cannot be resumed in another process")
 	}
@@ -71,12 +77,28 @@ func (p *nativeProvider) ensureWithCodexSettings(ctx context.Context, rec *Recor
 			return nil, err
 		}
 		args := p.claudeArgs(rec, false)
+		resumePath, cleanupResume, err := p.stageClaudeAgentResume(rec)
+		if err != nil {
+			return nil, err
+		}
+		if resumePath != "" {
+			args = append(args, "--resume", resumePath, "--fork-session")
+		}
 		w, err := startProviderWire(bin, args, S(rec.Info, "cwd"), true, func(m M) { p.claudeMessage(sid, r, m) })
 		if err != nil {
+			if cleanupResume != nil {
+				cleanupResume()
+			}
 			p.mu.Lock()
 			delete(p.sessions, sid)
 			p.mu.Unlock()
 			return nil, err
+		}
+		if cleanupResume != nil {
+			go func() {
+				<-w.done
+				cleanupResume()
+			}()
 		}
 		r.SetWire(w)
 		p.mu.Lock()
@@ -134,7 +156,15 @@ func (p *nativeProvider) ensureWithCodexSettings(ctx context.Context, rec *Recor
 						params["serviceTier"] = "priority"
 					}
 				}
-				response, err = w.request(ctx, "thread/start", params)
+				if source := S(rec.Info, "codexAgentThread"); source != "" {
+					params["threadId"], params["excludeTurns"], params["ephemeral"] = source, true, false
+					response, err = w.request(ctx, "thread/fork", params)
+					if fork := S(providerMap(response["thread"]), "id"); err == nil && (fork == "" || fork == source) {
+						err = errors.New("Codex did not return a separate subagent conversation")
+					}
+				} else {
+					response, err = w.request(ctx, "thread/start", params)
+				}
 			}
 			if err == nil {
 				thread := providerMap(response["thread"])
@@ -209,7 +239,11 @@ func (p *nativeProvider) ensureWithCodexSettings(ctx context.Context, rec *Recor
 			}
 		}
 	}
-	p.store.Update(sid, M{"live": true, "externalId": r.External()}, false)
+	if p.name == "codex" && followsCodexAgent(rec.Info) {
+		p.store.finishCodexAgentMirror(sid, r.External())
+	} else {
+		p.store.Update(sid, M{"live": true, "externalId": r.External()}, false)
+	}
 	if p.name == "antigravity" {
 		p.watchAgyRoot(sid, r.External())
 	}
@@ -362,6 +396,9 @@ func (p *nativeProvider) claudeContextDetail(ctx context.Context, rec *Record) (
 		if wire := session.Wire(); wire != nil {
 			return wire.claudeContextUsage(ctx)
 		}
+	}
+	if usesClaudeAgentTranscript(rec.Info) {
+		return p.claudeAgentContextDetail(rec)
 	}
 	external := S(rec.Info, "externalId")
 	if external == "" {
@@ -633,10 +670,14 @@ func (p *nativeProvider) clearDisconnectedLocked(sid string, detach bool, reason
 }
 
 func (p *nativeProvider) cancelPending(sid string) {
+	p.cancelTurnPending(sid, "")
+}
+
+func (p *nativeProvider) cancelTurnPending(sid, turn string) {
 	p.mu.Lock()
 	ids := []string{}
 	for id, a := range p.pending {
-		if a.sid == sid {
+		if a.sid == sid && (turn == "" || S(a.request, "turnId") == turn) {
 			ids = append(ids, id)
 		}
 	}

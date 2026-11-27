@@ -130,6 +130,7 @@ import dev.remotecode.data.CommandInfo
 import dev.remotecode.data.Entry
 import dev.remotecode.data.ImagePayload
 import dev.remotecode.data.ThinkingModes
+import dev.remotecode.data.Providers
 import dev.remotecode.ui.common.ModelPicker
 import dev.remotecode.ui.common.concreteModel
 import dev.remotecode.ui.common.modelLabel
@@ -151,14 +152,17 @@ import dev.remotecode.data.ApiException
 import dev.remotecode.data.SelectedFile
 import dev.remotecode.data.MAX_FILE_ATTACHMENTS
 import dev.remotecode.data.connectionIdentity
+import dev.remotecode.data.isAgentTool
 import dev.remotecode.data.readSelectedFile
 import dev.remotecode.ui.common.ProviderBadge
 import dev.remotecode.ui.common.shortPath
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import java.io.ByteArrayOutputStream
+import java.security.MessageDigest
 
 @Composable
 private fun WrapMenuItem(label: Int, checked: Boolean, onChange: (Boolean) -> Unit) {
@@ -183,6 +187,7 @@ private data class ChatSubmission(
     val owner: dev.remotecode.data.ConnectionIdentity?,
     val quoteSource: dev.remotecode.data.ConnectionIdentity?,
     val quotes: List<CodeQuote>,
+    val composerBroker: Boolean,
 )
 
 /** 添付の下書きはプロセス内だけ保持する。 */
@@ -195,8 +200,8 @@ fun ChatScreen(
     onTerminals: (String) -> Unit = {},
     onOpenTerminal: (String) -> Unit = {},
     onProjectFiles: () -> Unit = {},
-    showWorkflowInForeground: Boolean = true,
-    onOpenWorkflowAgent: (Entry) -> Unit = {},
+    isForeground: Boolean = true,
+    onOpenAgentChat: (String) -> Unit = {},
 ) {
     val app = RemoteCodeApp.instance
     val repo = app.repository
@@ -237,6 +242,8 @@ fun ChatScreen(
     }
     var sending by remember(sessionId) { mutableStateOf(false) }
     var submission by remember(sessionId) { mutableStateOf<ChatSubmission?>(null) }
+    var pendingComposer by rememberSaveable(sessionId, chatServerToken) { mutableStateOf<String?>(null) }
+    var queuedComposerId by remember(sessionId) { mutableStateOf<String?>(null) }
     var readingFiles by remember(sessionId) { mutableStateOf(false) }
     val fileTransfer = remember(sessionId) { MutableStateFlow<String?>(null) }
     val uploadStatus by fileTransfer.collectAsState()
@@ -280,6 +287,30 @@ fun ChatScreen(
     val haptics = dev.remotecode.ui.common.rememberHaptics()
     var confirmTakeover by remember { mutableStateOf(false) }
     var showAgents by remember { mutableStateOf(false) }
+    var openingAgentId by remember(sessionId) { mutableStateOf<String?>(null) }
+    var agentOpenError by remember(sessionId) { mutableStateOf<String?>(null) }
+    fun openAgent(agent: Entry, provider: String) {
+        val target = chatTarget() ?: return
+        if (openingAgentId != null) return
+        openingAgentId = agent.id
+        scope.launch {
+            try {
+                val child = repo.openAgentChat(sessionId, provider, agent, target)
+                onOpenAgentChat(child.id)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                agentOpenError = e.message?.takeUnless { e is ApiException && e.code == 404 }
+                    ?: appString(R.string.chat_workflow_conversation_unavailable)
+            } finally {
+                openingAgentId = null
+            }
+        }
+    }
+    val openAgentAction = when (val provider = session?.provider) {
+        Providers.CLAUDE, Providers.CODEX -> OpenAgentAction(openingAgentId, conn is ConnState.Connected) { openAgent(it, provider) }
+        else -> null
+    }
     val workflowServer = remember(settings?.server) { settings?.server?.connectionIdentity() }
     var showWorkflow by key(sessionId, workflowServer) { rememberSaveable { mutableStateOf(false) } }
     val workflowSheetState = key(sessionId, workflowServer) { rememberSaveableStateHolder() }
@@ -297,16 +328,12 @@ fun ChatScreen(
         toolWrap = settings?.toolWrap ?: ToolWrapPreferences(),
     )
 
-    DisposableEffect(sessionId) {
-        repo.visibleSession.value = sessionId
-        onDispose { if (repo.visibleSession.value == sessionId) repo.visibleSession.value = null }
-    }
     LaunchedEffect(sessionId) { repo.loadTimeline(sessionId) }
     LaunchedEffect(session?.provider) { session?.provider?.let { p -> runCatching { repo.refreshModels(p) } } }
 
     val allEntries = timeline.entries
     val (entries, children) = remember(allEntries, display.thinking) { chatTimeline(allEntries, display.thinking) }
-    val agents = remember(allEntries) { allEntries.filter { it.kind == "tool" && it.tool == "Agent" } }
+    val agents = remember(allEntries) { allEntries.filter(Entry::isAgentTool) }
     val edits = remember(allEntries) { allEntries.filter { it.kind == "tool" && it.tool in EDIT_TOOLS } }
     val running = session?.isRunning == true || session?.isWaiting == true
     val backgroundCommandOnly = settings?.showBackgroundCommands == true && conn is ConnState.Connected && session?.isBackgroundCommandOnly == true
@@ -390,6 +417,8 @@ fun ChatScreen(
         if (submission !== sent || sent.owner != settings?.server?.connectionIdentity()) return
         sent.draft.acknowledge(input, inputRevision, attachments) { updateInput("") }
         sent.quoteSource?.let { source -> sent.quotes.forEach { CodeQuoteDrafts.remove(source, sessionId, it.id) } }
+        if (sent.composerBroker) pendingComposer = null
+        queuedComposerId = null
         submission = null
         follow = true
     }
@@ -406,6 +435,21 @@ fun ChatScreen(
             }
         }
     }
+    LaunchedEffect(sessionId) {
+        repo.composerDeliveries.collect { delivery ->
+            val sent = submission ?: return@collect
+            if (!sent.composerBroker || delivery.sessionId != sessionId || delivery.server.token != sent.owner?.token ||
+                delivery.clientMessageId != sent.draft.clientMessageId) return@collect
+            if (delivery.accepted) {
+                acknowledge(sent)
+            } else {
+                pendingComposer = null
+                queuedComposerId = null
+                submission = null
+                scope.launch { snackbar.showSnackbar(appString(R.string.chat_claude_composer_rejected)) }
+            }
+        }
+    }
 
     /** now は実行中の処理を止めて即時送信する。 */
     fun send(now: Boolean = false) {
@@ -416,9 +460,32 @@ fun ChatScreen(
         val text = codeQuotePrompt(typed, selectedQuotes)
         if (text.isEmpty() && attachments.isEmpty()) return
         val target = chatTarget()
+        val manualClaudeComposer = session?.provider == "claude" && session.watching
+        val composerBroker = manualClaudeComposer && target?.composerCredential != null
+        if (manualClaudeComposer && target != null) {
+            val unavailable = when {
+                composerBroker && meta?.claudeComposer != true || meta == null -> R.string.chat_claude_composer_unavailable
+                meta?.claudeComposer == true && !composerBroker -> R.string.chat_claude_composer_pair_again
+                else -> null
+            }
+            if (unavailable != null) {
+                scope.launch { snackbar.showSnackbar(appString(unavailable)) }
+                return
+            }
+        }
+        if (composerBroker && (attachments.isNotEmpty() || now)) {
+            val message = if (now) R.string.chat_claude_composer_send_now else R.string.chat_claude_composer_attachments
+            scope.launch { snackbar.showSnackbar(appString(message)) }
+            return
+        }
         if (now) haptics.reject() else haptics.confirm()
-        val draft = ComposerSubmission(input, inputRevision, attachments.toList())
-        val sent = ChatSubmission(draft, settings?.server?.connectionIdentity(), quoteSource, selectedQuotes)
+        val owner = settings?.server?.connectionIdentity()
+        val digest = if (composerBroker) MessageDigest.getInstance("SHA-256").digest(text.encodeToByteArray()).toHexString() else null
+        val retryId = pendingComposer?.takeIf { digest != null && it.substringAfter(':') == digest }?.substringBefore(':')
+        val draft = ComposerSubmission(input, inputRevision, attachments.toList(), retryId)
+        val sent = ChatSubmission(draft, owner, quoteSource, selectedQuotes, composerBroker)
+        if (digest != null) pendingComposer = "${draft.clientMessageId}:$digest"
+        if (queuedComposerId != draft.clientMessageId) queuedComposerId = null
         val imgs = draft.attachments.filterIsInstance<ImageAttachment>().map { it.payload }
         val selectedFiles = draft.attachments.filterIsInstance<FileAttachment>().map { it.file }
         submission = sent
@@ -452,19 +519,27 @@ fun ChatScreen(
                 // Codex のコマンドは専用 API、Claude は本文で送る。
                 val cmd = Regex("^[/\$]([^\\s]+)\\s*([\\s\\S]*)\$").find(text)
                 val known = cmd?.let { m -> commands?.firstOrNull { it.name == m.groupValues[1] } }
-                if (session?.provider == "codex" && known != null && imgs.isEmpty() && selectedFiles.isEmpty() && selectedQuotes.isEmpty()) {
+                val queued = if (session?.provider == "codex" && known != null && imgs.isEmpty() && selectedFiles.isEmpty() && selectedQuotes.isEmpty()) {
                     repo.api.runCommand(sessionId, known.name, cmd.groupValues[2].trim(), expectedServer = target)
+                    false
                 } else {
                     repo.api.send(
                         sessionId, text, imgs, now, files = fileIds, expectedServer = target,
                         quotedCode = selectedQuotes.isNotEmpty(), clientMessageId = draft.clientMessageId,
+                        manualClaudeComposer = manualClaudeComposer,
                     )
                 }
-                acknowledge(sent)
+                if (!queued) acknowledge(sent)
+                else if (submission === sent) queuedComposerId = draft.clientMessageId
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
                 if (draft.hasReceipt(repo.timeline(sessionId).value.entries)) acknowledge(sent)
+                if (composerBroker && e is ApiException && e.code == 422 && submission === sent) {
+                    pendingComposer = null
+                    queuedComposerId = null
+                    submission = null
+                }
                 if (!draft.acknowledged) failure = e.message ?: appString(R.string.chat_chat_screen_073)
             } finally {
                 fileTransfer.value = null
@@ -526,6 +601,7 @@ fun ChatScreen(
     }
 
     androidx.compose.runtime.CompositionLocalProvider(
+        LocalOpenAgent provides openAgentAction,
         LocalConversationQuote provides if (session != null && !sending && !readingFiles) { selected ->
             updateInput(appendConversationQuote(input, selected))
             showAgents = false
@@ -747,6 +823,12 @@ fun ChatScreen(
             Composer(
                 inputFocusRequester = composerFocus,
                 statusBar = {
+                    if (queuedComposerId != null) Text(
+                        stringResource(R.string.chat_claude_composer_queued),
+                        modifier = Modifier.padding(start = 8.dp, bottom = 6.dp),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                     PlanPanel(session?.plan, running, sessionId)
                 },
                 session = session,
@@ -790,7 +872,8 @@ fun ChatScreen(
                 },
                 onPickFiles = { pickFiles.launch(arrayOf("*/*")) },
                 onSend = { send() },
-                onSendNow = { send(now = true) },
+                onSendNow = if (session?.provider == "claude" && session.watching && meta?.claudeComposer == true) null
+                    else { { send(now = true) } },
                 onStop = { haptics.reject(); act { repo.api.interrupt(sessionId) } },
                 onUsage = { showUsage = true },
                 onBtw = if (session?.provider == "claude" || session?.provider == "codex") {
@@ -903,9 +986,9 @@ fun ChatScreen(
         )
     }
     androidx.compose.runtime.CompositionLocalProvider(androidx.compose.ui.platform.LocalUriHandler provides linkHandler) {
-        if (showAgents) AgentsSheet(agents, children, display, respond) { showAgents = false }
+        if (showAgents && isForeground) AgentsSheet(agents, children, display, respond) { showAgents = false }
         if (showFiles) ChangedFilesSheet(edits, display.toolWrap) { showFiles = false }
-        if (showWorkflow && showWorkflowInForeground && session?.provider == "claude") {
+        if (showWorkflow && isForeground && session?.provider == Providers.CLAUDE && openAgentAction != null) {
             val visiblePositions = remember(entries) {
                 entries.asReversed().mapIndexed { index, entry -> entry.id to index }.toMap()
             }
@@ -919,7 +1002,7 @@ fun ChatScreen(
                     timeline = allEntries,
                     onDismiss = ::dismissWorkflow,
                     canJumpToEntry = visiblePositions::containsKey,
-                    onOpenAgent = onOpenWorkflowAgent,
+                    openAgent = openAgentAction,
                     onJumpToEntry = { id ->
                         visiblePositions[id]?.let { position ->
                             dismissWorkflow()
@@ -931,6 +1014,13 @@ fun ChatScreen(
                 )
             }
         }
+    }
+    agentOpenError?.let { message ->
+        AlertDialog(
+            onDismissRequest = { agentOpenError = null },
+            text = { Text(message) },
+            confirmButton = { TextButton(onClick = { agentOpenError = null }) { Text(stringResource(R.string.core_close)) } },
+        )
     }
     if (showContext) ContextSheet(sessionId) { showContext = false }
     if (showCache) CacheSheet(sessionId) { showCache = false }
@@ -1131,7 +1221,7 @@ private fun Composer(
     onPick: () -> Unit,
     onPickFiles: () -> Unit,
     onSend: () -> Unit,
-    onSendNow: () -> Unit,
+    onSendNow: (() -> Unit)?,
     onStop: () -> Unit,
     onUsage: () -> Unit = {},
     /** null なら /btw を表示しない。 */
@@ -1341,7 +1431,7 @@ private fun Composer(
                             }
                         }
                         val canSend = input.isNotBlank() || attachments.isNotEmpty() || codeQuotes.isNotEmpty()
-                        if (running && canSend) {
+                        if (running && canSend && onSendNow != null) {
                             androidx.compose.material3.FilledTonalIconButton(
                                 onClick = onSendNow,
                                 enabled = !sending && !readingFiles,
@@ -1397,7 +1487,7 @@ private fun ChatFooter(session: dev.remotecode.data.SessionInfo?, display: ChatF
         usageMetrics(session.stats, display, money).forEach { add("${appString(it.label)} ${it.value}") }
         session.stats?.takeIf { it.bytes > 0 }?.let { add(appString(R.string.chat_chat_screen_006, bytesText(it.bytes))) }
     }
-    val hasContext = (session.context?.max ?: 0) > 0
+    val hasContext = session.context?.let { it.max > 0 || it.used > 0 } == true
     val canContext = session.provider in setOf("claude", "codex", "antigravity")
     val gitStatus = gitStatuses[session.id]
     val visible = display.orderedItems.filter { item ->
@@ -1469,26 +1559,34 @@ private fun bytesText(n: Long): String = when {
 
 @Composable
 private fun ContextRing(ctx: dev.remotecode.data.ContextUsage?, onClick: () -> Unit) {
-    val known = ctx != null && ctx.max > 0
-    val percent = if (known) ctx!!.percent else 0
+    val window = ctx?.takeIf { it.max > 0 }
+    val used = ctx?.used?.takeIf { it > 0 }
     val color = when {
-        !known -> MaterialTheme.colorScheme.onSurfaceVariant
-        percent >= 85 -> MaterialTheme.colorScheme.error
-        percent >= 65 -> MaterialTheme.colorScheme.tertiary
+        window == null -> MaterialTheme.colorScheme.onSurfaceVariant
+        window.percent >= 85 -> MaterialTheme.colorScheme.error
+        window.percent >= 65 -> MaterialTheme.colorScheme.tertiary
         else -> MaterialTheme.colorScheme.primary
     }
     Surface(onClick = onClick, shape = RoundedCornerShape(50), color = MaterialTheme.colorScheme.surfaceContainerHigh) {
         Row(Modifier.padding(horizontal = 8.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-            androidx.compose.material3.CircularProgressIndicator(
-                progress = { percent / 100f },
-                color = color,
-                trackColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
-                strokeWidth = 2.dp,
-                modifier = Modifier.size(13.dp),
-            )
+            if (window != null) {
+                androidx.compose.material3.CircularProgressIndicator(
+                    progress = { window.percent / 100f },
+                    color = color,
+                    trackColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                    strokeWidth = 2.dp,
+                    modifier = Modifier.size(13.dp),
+                )
+            } else {
+                Icon(Icons.Rounded.Memory, stringResource(R.string.chat_context), Modifier.size(13.dp), tint = color)
+            }
             Spacer(Modifier.size(5.dp))
             Text(
-                if (known) "$percent%  ${shortTokens(ctx!!.used)}/${shortTokens(ctx.max)}" else "–%",
+                when {
+                    window != null -> "${window.percent}%  ${shortTokens(window.used)}/${shortTokens(window.max)}"
+                    used != null -> stringResource(R.string.chat_context_used_tokens, shortTokens(used))
+                    else -> "–"
+                },
                 style = MaterialTheme.typography.labelSmall,
                 color = color,
             )

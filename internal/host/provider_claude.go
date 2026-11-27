@@ -32,20 +32,7 @@ func (p *nativeProvider) claudeMessage(sid string, r *nativeSession, msg M) {
 		return
 	}
 	if kind == "control_cancel_request" {
-		p.mu.Lock()
-		ids := []string{}
-		for id, pending := range p.pending {
-			if pending.sid == sid && fmt.Sprint(pending.rawID) == S(msg, "request_id") {
-				ids = append(ids, id)
-			}
-		}
-		p.mu.Unlock()
-		for _, id := range ids {
-			rec := p.store.Get(sid)
-			if rec != nil {
-				_ = p.respond(rec, M{"requestId": id, "choice": "__cancel"})
-			}
-		}
+		p.cancelClaudePermission(sid, r.Wire(), S(msg, "request_id"))
 		return
 	}
 	if parent == "" {
@@ -78,6 +65,9 @@ func (p *nativeProvider) claudeMessage(sid string, r *nativeSession, msg M) {
 				p.store.Update(sid, M{"mode": mode}, false)
 			}
 		case "task_started", "task_progress", "task_updated", "task_notification", "background_tasks_changed":
+			if msg["timestamp"] == nil && S(msg, "_transcript_hash") == "" {
+				msg["timestamp"] = nowMS()
+			}
 			p.store.claudeTaskMessage(sid, msg)
 		case "local_command_output":
 			p.store.Add(sid, M{"kind": "assistant", "text": S(msg, "content")})
@@ -87,13 +77,19 @@ func (p *nativeProvider) claudeMessage(sid string, r *nativeSession, msg M) {
 		typ := S(event, "type")
 		index := int(N(event, "index"))
 		key := fmt.Sprintf("%s:block:%d", parent, index)
+		messageKey := parent + ":message"
+		partialThinkingKey := parent + ":partial-thinking"
 		switch typ {
 		case "message_start":
 			m := providerMap(event["message"])
-			r.SetParent(parent+":message", S(m, "id"))
+			r.SetParent(messageKey, S(m, "id"))
+			r.SetParent(partialThinkingKey, "")
+		case "message_stop":
+			r.SetParent(messageKey, "")
 		case "content_block_start":
 			block := providerMap(event["content_block"])
-			id := r.Parent(parent+":message") + fmt.Sprintf("-%d", index)
+			messageID := r.Parent(messageKey)
+			id := fmt.Sprintf("%s-%d", messageID, index)
 			if S(block, "type") == "tool_use" {
 				id = S(block, "id")
 			}
@@ -101,7 +97,9 @@ func (p *nativeProvider) claudeMessage(sid string, r *nativeSession, msg M) {
 				id = NewID()
 			}
 			r.SetParent(key, id)
-			r.SetParent(claudeStreamBlockKey(parent, r.Parent(parent+":message"), index), id)
+			if messageID != "" || S(block, "type") != "thinking" {
+				r.SetParent(claudeStreamBlockKey(parent, messageID, index), id)
+			}
 			entry := M{"id": id}
 			if parent != "" {
 				entry["parent"] = parent
@@ -115,6 +113,10 @@ func (p *nativeProvider) claudeMessage(sid string, r *nativeSession, msg M) {
 				entry["kind"] = "thinking"
 				entry["text"] = S(block, "thinking")
 				entry["streaming"] = true
+				setClaudeLiveThinking(entry, r, messageID)
+				if r.Remote() && messageID == "" {
+					r.SetParent(partialThinkingKey, id)
+				}
 			case "tool_use":
 				providerMerge(entry, p.describeClaudeTool(S(block, "name"), providerMap(block["input"])))
 				entry["status"] = "running"
@@ -124,10 +126,28 @@ func (p *nativeProvider) claudeMessage(sid string, r *nativeSession, msg M) {
 			p.store.Add(sid, entry)
 		case "content_block_delta":
 			id := r.Parent(key)
+			delta := providerMap(event["delta"])
 			if id == "" {
+				if r.Remote() && S(delta, "type") == "thinking_delta" && S(delta, "thinking") != "" {
+					// An existing PC turn may already have emitted the block start.
+					messageID := r.Parent(messageKey)
+					id = NewID()
+					if messageID != "" {
+						id = fmt.Sprintf("%s-%d", messageID, index)
+						r.SetParent(claudeStreamBlockKey(parent, messageID, index), id)
+					} else {
+						r.SetParent(partialThinkingKey, id)
+					}
+					r.SetParent(key, id)
+					entry := M{"id": id, "kind": "thinking", "text": S(delta, "thinking"), "streaming": true}
+					setClaudeLiveThinking(entry, r, messageID)
+					if parent != "" {
+						entry["parent"] = parent
+					}
+					p.store.Add(sid, entry)
+				}
 				return
 			}
-			delta := providerMap(event["delta"])
 			switch S(delta, "type") {
 			case "text_delta":
 				p.store.Delta(sid, id, "text", S(delta, "text"))
@@ -141,6 +161,7 @@ func (p *nativeProvider) claudeMessage(sid string, r *nativeSession, msg M) {
 		case "content_block_stop":
 			if id := r.Parent(key); id != "" {
 				p.store.Patch(sid, id, M{"streaming": false})
+				r.SetParent(key, "")
 			}
 		}
 	case "assistant":
@@ -174,6 +195,18 @@ func (p *nativeProvider) claudeMessage(sid string, r *nativeSession, msg M) {
 			case "thinking":
 				entry["kind"] = "thinking"
 				entry["text"] = S(block, "thinking")
+				stream := r
+				if S(msg, "_transcript_hash") != "" {
+					stream = p.session(sid)
+					entry["ts"] = providerStamp(msg["timestamp"])
+				}
+				var partial string
+				if stream != nil && stream.Remote() {
+					partial = stream.Parent(parent + ":partial-thinking")
+				}
+				if p.store.finishClaudeLiveThinking(sid, partial, entry) {
+					continue
+				}
 			case "tool_use":
 				providerMerge(entry, p.describeClaudeTool(S(block, "name"), providerMap(block["input"])))
 				entry["status"] = "running"
@@ -192,7 +225,11 @@ func (p *nativeProvider) claudeMessage(sid string, r *nativeSession, msg M) {
 				status = "error"
 			}
 			if status != "" {
-				p.store.Patch(sid, parent, M{"status": status, "progress": S(msg, "result")})
+				stamp := claudeTaskTimestamp(msg["timestamp"])
+				if stamp == 0 {
+					stamp = nowMS()
+				}
+				p.store.claudeTaskMessage(sid, M{"subtype": "task_notification", "tool_use_id": parent, "status": status, "summary": S(msg, "result"), "timestamp": stamp})
 			}
 			return
 		}
@@ -339,6 +376,7 @@ func (p *nativeProvider) claudeUserMessage(sid string, fromPC bool, msg M) {
 		if !p.store.claudeTaskLaunchResult(sid, id, msg, block) {
 			p.store.Patch(sid, id, M{"output": providerText(block["content"]), "status": status})
 		}
+		p.store.claudeTaskResumeResult(sid, msg, block)
 		p.addToolMedia(sid, id, block["content"])
 		if status == "done" {
 			for _, video := range p.store.claudeSentVideos(sid, id) {
@@ -351,6 +389,24 @@ func (p *nativeProvider) claudeUserMessage(sid string, fromPC bool, msg M) {
 	}
 	msg = p.claudeSkillMessage(sid, msg)
 	entries := claudeUserTextEntries(msg, fromPC)
+	if claudeTaskNotificationOrigin(msg) {
+		entries = slices.DeleteFunc(entries, func(entry M) bool {
+			text, events := splitClaudeTaskNotifications(S(entry, "text"))
+			if len(events) == 0 {
+				return false
+			}
+			for _, event := range events {
+				event["timestamp"] = msg["timestamp"]
+				if event["timestamp"] == nil && S(msg, "_transcript_hash") == "" {
+					event["timestamp"] = nowMS()
+				}
+				event["run_id"] = S(providerMap(msg["origin"]), "runId")
+				p.store.claudeTaskMessage(sid, event)
+			}
+			entry["text"] = text
+			return text == ""
+		})
+	}
 	if media, videos := p.claudeBlockMedia(sid, blocks); len(media) > 0 || len(videos) > 0 {
 		if len(entries) == 0 {
 			entry := M{"id": S(msg, "uuid"), "kind": "user", "title": "From PC", "text": ""}
@@ -610,6 +666,39 @@ func providerCrossSession(entry M) {
 	entry["messageOrigin"] = "peer"
 	entry["title"] = "Cross-session message"
 }
+
+// A cancellation sent by Claude only settles our copy of the request.
+func (p *nativeProvider) cancelClaudePermission(sid string, wire *providerWire, requestID string) {
+	if wire == nil || requestID == "" {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	count, removed := 0, false
+	for id, request := range p.pending {
+		if request.sid != sid {
+			continue
+		}
+		if request.wire == wire && fmt.Sprint(request.rawID) == requestID {
+			delete(p.pending, id)
+			p.store.patchEntry(sid, request.entry, M{"status": "cancelled"}, "pending")
+			removed = true
+			continue
+		}
+		count++
+	}
+	if !removed {
+		return
+	}
+	patch := M{"pending": count}
+	if count == 0 {
+		if rec := p.store.infoRecord(sid); rec != nil && S(rec.Info, "status") == "waiting" {
+			patch["status"] = "running"
+		}
+	}
+	p.store.Update(sid, patch, false)
+}
+
 func (p *nativeProvider) addPermission(sid string, w *providerWire, rawID any, method string, request M, tool string, input M) {
 	if p.store.Get(sid) == nil {
 		if w != nil {

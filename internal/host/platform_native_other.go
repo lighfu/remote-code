@@ -42,7 +42,7 @@ func platformIsProcess(pid int, name string) bool {
 	out, err := exec.CommandContext(ctx, "ps", "-p", strconv.Itoa(pid), "-o", "comm=").Output()
 	return err == nil && filepath.Base(strings.TrimSpace(string(out))) == name
 }
-func platformPTY(shell, cwd string, cols, rows int) (terminalPTY, error) {
+func platformPTY(executable, cwd string, cols, rows int, env []string, args ...string) (terminalPTY, error) {
 	return nil, errors.New("interactive terminals require Windows ConPTY")
 }
 

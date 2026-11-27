@@ -181,14 +181,35 @@ func (p *nativeProvider) claudeWatchRuntime(ctx context.Context, rec *Record) (*
 	}
 	p.startMu.Lock()
 	defer p.startMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if r := p.session(sid); r != nil {
 		return r, nil
 	}
 	current := p.store.Get(sid)
-	if current == nil || !B(current.Info, "watching") || S(current.Info, "externalId") != S(rec.Info, "externalId") {
+	if current == nil || !B(current.Info, "watching") || B(current.Info, "archived") || S(current.Info, "externalId") != S(rec.Info, "externalId") {
 		return nil, errors.New("The watched Claude conversation changed")
 	}
 	return p.startClaudeRemote(ctx, current, &nativeSession{external: S(current.Info, "externalId")})
+}
+
+func (p *nativeProvider) claimClaudeWatchStream(rec *Record) bool {
+	// The startup follower may not have restored live yet when the phone reconnects.
+	if !B(rec.Info, "watching") || B(rec.Info, "archived") || S(rec.Info, "externalId") == "" {
+		return false
+	}
+	sid := S(rec.Info, "id")
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed || p.sessions[sid] != nil || time.Since(p.claudeWatchAttempts[sid]) < 30*time.Second {
+		return false
+	}
+	if p.claudeWatchAttempts == nil {
+		p.claudeWatchAttempts = map[string]time.Time{}
+	}
+	p.claudeWatchAttempts[sid] = time.Now()
+	return true
 }
 
 func (p *nativeProvider) sendClaudeAutoCompact(r *nativeSession, tokens any) error {
@@ -227,7 +248,11 @@ func (p *nativeProvider) startClaudeRemote(ctx context.Context, rec *Record, r *
 	}
 	sid := S(rec.Info, "id")
 	activate := make(chan struct{})
-	w, err := connectClaudeRemote(ctx, bridge, func(msg M) { <-activate; p.claudeMessage(sid, r, msg) })
+	connect := p.claudeRemoteConnect
+	if connect == nil {
+		connect = connectClaudeRemote
+	}
+	w, err := connect(ctx, bridge, func(msg M) { <-activate; p.claudeMessage(sid, r, msg) })
 	if err != nil {
 		close(activate)
 		return nil, err
@@ -249,7 +274,6 @@ func (p *nativeProvider) startClaudeRemote(ctx context.Context, rec *Record, r *
 	close(activate)
 	init, err := w.request(ctx, "initialize", M{"forwardSubagentText": true, "agentProgressSummaries": true})
 	if err != nil {
-		_ = w.close()
 		p.mu.Lock()
 		if p.sessions[sid] == r {
 			delete(p.sessions, sid)
@@ -258,6 +282,7 @@ func (p *nativeProvider) startClaudeRemote(ctx context.Context, rec *Record, r *
 			}
 		}
 		p.mu.Unlock()
+		_ = w.close()
 		return nil, err
 	}
 	p.rememberClaudeInit(S(rec.Info, "cwd"), init)
@@ -292,6 +317,8 @@ func claudeRemoteContextDetail(ctx context.Context, bridge string) (M, error) {
 }
 
 var errClaudeRemoteUnauthorized = errors.New("Claude Remote Control authentication was rejected. Check the Claude Code sign-in on the PC, then reconnect.")
+
+const claudeRemoteStableStream = 30 * time.Second
 
 func claudeRemoteRequest(client *http.Client, request *http.Request, readToken func() (string, error)) (*http.Response, error) {
 	token, err := readToken()
@@ -412,7 +439,8 @@ func startRemoteProviderWire(startCtx context.Context, client *http.Client, base
 			}
 			w.receive(payload)
 		}
-		for attempt := 0; attempt < 12; attempt++ {
+		failures := 0
+		for {
 			if ctx.Err() != nil {
 				return
 			}
@@ -446,7 +474,9 @@ func startRemoteProviderWire(startCtx context.Context, client *http.Client, base
 				finish(err)
 				return
 			}
+			stable := false
 			if err == nil && response.StatusCode == 200 {
+				connectedAt := time.Now()
 				err = readProviderSSE(response.Body, func(event, id, data string) {
 					if event != "client_event" && event != "ephemeral_event" {
 						return
@@ -522,6 +552,8 @@ func startRemoteProviderWire(startCtx context.Context, client *http.Client, base
 					}
 					receive(payload)
 				})
+				// A short-lived HTTP 200 must not hide a series of disconnects.
+				stable = time.Since(connectedAt) >= claudeRemoteStableStream
 				_ = response.Body.Close()
 			} else if response != nil {
 				_ = response.Body.Close()
@@ -529,17 +561,25 @@ func startRemoteProviderWire(startCtx context.Context, client *http.Client, base
 			if ctx.Err() != nil {
 				return
 			}
-			if err != nil && attempt == 11 {
+			if stable {
+				failures = 0
+			} else {
+				failures++
+			}
+			if failures >= 12 {
+				if err == nil {
+					err = errors.New("Remote Control reconnect limit reached")
+				}
 				finish(err)
 				return
 			}
+			backoff := time.Duration(min(30, 1<<min(max(failures-1, 0), 5))) * time.Second
 			select {
 			case <-ctx.Done():
 				return
-			case <-time.After(time.Duration(min(30, 1<<min(attempt, 5))) * time.Second):
+			case <-time.After(backoff):
 			}
 		}
-		finish(errors.New("Remote Control reconnect limit reached"))
 	}()
 	select {
 	case err := <-ready:

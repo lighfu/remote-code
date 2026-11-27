@@ -8,14 +8,73 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
 func testClaudeRemoteToken() (string, error) { return "test-secret", nil }
+
+type providerRemoteTestTransport func(*http.Request) (*http.Response, error)
+
+func (f providerRemoteTestTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestProviderRemoteReconnectBudgetResetsAfterStableStreams(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// More stable streams than the old lifetime limit, then a sustained outage.
+		const stableConnections = 13
+		attempts := 0
+		client := &http.Client{Transport: providerRemoteTestTransport(func(r *http.Request) (*http.Response, error) {
+			attempts++
+			connection := attempts
+			cursor := ""
+			if connection > 1 {
+				cursor = strconv.Itoa(connection - 1)
+			}
+			if got := r.Header.Get("Last-Event-ID"); r.Method != http.MethodGet || got != cursor {
+				t.Errorf("Reconnect %d: method %s, cursor %q, want GET with cursor %q", connection, r.Method, got, cursor)
+			}
+			reader, writer := io.Pipe()
+			go func() {
+				defer writer.Close()
+				fmt.Fprintf(writer, "event: client_event\nid: %d\ndata: {\"source\":\"worker\",\"payload\":{\"type\":\"system\",\"subtype\":\"status\"}}\n\n", connection)
+				if connection <= stableConnections {
+					select {
+					case <-r.Context().Done():
+					case <-time.After(claudeRemoteStableStream):
+					}
+				}
+			}()
+			return &http.Response{StatusCode: http.StatusOK, Body: reader}, nil
+		})}
+		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Minute)
+		defer cancel()
+		exited := make(chan string, 1)
+		w, err := startRemoteProviderWire(ctx, client, "http://remote.test/events", "cse-example", testClaudeRemoteToken, func(m M) {
+			if reason := S(m, "_exit"); reason != "" {
+				exited <- reason
+			}
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer w.close()
+		select {
+		case reason := <-exited:
+			if reason != "Remote Control reconnect limit reached" || attempts != stableConnections+12 {
+				t.Fatalf("Reconnect exited after %d connections: %s", attempts, reason)
+			}
+		case <-ctx.Done():
+			t.Fatal("Short-lived streams did not exhaust the reconnect budget")
+		}
+	})
+}
 
 func TestProviderRemoteRefreshesTokenWithoutDuplicatingMessage(t *testing.T) {
 	var credentials atomic.Value

@@ -60,4 +60,26 @@ class PairedServersTest {
         assertNull(paired.forget(desktop.token))
         assertEquals(listOf(desktop), paired.forget(laptop.token)?.all)
     }
+
+    @Test fun composerCredentialStaysWithItsPcAndOriginalAddress() {
+        val key = "a".repeat(64)
+        val original = desktop.copy(composerCredential = composerCredential(desktop.url, key))
+        val fromQr = PairedServers(original, listOf(laptop))
+        val prefs = preferencesOf().toMutablePreferences()
+
+        SettingsStore.writePairedServers(prefs, requireNotNull(fromQr.select(laptop.token)))
+        val switched = SettingsStore.readPairedServers(prefs)
+        assertNull(switched.active?.composerCredential)
+        assertEquals(key, switched.inactive.single().composerKeyForSend())
+        SettingsStore.writePairedServers(prefs, requireNotNull(switched.select(desktop.token)))
+        assertEquals(key, SettingsStore.readPairedServers(prefs).active?.composerKeyForSend())
+
+        val differentRoute = SettingsStore.readPairedServers(prefs).pair(desktop.copy(url = "http://localhost:9000"))
+        assertEquals(original.composerCredential, differentRoute.active?.composerCredential)
+        assertNull(differentRoute.active?.composerKeyForSend())
+        assertNull(composerCredential("https://example.test/?token=other", key))
+        assertNull(composerCredential("http://example.test", key))
+        assertNull(composerCredential(desktop.url, "secret"))
+        assertEquals(false, original.toString().contains(key))
+    }
 }

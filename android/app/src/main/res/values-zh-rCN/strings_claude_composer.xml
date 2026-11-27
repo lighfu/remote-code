@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="chat_claude_composer_pair_again">此连接无法使用 Claude 发送凭据。请重新扫描电脑上的配对二维码。</string>
+    <string name="chat_claude_composer_attachments">向正在监控的 Claude 会话以本人身份发送消息时支持文本。请移除附件后发送。</string>
+    <string name="chat_claude_composer_send_now">请使用普通发送按钮向正在监控的 Claude 会话发送消息。Claude 将在下一轮收到消息。</string>
+    <string name="chat_claude_composer_queued">正在等待 Claude 接收消息</string>
+    <string name="chat_claude_composer_rejected">Claude 未接受该消息。草稿已保留。</string>
+    <string name="chat_claude_composer_unavailable">Claude 的本人发送功能不可用。请检查连接和电脑上的 Remote Code 服务器版本。</string>
+</resources>

@@ -6,6 +6,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
@@ -32,15 +33,21 @@ import dev.remotecode.RemoteCodeApp
 import dev.remotecode.data.*
 import dev.remotecode.i18n.appString
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.timeout
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import java.io.EOFException
-import java.io.IOException
-import java.net.SocketException
-import java.net.SocketTimeoutException
+import java.io.InterruptedIOException
+import kotlin.time.Duration.Companion.seconds
 
 private data class VisibleFrame(val image: DesktopFrame, val capturedAt: Long) {
     fun fresh() = SystemClock.elapsedRealtime() - capturedAt < FrameLifetimeMs
@@ -49,27 +56,41 @@ private data class VisibleFrame(val image: DesktopFrame, val capturedAt: Long) {
 private data class DesktopInputNotice(val message: String, val rejected: RejectedDesktopFrame? = null)
 
 private const val FrameLifetimeMs = 5_000L
+private const val RecoveryBitrateKbps = 6_000
+private const val RecoveryFps = 12
 private const val AllDisplays = "all"
+private const val DesktopNoticeClearDelayMs = 3_000L
+private const val DesktopNoticeChangeDelayMs = 750L
+private const val DesktopNoticeShowDelayMs = 200L
+
+@Composable
+private fun rememberDesktopNotice(message: String?, enabled: Boolean, vararg resetKeys: Any?): String? {
+    var visible by remember(enabled, *resetKeys) { mutableStateOf<String?>(null) }
+    LaunchedEffect(message, enabled, *resetKeys) {
+        if (enabled && visible != message) {
+            delay(when {
+                message == null -> DesktopNoticeClearDelayMs
+                visible == null -> DesktopNoticeShowDelayMs
+                else -> DesktopNoticeChangeDelayMs
+            })
+            visible = message
+        }
+    }
+    return visible
+}
 
 internal fun layoutNeedsMonitorRefresh(previous: String?, frame: String, monitorLayout: String?): Boolean =
     previous != frame && if (monitorLayout != null) monitorLayout != frame else previous != null
 
-private fun temporaryFrameFailure(error: Exception): Boolean =
-    error.cause is IOException || error is SocketException || error is SocketTimeoutException || error is EOFException ||
-        (error is ApiException && (error.code in listOf(408, 425, 429) || error.code in 500..504 && error.code != 501))
-
 private fun desktopFailureLog(error: Exception): String {
-    val status = when (error) {
-        is DesktopStreamHttpError -> error.status
-        is ApiException -> error.code.takeIf { it != 0 }
-        else -> null
-    }
+    val status = desktopFailureStatus(error).takeIf { it != 0 }
     if (status == 429) return appString(R.string.desktop_log_busy)
     val detail = status?.let { "HTTP $it" } ?: (error.cause ?: error).javaClass.simpleName
     return appString(R.string.desktop_log_failure, detail)
 }
 
 @Composable
+@OptIn(FlowPreview::class)
 internal fun DesktopScreen(onBack: () -> Unit) {
     val repo = RemoteCodeApp.instance.repository
     val identity by repo.activeServerIdentity.collectAsState()
@@ -88,6 +109,8 @@ internal fun DesktopScreen(onBack: () -> Unit) {
     var help by remember { mutableStateOf(false) }
     var surface by remember(identity, display) { mutableStateOf<DesktopSurface?>(null) }
     var zoom by remember(identity, display) { mutableFloatStateOf(1f) }
+    val canZoomOut by remember(identity, display) { derivedStateOf { zoom > 1f } }
+    val canZoomIn by remember(identity, display) { derivedStateOf { zoom < MaxDesktopZoom } }
     var refresh by remember { mutableIntStateOf(0) }
     val log = remember(identity, display) { DesktopEventLog() }
     var displayRefresh by remember { mutableIntStateOf(0) }
@@ -96,8 +119,11 @@ internal fun DesktopScreen(onBack: () -> Unit) {
     var awaitingLayout by remember(identity, display) { mutableStateOf<String?>(null) }
     val supportsNative = capabilities?.nativeResolution == true
     val resolution = if (!supportsNative && prefs.resolution == DesktopResolution.Native) DesktopResolution.High else prefs.resolution
+    var pausedAt by remember(identity, display, active) { mutableStateOf<Long?>(null) }
+    var inputReset by remember(identity, display, active) { mutableIntStateOf(0) }
     val control = prefs.control && capabilities != null && awaitingLayout == null &&
         (capabilities?.layout == null || capabilities?.layout == seenLayout)
+    val inputEnabled = control && pausedAt == null
     val displays = capabilities?.displays.orEmpty()
     val captures = remember(capabilities) { capabilities?.captureMethods.orEmpty().filter { it in setOf("auto", "gdi", "dxgi") }.ifEmpty { listOf("gdi") } }
     val codecs = remember(capabilities) { capabilities?.codecs.orEmpty().filter { it in setOf("jpeg", "png") }.ifEmpty { listOf("jpeg") } }
@@ -120,7 +146,9 @@ internal fun DesktopScreen(onBack: () -> Unit) {
         else DesktopAutoBitrate(64_000, 120_000)
     }
     var autoKbps by remember(autoBitrate) { mutableIntStateOf(autoBitrate.initialKbps) }
-    val autoEnabled = supportsBitrate && prefs.bitrateMbps == 0
+    val adaptiveVideo = prefs.bitrateMbps == 0
+    var reducedVideo by remember(frameRate, adaptiveVideo, prefs.fps) { mutableStateOf(false) }
+    val autoEnabled = supportsBitrate && adaptiveVideo
     val bitrateKbps = when {
         !supportsBitrate || prefs.bitrateMbps < 0 -> null
         autoEnabled -> autoKbps
@@ -128,12 +156,17 @@ internal fun DesktopScreen(onBack: () -> Unit) {
     }
     var debugStats by remember(frameRate) { mutableStateOf<DesktopDebugStats?>(null) }
     var inputNotice by remember(identity, display, active) { mutableStateOf<DesktopInputNotice?>(null) }
-    val inputError = inputNotice?.message
-    var clipboardError by remember(identity, prefs.clipboard) { mutableStateOf<String?>(null) }
+    val inputError = rememberDesktopNotice(inputNotice?.message, active && prefs.control && pausedAt == null, identity, display)
+    var clipboardFailure by remember(identity, prefs.clipboard, active) { mutableStateOf<String?>(null) }
     var lastPoint by remember(identity, display) { mutableStateOf<Pair<String, DesktopPoint>?>(null) }
     var draft by remember(identity) { mutableStateOf("") }
     val inputLayout = seenLayout
-    val commands = remember(identity, display, resolution, capture, codec, touchpad, liveDrag, active, control, refresh, inputLayout) { DesktopInputQueue() }
+    var motionDisabled by remember(identity, display, active, refresh) { mutableStateOf(false) }
+    val supportsMotion = capabilities?.motionStream == true && !motionDisabled
+    val mergeRelativeMotion = display != AllDisplays || displays.size <= 1
+    val commands = remember(identity, display, resolution, capture, codec, touchpad, liveDrag, active, inputEnabled, refresh, inputReset,
+        inputLayout, supportsMotion, mergeRelativeMotion) { DesktopInputQueue(mergeRelativeMotion) }
+    val currentCommands by rememberUpdatedState(commands)
     var sendingText by remember(commands) { mutableStateOf(false) }
     DisposableEffect(commands) {
         onDispose {
@@ -141,6 +174,18 @@ internal fun DesktopScreen(onBack: () -> Unit) {
             surface?.cancelGestures()
             surface?.resetCursorPrediction()
         }
+    }
+
+    fun pauseDesktop(at: Long = SystemClock.elapsedRealtime()) {
+        if (pausedAt != null) return
+        pausedAt = at
+        frameError = null
+        inputNotice = null
+        lastPoint = null
+        inputReset++
+        currentCommands.close()
+        surface?.cancelGestures()
+        surface?.resetCursorPrediction()
     }
 
     fun updatePreferences(next: DesktopPreferences) {
@@ -154,9 +199,10 @@ internal fun DesktopScreen(onBack: () -> Unit) {
             delay(1000L)
             val now = SystemClock.elapsedRealtime()
             val sample = telemetry.sample(now, drawnRate.fps(now))
-            if (autoEnabled) {
+            if (autoEnabled && pausedAt == null) {
                 val next = autoBitrate.nextKbps(autoKbps, sample)
                 if (next != autoKbps) {
+                    if (reducedVideo && next > RecoveryBitrateKbps) reducedVideo = false
                     log.add(appString(R.string.desktop_log_auto_target, next / 1000f))
                     autoKbps = next
                 }
@@ -196,8 +242,15 @@ internal fun DesktopScreen(onBack: () -> Unit) {
                 throw e
             } catch (e: Exception) {
                 log.add(desktopFailureLog(e))
-                displayError = e.localizedMessage ?: appString(R.string.desktop_invalid_frame)
-                if (awaitingLayout == null || !temporaryFrameFailure(e)) break
+                if (desktopFailureStatus(e) == DesktopPausedStatus) {
+                    pauseDesktop()
+                    retryMs = 1000L
+                    delay(retryMs)
+                    continue
+                } else {
+                    displayError = e.localizedMessage ?: appString(R.string.desktop_invalid_frame)
+                }
+                if (!temporaryDesktopFailure(e)) break
             }
             delay(retryMs)
             retryMs = (retryMs * 2).coerceAtMost(30_000L)
@@ -210,10 +263,15 @@ internal fun DesktopScreen(onBack: () -> Unit) {
     val regions = capabilities?.regionFrames == true
     val ready = capabilities != null || displayError != null
     LaunchedEffect(target, active, display, resolution, refresh, capture, codec, streaming, conditional, separateCursor, regions, ready,
-        prefs.fps, bitrateKbps, autoBitrate, prefs.decodeColor, prefs.decodeLatest, compression) {
+        prefs.fps, bitrateKbps, adaptiveVideo, autoBitrate, prefs.decodeColor, prefs.decodeLatest, compression) {
         if (target == null || !active || !ready) return@LaunchedEffect
         val decodeColor = prefs.decodeColor
-        fun receive(image: DesktopFrame, validatedAt: Long) {
+        fun receive(image: DesktopFrame, validatedAt: Long): Boolean {
+            pausedAt?.let {
+                if (validatedAt < it) return false
+                pausedAt = null
+                autoBitrate.newStream()
+            }
             if (seenLayout != image.layout) {
                 if (layoutNeedsMonitorRefresh(seenLayout, image.layout, capabilities?.layout)) {
                     awaitingLayout = image.layout
@@ -236,39 +294,69 @@ internal fun DesktopScreen(onBack: () -> Unit) {
                 inputNotice = null
             }
             frameError = null
+            return true
+        }
+        fun reduceVideo() {
+            if (!autoEnabled || reducedVideo || pausedAt != null) return
+            reducedVideo = true
+            if (autoKbps > RecoveryBitrateKbps) {
+                log.add(appString(R.string.desktop_log_auto_target, RecoveryBitrateKbps / 1000f))
+                autoKbps = RecoveryBitrateKbps
+            }
         }
         try {
             val retry = DesktopStreamRetry(streaming)
             var pollReady = false
+            var previousPoll: DesktopFrame? = null
             while (true) {
                 if (retry.due(SystemClock.elapsedRealtime())) {
                     var streamReady = false
+                    previousPoll = null
                     log.add(appString(R.string.desktop_log_connect, codec.uppercase()))
                     try {
                         autoBitrate.newStream()
-                        desktop.stream(target, display, resolution, capture, codec, separateCursor, prefs.fps, regions,
+                        val streamResolution = if (reducedVideo) DesktopResolution.Standard else resolution
+                        val streamFps = if (reducedVideo) prefs.fps.coerceAtMost(RecoveryFps) else prefs.fps
+                        val frames = desktop.stream(target, display, streamResolution, capture, codec, separateCursor, streamFps, regions,
                             bitrateKbps, decodeColor = decodeColor, decodeLatest = prefs.decodeLatest, compression = compression,
                             onPayloadBytes = { telemetry.addBytes(it.toLong()) })
-                            .collect { (at, image) ->
-                                if (!streamReady) {
-                                    log.add(appString(R.string.desktop_log_ready, image.image.width, image.image.height))
-                                    streamReady = true
-                                    pollReady = false
-                                }
-                                if (autoEnabled) autoBitrate.received(SystemClock.elapsedRealtime(), image.headers.frameAt)
-                                receive(image, at)
-                                retry.connected()
+                        // A trickling packet can avoid the read-idle timeout without ever producing a usable image.
+                        (if (autoEnabled) frames.timeout(20.seconds) else frames).collect { (at, image) ->
+                            if (image.headers.paused) {
+                                pauseDesktop(at)
+                                if (frame == null) frame = VisibleFrame(image, at)
+                                return@collect
                             }
+                            if (!receive(image, at)) return@collect
+                            if (!streamReady) {
+                                log.add(appString(R.string.desktop_log_ready, image.image.width, image.image.height))
+                                streamReady = true
+                                pollReady = false
+                            }
+                            val now = SystemClock.elapsedRealtime()
+                            if (autoEnabled) autoBitrate.received(now, image.headers.frameAt)
+                            retry.received(now)
+                        }
+                        if (!streamReady) reduceVideo()
                         log.add(appString(R.string.desktop_log_ended))
                         val now = SystemClock.elapsedRealtime()
                         retry.interrupted(now)
                         log.add(appString(R.string.desktop_log_retry, retry.waitSeconds(now)))
-                    } catch (e: CancellationException) {
-                        throw e
                     } catch (_: DesktopStreamUnsupported) {
                         retry.unsupported()
                         log.add(appString(R.string.desktop_log_fallback))
-                    } catch (e: IOException) {
+                    } catch (e: Exception) {
+                        val frameTimeout = e is TimeoutCancellationException
+                        if (e is CancellationException) {
+                            if (!frameTimeout) throw e
+                            currentCoroutineContext().ensureActive()
+                        } else if (!temporaryDesktopFailure(e)) throw e
+                        val status = desktopFailureStatus(e)
+                        if (status == DesktopPausedStatus) {
+                            pauseDesktop()
+                        } else if ((!streamReady || frameTimeout || e is InterruptedIOException) && status != 429) {
+                            reduceVideo()
+                        }
                         log.add(desktopFailureLog(e))
                         val now = SystemClock.elapsedRealtime()
                         retry.interrupted(now)
@@ -277,9 +365,19 @@ internal fun DesktopScreen(onBack: () -> Unit) {
                 }
                 val started = SystemClock.elapsedRealtime()
                 try {
-                    val previous = frame?.image?.takeIf { conditional }
-                    val image = desktop.frame(target, display, resolution, capture, codec, separateCursor, previous,
-                        decodeColor = decodeColor, compression = compression)
+                    val wasReduced = reducedVideo
+                    val pollResolution = if (wasReduced) DesktopResolution.Standard else resolution
+                    suspend fun pull() = desktop.frame(target, display, pollResolution, capture, codec, separateCursor,
+                        previousPoll.takeIf { conditional }, decodeColor = decodeColor, compression = compression)
+                    val budget = retry.pollBudgetMs(started)
+                    val image = if (budget == null) pull() else withTimeoutOrNull(budget) { pull() }
+                    if (image == null) {
+                        previousPoll = null
+                        reduceVideo()
+                        continue
+                    }
+                    if (image.receivedPayloadBytes > 0 && SystemClock.elapsedRealtime() - started >= 2_500L) reduceVideo()
+                    previousPoll = image.takeIf { wasReduced == reducedVideo }
                     telemetry.addBytes(image.receivedPayloadBytes)
                     receive(image, started)
                     if (!pollReady) {
@@ -289,16 +387,26 @@ internal fun DesktopScreen(onBack: () -> Unit) {
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    if (!temporaryFrameFailure(e)) throw e
+                    if (!temporaryDesktopFailure(e)) throw e
                     pollReady = false
-                    log.add(desktopFailureLog(e))
-                    log.add(appString(R.string.desktop_log_poll_wait))
-                    if (frame?.fresh() != true) frame = null
-                    frameError = if ((e as? ApiException)?.code == 429) appString(R.string.desktop_log_busy) else e.localizedMessage
+                    previousPoll = null
+                    val status = desktopFailureStatus(e)
+                    if (status == DesktopPausedStatus) {
+                        pauseDesktop()
+                    } else {
+                        if (status != 429) reduceVideo()
+                        log.add(desktopFailureLog(e))
+                        log.add(appString(R.string.desktop_log_poll_wait))
+                        if (pausedAt == null) {
+                            if (frame?.fresh() != true) frame = null
+                            frameError = if (status == 429) appString(R.string.desktop_log_busy) else e.localizedMessage
+                        }
+                    }
                     delay(1_000L)
                     continue
                 }
-                delay(nextFrameDelay(started, SystemClock.elapsedRealtime(), prefs.fps))
+                val pollFps = if (reducedVideo) prefs.fps.coerceAtMost(RecoveryFps) else prefs.fps
+                delay(nextFrameDelay(started, SystemClock.elapsedRealtime(), pollFps))
             }
         } catch (e: CancellationException) {
             throw e
@@ -311,9 +419,11 @@ internal fun DesktopScreen(onBack: () -> Unit) {
     }
 
     LaunchedEffect(commands, target) {
-        if (target == null || !active || !control) return@LaunchedEffect
+        if (target == null || !active || !inputEnabled) return@LaunchedEffect
         val targetDisplay = display
+        val motion = if (supportsMotion) runCatching { desktop.openMotionStream(target) }.getOrNull() else null
         var heldDrag: DesktopCommand? = null
+        var stop = false
         suspend fun releaseDrag() {
             val start = heldDrag ?: return
             heldDrag = null
@@ -331,59 +441,108 @@ internal fun DesktopScreen(onBack: () -> Unit) {
                 }
             }
         }
-        try {
-            while (true) {
-                val cmd = commands.next() ?: break
-                val start = cmd.input.type == "cursorDragStart"
-                val end = cmd.input.type == "cursorDragEnd"
-                val dragId = cmd.input.dragId
-                if (dragId != null && !start && heldDrag?.input?.dragId != dragId) continue
-                try {
-                    val shown = frame
-                    if (!end && (shown == null || !shown.fresh() || shown.image.layout != cmd.layout || awaitingLayout != null ||
-                        SystemClock.elapsedRealtime() - cmd.capturedAt >= FrameLifetimeMs ||
-                        !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))) {
-                        throw DesktopFrameExpired(appString(R.string.desktop_input_wait_frame))
-                    }
-                    if (start) {
-                        releaseDrag()
-                        heldDrag = cmd
-                    }
-                    val revision = desktop.input(target, targetDisplay, cmd.layout, cmd.input, cmd.frameAt)
-                    if (end) heldDrag = null
-                    surface?.settleCursor(revision, commands.hasPending)
-                    inputNotice = null
-                    if (cmd.input.type in setOf("click", "doubleClick", "rightClick", "drag", "scroll")) {
-                        (cmd.input.end ?: cmd.input.point)?.let { lastPoint = cmd.layout to it }
-                    }
+        suspend fun deliver(cmd: DesktopCommand, stream: DesktopMotionStream?) {
+            val start = cmd.input.type == "cursorDragStart"
+            val end = cmd.input.type == "cursorDragEnd"
+            val dragId = cmd.input.dragId
+            var sentOnStream = false
+            try {
+                if (dragId != null && !start && heldDrag?.input?.dragId != dragId) return
+                if (pausedAt != null) return
+                val shown = frame
+                if (!end && (shown == null || !shown.fresh() || shown.image.layout != cmd.layout || awaitingLayout != null ||
+                    SystemClock.elapsedRealtime() - cmd.capturedAt >= FrameLifetimeMs ||
+                    !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))) {
+                    throw DesktopFrameExpired(appString(R.string.desktop_input_wait_frame))
+                }
+                if (start) {
+                    releaseDrag()
+                    heldDrag = cmd
+                }
+                val revision = if (stream == null) {
+                    desktop.input(target, targetDisplay, cmd.layout, cmd.input, cmd.frameAt)
+                } else {
+                    sentOnStream = true
+                    stream.send(targetDisplay, cmd.layout, cmd.input, cmd.frameAt)
+                }
+                if (end) heldDrag = null
+                if (pausedAt != null || currentCommands !== commands) {
                     cmd.accepted()
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    surface?.settleCursor(null, commands.hasPending)
-                    val layoutChanged = (e as? ApiException)?.code == 409
-                    val rejected = if (e is DesktopFrameExpired || layoutChanged) {
-                        RejectedDesktopFrame(cmd.layout, cmd.capturedAt, cmd.frameAt)
-                    } else null
-                    inputNotice = DesktopInputNotice(e.localizedMessage ?: appString(R.string.desktop_input_failed), rejected)
-                    if (dragId != null) releaseDrag()
-                    if (layoutChanged) {
-                        frame = null
-                        refresh++
-                        displayRefresh++
-                        break
+                    return
+                }
+                surface?.settleCursor(revision, commands.hasLaterInput)
+                inputNotice = null
+                if (cmd.input.type in setOf("click", "doubleClick", "rightClick", "drag", "scroll")) {
+                    (cmd.input.end ?: cmd.input.point)?.let { lastPoint = cmd.layout to it }
+                }
+                cmd.accepted()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (pausedAt != null || currentCommands !== commands) return
+                if (desktopFailureStatus(e) == DesktopPausedStatus) {
+                    pauseDesktop()
+                    stop = true
+                    return
+                }
+                if (sentOnStream && stream != null) {
+                    if (stop) return
+                    // Some commands may already have moved the PC. Do not replay the old queue over HTTP.
+                    stop = true
+                    commands.close()
+                    stream.close()
+                    motionDisabled = true
+                }
+                surface?.stopCursorGlide() ?: commands.cancelPendingGlide()
+                surface?.settleCursor(null, commands.hasLaterInput)
+                val layoutChanged = (e as? ApiException)?.code == 409
+                val rejected = if (e is DesktopFrameExpired || layoutChanged) {
+                    RejectedDesktopFrame(cmd.layout, cmd.capturedAt, cmd.frameAt)
+                } else null
+                inputNotice = DesktopInputNotice(e.localizedMessage ?: appString(R.string.desktop_input_failed), rejected)
+                if (dragId != null) releaseDrag()
+                if (layoutChanged) {
+                    stop = true
+                    commands.close()
+                    frame = null
+                    refresh++
+                    displayRefresh++
+                }
+            } finally {
+                commands.finishDelivery()
+                if (cmd.input.type == "text") sendingText = false
+            }
+        }
+        try {
+            coroutineScope {
+                val pending = ArrayDeque<Job>()
+                while (!stop) {
+                    while (pending.firstOrNull()?.isCompleted == true) pending.removeFirst()
+                    if (pending.size >= DesktopMotionStream.MaxPending) pending.removeFirst().join()
+                    val cmd = commands.next() ?: break
+                    val continuous = cmd.input.type == "moveBy" || cmd.input.type == "cursorDragMove" || cmd.input.type == "cursorScroll"
+                    if (continuous && cmd.frameAt != null && motion?.ready == true) {
+                        commands.beginDelivery()
+                        // Put this command on the socket in queue order before awaiting its acknowledgement.
+                        pending.addLast(launch(start = CoroutineStart.UNDISPATCHED) { deliver(cmd, motion) })
+                    } else {
+                        // A click, key or drag boundary must see all earlier cursor moves.
+                        for (job in pending) job.join()
+                        pending.clear()
+                        if (stop) break
+                        commands.beginDelivery()
+                        deliver(cmd, null)
                     }
-                } finally {
-                    if (cmd.input.type == "text") sendingText = false
                 }
             }
         } finally {
+            motion?.close()
             releaseDrag()
         }
     }
 
-    fun send(input: DesktopInput, accepted: () -> Unit = {}): Boolean {
-        if (!control || !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return false
+    fun send(input: DesktopInput, glide: Boolean = false, glideOrigin: DesktopPoint? = null, accepted: () -> Unit = {}): Boolean {
+        if (!control || pausedAt != null || !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return false
         if (input.type == "cursorDragEnd") {
             val layout = inputLayout ?: return false
             return commands.offer(DesktopCommand(input, layout, SystemClock.elapsedRealtime(), accepted = accepted))
@@ -394,7 +553,8 @@ internal fun DesktopScreen(onBack: () -> Unit) {
                 RejectedDesktopFrame(shown?.image?.layout, shown?.capturedAt ?: 0, shown?.image?.headers?.frameAt))
             return false
         }
-        if (!commands.offer(DesktopCommand(input, shown.image.layout, shown.capturedAt, shown.image.headers.frameAt, accepted))) {
+        if (!commands.offer(DesktopCommand(input, shown.image.layout, shown.capturedAt, shown.image.headers.frameAt,
+                glide, glideOrigin, accepted))) {
             inputNotice = DesktopInputNotice(appString(R.string.desktop_input_failed))
             return false
         }
@@ -402,6 +562,7 @@ internal fun DesktopScreen(onBack: () -> Unit) {
     }
 
     fun scroll(delta: Int) {
+        surface?.stopCursorGlide()
         if (touchpad) {
             send(DesktopInput("cursorScroll", delta = delta))
             return
@@ -411,13 +572,17 @@ internal fun DesktopScreen(onBack: () -> Unit) {
     }
 
     DesktopSystemBars(full && active)
-    val audioError = desktopAudioPlayback(desktop, target, prefs.audio && capabilities?.audio == true && active)
+    val audioEnabled = prefs.audio && capabilities?.audio == true && active
+    val audioError = rememberDesktopNotice(desktopAudioPlayback(desktop, target, audioEnabled), audioEnabled, target)
     DesktopClipboardSync(api = desktop, target = target, enabled = prefs.clipboard && capabilities?.clipboard == true,
-        active = active, onError = { clipboardError = it })
+        active = active && pausedAt == null, onError = { clipboardFailure = it })
+    val clipboardError = rememberDesktopNotice(clipboardFailure, prefs.clipboard && active, target)
     val selected = displays.firstOrNull { it.id == display }
     val label = if (display == AllDisplays) stringResource(R.string.desktop_all_displays) else selected?.name ?: display
-    val canControl = target != null && active && control && frame != null
-    val showOptions: () -> Unit = { options = true; displayRefresh++ }
+    val canControl = target != null && active && inputEnabled && frame != null
+    val pauseNotice = if (pausedAt != null) stringResource(R.string.desktop_paused) else null
+    val showOptions: () -> Unit = { surface?.stopCursorGlide(); options = true; displayRefresh++ }
+    val showKeyboard: () -> Unit = { surface?.stopCursorGlide(); keyboard = true }
     Scaffold(
         contentWindowInsets = if (full) WindowInsets(0) else ScaffoldDefaults.contentWindowInsets,
         topBar = {
@@ -440,7 +605,9 @@ internal fun DesktopScreen(onBack: () -> Unit) {
                 when {
                     shown != null -> key(identity, display, shown.image.layout) {
                         val description = stringResource(R.string.desktop_view)
-                        val latestSend by rememberUpdatedState<(DesktopInput) -> Boolean> { control && send(it) }
+                        val latestSend by rememberUpdatedState<(DesktopInput, Boolean, DesktopPoint?) -> Boolean> {
+                            input, glide, origin -> send(input, glide, origin)
+                        }
                         AndroidView(factory = { context -> DesktopSurface(context).also { surface = it } }, modifier = Modifier.fillMaxSize(), update = {
                             it.contentDescription = description
                             it.pixelated = prefs.pixelated
@@ -449,10 +616,12 @@ internal fun DesktopScreen(onBack: () -> Unit) {
                             it.pointerSpeed = prefs.pointerSpeed
                             it.onZoomChanged = { factor -> zoom = factor }
                             it.onFrameDrawn = { drawnRate.record(SystemClock.elapsedRealtime()) }
-                            it.send = { input -> latestSend(input) }
+                            it.send = { input, glide, origin -> latestSend(input, glide, origin) }
+                            it.discardPendingGlide = commands::cancelPendingGlide
                             it.setDisplays(display, displays)
                             it.update(shown.image.image, shown.image.headers.cursor)
                         }, onReset = null, onRelease = {
+                            it.stopCursorGlide()
                             if (surface === it) surface = null
                         })
                     }
@@ -464,12 +633,20 @@ internal fun DesktopScreen(onBack: () -> Unit) {
                             displayRefresh++
                         }) { Text(stringResource(R.string.server_dependencies_retry)) }
                     }
-                    else -> CircularProgressIndicator()
+                    pauseNotice == null -> CircularProgressIndicator()
                 }
                 val stats = debugStats
-                if (prefs.debugOverlay) {
-                    DesktopConnectionLog(log, Modifier.align(Alignment.BottomStart)
-                        .then(if (full) Modifier.safeDrawingPadding() else Modifier).padding(6.dp))
+                Column(
+                    Modifier.align(Alignment.BottomStart).then(if (full) Modifier.safeDrawingPadding() else Modifier).padding(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    if (pauseNotice != null) {
+                        DesktopNotice(pauseNotice, isError = false)
+                    } else {
+                        if (reducedVideo) DesktopNotice(stringResource(R.string.desktop_connection_reduced), isError = false)
+                        for (message in listOfNotNull(inputError, clipboardError, audioError)) DesktopNotice(message)
+                    }
+                    if (prefs.debugOverlay) DesktopConnectionLog(log, Modifier)
                 }
                 if (prefs.debugOverlay && shown != null && stats != null) {
                     DesktopDebugOverlay(stats, history, prefs.fps, prefs.graphMask,
@@ -479,9 +656,6 @@ internal fun DesktopScreen(onBack: () -> Unit) {
                     Icon(Icons.Rounded.Tune, stringResource(R.string.desktop_options))
                 }
             }
-            inputError?.let { message -> Text(message, modifier = Modifier.padding(horizontal = 12.dp), color = MaterialTheme.colorScheme.error) }
-            clipboardError?.let { message -> Text(message, modifier = Modifier.padding(horizontal = 12.dp), color = MaterialTheme.colorScheme.error) }
-            audioError?.let { message -> Text(message, modifier = Modifier.padding(horizontal = 12.dp), color = MaterialTheme.colorScheme.error) }
             if (!full) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
                 IconButton(enabled = canControl, onClick = { scroll(3) }) {
                     Icon(Icons.Rounded.KeyboardArrowUp, stringResource(R.string.desktop_scroll_up))
@@ -489,16 +663,16 @@ internal fun DesktopScreen(onBack: () -> Unit) {
                 IconButton(enabled = canControl, onClick = { scroll(-3) }) {
                     Icon(Icons.Rounded.KeyboardArrowDown, stringResource(R.string.desktop_scroll_down))
                 }
-                IconButton(enabled = canControl, onClick = { keyboard = true }) {
+                IconButton(enabled = canControl, onClick = showKeyboard) {
                     Icon(Icons.Rounded.Keyboard, stringResource(R.string.desktop_keyboard))
                 }
-                IconButton(enabled = frame != null && zoom > 1f, onClick = { surface?.zoomBy(0.5f) }) {
+                IconButton(enabled = frame != null && canZoomOut, onClick = { surface?.zoomBy(0.5f) }) {
                     Icon(Icons.Rounded.ZoomOut, stringResource(R.string.desktop_zoom_out))
                 }
-                IconButton(enabled = frame != null && zoom < 32f, onClick = { surface?.zoomBy(2f) }) {
+                IconButton(enabled = frame != null && canZoomIn, onClick = { surface?.zoomBy(2f) }) {
                     Icon(Icons.Rounded.ZoomIn, stringResource(R.string.desktop_zoom_in))
                 }
-                IconButton(onClick = { full = true }) { Icon(Icons.Rounded.Fullscreen, stringResource(R.string.desktop_fullscreen)) }
+                IconButton(onClick = { surface?.stopCursorGlide(); full = true }) { Icon(Icons.Rounded.Fullscreen, stringResource(R.string.desktop_fullscreen)) }
             }
         }
     }
@@ -517,7 +691,7 @@ internal fun DesktopScreen(onBack: () -> Unit) {
         DesktopInputOptions(prefs, supportsTouchpad = capabilities?.touchpad == true, touchpad = touchpad,
             supportsClipboard = capabilities?.clipboard == true, knownCapabilities = capabilities != null, clipboardError = clipboardError,
             change = ::updatePreferences, keyboardEnabled = canControl,
-            onKeyboard = { keyboard = true; options = false }, onHelp = { help = true; options = false })
+            onKeyboard = { showKeyboard(); options = false }, onHelp = { help = true; options = false })
         if (full) FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OptionAction(R.string.desktop_scroll_up, Icons.Rounded.KeyboardArrowUp, canControl) { scroll(3); options = false }
             OptionAction(R.string.desktop_scroll_down, Icons.Rounded.KeyboardArrowDown, canControl) { scroll(-3); options = false }
@@ -540,6 +714,20 @@ internal fun DesktopScreen(onBack: () -> Unit) {
             onDismiss = { keyboard = false },
         )
     }
+}
+
+@Composable
+private fun DesktopNotice(message: String, isError: Boolean = true) {
+    val colors = MaterialTheme.colorScheme
+    Text(
+        message,
+        modifier = Modifier.background(colors.surfaceContainerHigh.copy(alpha = 0.94f), RoundedCornerShape(8.dp))
+            .padding(horizontal = 10.dp, vertical = 5.dp),
+        color = if (isError) colors.error else colors.onSurfaceVariant,
+        style = MaterialTheme.typography.bodySmall,
+        maxLines = 2,
+        overflow = TextOverflow.Ellipsis,
+    )
 }
 
 @Composable

@@ -37,6 +37,34 @@ class DesktopStreamTelemetryTest {
         assertEquals(8500, tick(7, 800))
     }
 
+    @Test fun sparseFramesStillLowerTheTargetWhenTransitTimeKeepsGrowing() {
+        val targets = targetsForFrameDelays(100, 100, 600, null, 900, null, null, 1300)
+        assertEquals(List(7) { 32_000 }, targets.dropLast(1))
+        assertTrue(targets.last() < 32_000)
+    }
+
+    @Test fun longIdlePeriodDiscardsPressureFromBeforeThePause() {
+        val targets = targetsForFrameDelays(100, 100, 600, 900, null, null, null, null, null, null, 1300)
+        assertEquals(List(targets.size) { 32_000 }, targets)
+    }
+
+    private fun targetsForFrameDelays(vararg transitMs: Int?): List<Int> {
+        val controller = DesktopAutoBitrate(32_000, 64_000)
+        controller.newStream()
+        var target = controller.initialKbps
+        return transitMs.mapIndexed { index, delay ->
+            val now = (index + 1) * 1000L
+            val sample = if (delay == null) {
+                DesktopOverlaySample(now, 0f, 0f, null, null)
+            } else {
+                controller.received(now, 1_700_000_000_000L + now - delay)
+                DesktopOverlaySample(now, 1f, 3f, 15L, 8L)
+            }
+            target = controller.nextKbps(target, sample)
+            target
+        }
+    }
+
     @Test fun idleDesktopDoesNotTriggerAReconnectAndBusyHealthyLinkRecoversGradually() {
         val controller = DesktopAutoBitrate(32_000, 64_000)
         controller.newStream()

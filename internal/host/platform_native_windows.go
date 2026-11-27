@@ -69,8 +69,9 @@ func platformIsProcess(pid int, name string) bool {
 	parts := strings.Split(windows.UTF16ToString(buf[:n]), `\`)
 	return strings.EqualFold(parts[len(parts)-1], name)
 }
-func platformPTY(shell, cwd string, cols, rows int) (terminalPTY, error) {
-	p, err := conpty.Start(syscall.EscapeArg(shell)+" -NoLogo", conpty.ConPtyWorkDir(cwd), conpty.ConPtyDimensions(cols, rows), conpty.ConPtyEnv(os.Environ()))
+func platformPTY(executable, cwd string, cols, rows int, env []string, args ...string) (terminalPTY, error) {
+	command := windows.ComposeCommandLine(append([]string{executable}, args...))
+	p, err := conpty.Start(command, conpty.ConPtyWorkDir(cwd), conpty.ConPtyDimensions(cols, rows), conpty.ConPtyEnv(env))
 	if err != nil {
 		return nil, err
 	}

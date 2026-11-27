@@ -8,8 +8,9 @@ internal class ComposerSubmission<A>(
     private val originalText: String,
     private val textRevision: Long,
     val attachments: List<A>,
+    clientMessageId: String? = null,
 ) {
-    val clientMessageId = UUID.randomUUID().toString()
+    val clientMessageId = clientMessageId ?: UUID.randomUUID().toString()
     var acknowledged = false
         private set
 

@@ -27,7 +27,9 @@ type nativeSession struct {
 	claudeIdleTimer               *time.Timer
 	wire                          *providerWire
 	external, turn, text, thought string
+	codexPromptMu                 sync.Mutex
 	codexTurnRevision             uint64
+	codexInactiveTurn             string
 	codexModeDirty                bool
 	blocks                        map[int]string
 	parents                       map[string]string
@@ -40,46 +42,50 @@ type nativePending struct {
 	input, request           M
 }
 type nativeProvider struct {
-	name, data       string
-	store            *Store
-	mu               sync.Mutex
-	startMu          sync.Mutex
-	initializeMu     sync.Mutex
-	sessions         map[string]*nativeSession
-	byExternal       map[string]string
-	pending          map[string]nativePending
-	rpc              *providerWire
-	models           []M
-	modelsMu         sync.Mutex
-	modelsUntil      time.Time
-	modelsRefreshing bool
-	commands         []M
-	claudeCommands   map[string]claudeCommandSnapshot
-	claudePC         claudePCState
-	usage            M
-	usageUntil       time.Time
-	usageObserved    func(M)
-	closed           bool
-	desktop          *providerDesktop
-	usageMu          sync.Mutex
-	historyMu        sync.Mutex
-	history          []M
-	historyUntil     time.Time
-	claudeHistory    map[string]claudeHistoryEntry
-	claudeWorkflow   claudeWorkflowActivityCache
-	transcriptMu     sync.Mutex
-	transcriptSeen   map[string]map[string]bool
-	transcriptSizes  map[string]int64
-	agyLogs          *agyLogHub
-	followers        map[string]context.CancelFunc
-	sides            map[string]*providerSide
+	name, data          string
+	store               *Store
+	mu                  sync.Mutex
+	startMu             sync.Mutex
+	initializeMu        sync.Mutex
+	sessions            map[string]*nativeSession
+	byExternal          map[string]string
+	pending             map[string]nativePending
+	rpc                 *providerWire
+	models              []M
+	modelsMu            sync.Mutex
+	modelsUntil         time.Time
+	modelsRefreshing    bool
+	commands            []M
+	claudeCommands      map[string]claudeCommandSnapshot
+	claudePC            claudePCState
+	claudeWatchAttempts map[string]time.Time
+	claudeRemoteConnect func(context.Context, string, func(M)) (*providerWire, error)
+	usage               M
+	usageUntil          time.Time
+	usageObserved       func(M)
+	closed              bool
+	desktop             *providerDesktop
+	usageMu             sync.Mutex
+	historyMu           sync.Mutex
+	history             []M
+	historyUntil        time.Time
+	claudeHistory       map[string]claudeHistoryEntry
+	claudeWorkflow      claudeWorkflowActivityCache
+	transcriptMu        sync.Mutex
+	transcriptSeen      map[string]map[string]bool
+	transcriptSizes     map[string]int64
+	agyLogs             *agyLogHub
+	followers           map[string]context.CancelFunc
+	sides               map[string]*providerSide
 }
 
 func NewProvider(name string, store *Store, dataDir string) Provider {
 	p := &nativeProvider{name: name, data: dataDir, store: store, sessions: map[string]*nativeSession{}, byExternal: map[string]string{}, pending: map[string]nativePending{}, models: []M{}, commands: []M{}}
 	if name == "claude" {
+		store.repairLegacyClaudeTaskNotifications()
 		store.repairClaudeWrapUpCards("")
 		p.repairLoadedClaudeSkillHistory()
+		p.repairLoadedClaudeTaskHistory()
 	}
 	return p
 }
@@ -204,12 +210,7 @@ func (p *nativeProvider) Do(ctx context.Context, action string, rec *Record, bod
 		if p.name == "antigravity" {
 			return nil, r.Wire().write(M{"jsonrpc": "2.0", "method": "session/cancel", "params": M{"sessionId": r.External()}})
 		}
-		if turn := r.Turn(); turn != "" {
-			p.cancelPending(sid)
-			_, err := r.Wire().request(ctx, "turn/interrupt", M{"threadId": r.External(), "turnId": turn})
-			return nil, err
-		}
-		return nil, nil
+		return nil, p.interruptCodex(ctx, sid, r)
 	case "runCommand":
 		if p.name == "codex" {
 			return nil, p.runCodexCommand(ctx, rec, S(body, "name"), S(body, "args"))
@@ -323,9 +324,16 @@ func (p *nativeProvider) send(ctx context.Context, rec *Record, body M) error {
 	if err != nil {
 		return err
 	}
-	if p.name == "codex" && B(body, "now") {
-		if err := waitCodexIdle(ctx, func() (bool, error) { return r.Turn() == "", nil }); err != nil {
+	if p.name == "codex" {
+		r.codexPromptMu.Lock()
+		defer r.codexPromptMu.Unlock()
+		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if B(body, "now") {
+			if err := waitCodexIdle(ctx, func() (bool, error) { return r.Turn() == "", nil }); err != nil {
+				return err
+			}
 		}
 	}
 	text := S(body, "text")
@@ -403,29 +411,53 @@ func (p *nativeProvider) send(ctx context.Context, rec *Record, body M) error {
 		return nil
 	}
 	params := M{"threadId": r.External(), "input": input, "clientUserMessageId": userID}
-	method := "turn/start"
-	modeOverride := false
-	if turn != "" {
-		method = "turn/steer"
+	return p.sendCodexPrompt(ctx, rec, r, params, turn, turnRevision)
+}
+func (p *nativeProvider) sendCodexPrompt(ctx context.Context, rec *Record, r *nativeSession, params M, turn string, turnRevision uint64) error {
+	sid := S(rec.Info, "id")
+	w := r.Wire()
+	wasSteering := turn != ""
+	for attempts := 0; turn != ""; attempts++ {
 		params["expectedTurnId"] = turn
-	} else {
-		r.mu.Lock()
-		modeOverride, r.codexModeDirty = r.codexModeDirty, false
-		r.mu.Unlock()
-		if modeOverride {
-			if current := p.store.Get(sid); current != nil {
-				providerMerge(params, providerTurnMode(S(current.Info, "mode")))
-			}
+		_, err := w.request(ctx, "turn/steer", params)
+		if err == nil {
+			return nil
 		}
-		params["summary"] = providerSummary(S(rec.Info, "thinking"))
-		if s := S(rec.Info, "model"); s != "" {
-			params["model"] = s
+		// Only retry when Codex confirms that it did not accept the input.
+		if !codexNoActiveTurn(err, "steer") {
+			p.failed(sid, err)
+			return err
 		}
-		if s := S(rec.Info, "effort"); s != "" {
-			params["effort"] = s
+		if r.clearInactiveCodexTurn(turn) {
+			p.cancelTurnPending(sid, turn)
+		}
+		turn, turnRevision = r.codexTurn()
+		if turn != "" && attempts > 0 {
+			p.failed(sid, err)
+			return err
 		}
 	}
-	res, err := r.Wire().request(ctx, method, params)
+	delete(params, "expectedTurnId")
+	if wasSteering && p.store.codexPending(sid) == 0 {
+		p.store.Update(sid, M{"status": "running"}, false)
+	}
+	r.mu.Lock()
+	modeOverride := r.codexModeDirty
+	r.codexModeDirty = false
+	r.mu.Unlock()
+	if modeOverride {
+		if current := p.store.infoRecord(sid); current != nil {
+			providerMerge(params, providerTurnMode(S(current.Info, "mode")))
+		}
+	}
+	params["summary"] = providerSummary(S(rec.Info, "thinking"))
+	if model := S(rec.Info, "model"); model != "" {
+		params["model"] = model
+	}
+	if effort := S(rec.Info, "effort"); effort != "" {
+		params["effort"] = effort
+	}
+	res, err := w.request(ctx, "turn/start", params)
 	if err != nil {
 		if modeOverride {
 			r.mu.Lock()
@@ -435,9 +467,7 @@ func (p *nativeProvider) send(ctx context.Context, rec *Record, body M) error {
 		p.failed(sid, err)
 		return err
 	}
-	if method == "turn/start" {
-		r.setCodexTurnFromReply(turnRevision, S(providerMap(res["turn"]), "id"))
-	}
+	r.setCodexTurnFromReply(turnRevision, S(providerMap(res["turn"]), "id"))
 	return nil
 }
 func providerMerge(a, b M) {
@@ -636,6 +666,11 @@ func (w *providerWire) claudeContextUsage(ctx context.Context) (M, error) {
 }
 
 func (p *nativeProvider) cacheDetail(rec *Record) M {
+	if p.name == "claude" && usesClaudeAgentTranscript(rec.Info) {
+		if _, detail, _, err := p.readClaudeAgentSessionMetrics(rec); err == nil && detail["summary"] != nil {
+			return detail
+		}
+	}
 	stats := providerMap(rec.Info["stats"])
 	cache := providerMap(stats["cache"])
 	var summary any
@@ -722,6 +757,9 @@ func (p *nativeProvider) rewind(ctx context.Context, rec *Record, body M) (any, 
 	patch := M{"resumeAt": prompt.Parent}
 	if prompt.Parent == "" {
 		patch = M{"externalId": nil, "resumeAt": nil, "context": nil}
+		if S(rec.Info, "agentParentId") != "" {
+			patch["agentSourceDetached"] = true
+		}
 	}
 	p.store.Update(S(rec.Info, "id"), patch, false)
 	p.store.ReplaceEntries(S(rec.Info, "id"), rec.Entries[:index])

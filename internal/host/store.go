@@ -97,7 +97,7 @@ func OpenStore(directory string) (*Store, error) {
 		}
 		// Codex Desktop owns its turn independently of this server's lifetime.
 		if !activeDesktop {
-			resetSessionRuntime(&rec, nil)
+			resetSessionRuntime(&rec, false, nil)
 		}
 		rec.Entries = trimTimeline(rec.Entries, storeMaxEntries)
 		s.records[id] = &rec
@@ -127,11 +127,13 @@ func activeCodexDesktopRecord(info M) bool {
 		B(info, "desktop") && !B(info, "archived") && desktopThreadID.MatchString(S(info, "externalId"))
 }
 
-func resetSessionRuntime(rec *Record, onEntryChanged func(M)) {
+func resetSessionRuntime(rec *Record, preservePCActivity bool, onEntryChanged func(M)) {
 	rec.Info["pending"] = 0
-	delete(rec.Info, "backgroundCommandCount")
-	if S(rec.Info, "status") != "error" {
-		rec.Info["status"] = "idle"
+	if !preservePCActivity {
+		delete(rec.Info, "backgroundCommandCount")
+		if S(rec.Info, "status") != "error" {
+			rec.Info["status"] = "idle"
+		}
 	}
 	for _, entry := range rec.Entries {
 		changed := B(entry, "streaming")
@@ -140,8 +142,11 @@ func resetSessionRuntime(rec *Record, onEntryChanged func(M)) {
 		case (kind == "approval" || kind == "question") && status == "pending":
 			entry["status"] = "cancelled"
 			changed = true
-		case kind == "tool" && status == "running":
+		case !preservePCActivity && kind == "tool" && status == "running":
 			entry["status"] = "error"
+			if S(rec.Info, "provider") == "claude" && isClaudeWorkflowEntry(entry) {
+				entry["status"] = "unknown"
+			}
 			changed = true
 		}
 		entry["streaming"] = false
@@ -160,19 +165,22 @@ func (s *Store) markProviderDisconnected(id string, detach bool) bool {
 	}
 	status := S(rec.Info, "status")
 	active := status == "running" || status == "waiting" || N(rec.Info, "pending") > 0
+	watchingClaude := !detach && S(rec.Info, "provider") == "claude" && B(rec.Info, "watching")
 	s.flushDeltasLocked(id, "")
-	resetSessionRuntime(rec, func(entry M) {
+	resetSessionRuntime(rec, watchingClaude, func(entry M) {
 		active = true
 		s.emitLocked(M{"type": "entry", "sessionId": id, "entry": entry})
 	})
-	rec.Info["live"] = false
+	if !watchingClaude {
+		rec.Info["live"] = false
+	}
 	if detach {
 		rec.Info["watching"] = false
 		rec.Info["status"] = "idle"
 	}
 	s.dirty[id] = true
 	s.emitLocked(M{"type": "session", "session": rec.Info})
-	return active
+	return active && !watchingClaude
 }
 
 func (s *Store) clearUnconfirmedDesktopRuntime(source *Record) {
@@ -183,7 +191,7 @@ func (s *Store) clearUnconfirmedDesktopRuntime(source *Record) {
 	if s.closed || rec == nil || B(rec.Info, "live") || !activeCodexDesktopRecord(rec.Info) || S(rec.Info, "externalId") != S(source.Info, "externalId") {
 		return
 	}
-	resetSessionRuntime(rec, func(entry M) { s.emitLocked(M{"type": "entry", "sessionId": id, "entry": entry}) })
+	resetSessionRuntime(rec, false, func(entry M) { s.emitLocked(M{"type": "entry", "sessionId": id, "entry": entry}) })
 	s.dirty[id] = true
 	s.emitLocked(M{"type": "session", "session": rec.Info})
 }
@@ -369,6 +377,10 @@ func (s *Store) SubscribeSnapshot() (chan M, []M, func()) {
 func (s *Store) Create(init M) *Record {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.createLocked(init)
+}
+
+func (s *Store) createLocked(init M) *Record {
 	info := M{"id": NewID(), "title": "(Untitled)", "cwd": "", "status": "idle", "mode": "", "model": nil, "effort": nil, "thinking": "full", "externalId": nil, "createdAt": nowMS(), "updatedAt": nowMS(), "preview": "", "live": false, "pending": 0, "archived": false}
 	for k, v := range init {
 		info[k] = clone(v)
@@ -613,6 +625,10 @@ func (s *Store) Delta(id, entryID, field, text string) {
 func (s *Store) ReplaceEntries(id string, entries []M) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.replaceEntriesLocked(id, entries)
+}
+
+func (s *Store) replaceEntriesLocked(id string, entries []M) {
 	if r := s.records[id]; r != nil {
 		s.flushDeltasLocked(id, "")
 		r.Entries = clone(entries)

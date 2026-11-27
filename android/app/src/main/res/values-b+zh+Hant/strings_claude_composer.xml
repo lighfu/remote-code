@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="chat_claude_composer_pair_again">此連線無法使用 Claude 傳送憑證。請重新掃描電腦上的配對 QR 碼。</string>
+    <string name="chat_claude_composer_attachments">以本人身分向監控中的 Claude 對話傳送訊息時支援文字。請移除附件後再傳送。</string>
+    <string name="chat_claude_composer_send_now">請使用一般傳送按鈕向監控中的 Claude 對話傳送訊息。Claude 將在下一輪收到訊息。</string>
+    <string name="chat_claude_composer_queued">正在等待 Claude 接收訊息</string>
+    <string name="chat_claude_composer_rejected">Claude 未接受這則訊息。草稿已保留。</string>
+    <string name="chat_claude_composer_unavailable">Claude 的本人傳送功能無法使用。請檢查連線和電腦上的 Remote Code 伺服器版本。</string>
+</resources>

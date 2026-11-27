@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="claude_session_terminal_hint">在 Claude Code 中登入。連線至 Remote Control 後再送出指令。</string>
+    <string name="claude_session_terminal_fill_command">填入清單指令</string>
+</resources>

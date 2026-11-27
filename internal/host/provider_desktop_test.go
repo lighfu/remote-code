@@ -294,7 +294,7 @@ func TestDesktopChildCardsAndRewind(t *testing.T) {
 	for _, entry := range entries {
 		if S(entry, "tool") == "Agent" {
 			agents++
-			if S(entry, "id") != "spawn" || S(entry, "status") != "done" || S(entry, "title") != "tests" {
+			if S(entry, "id") != "spawn" || S(entry, "status") != "done" || S(entry, "title") != "tests" || providerAnswerText(entry["codexAgentThreadIds"]) != "child" {
 				t.Fatalf("bad agent %#v", entry)
 			}
 		}

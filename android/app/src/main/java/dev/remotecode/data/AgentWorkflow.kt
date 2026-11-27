@@ -50,7 +50,7 @@ internal data class AgentWorkflow(val groups: List<AgentWorkflowGroup>, val coun
 internal fun agentWorkflow(entries: List<Entry>): AgentWorkflow {
     // Keep the timeline position of each entry, using the last copy for its latest status.
     val byId = entries.asSequence().filter { it.id.isNotBlank() }.associateBy(Entry::id)
-    val nodes = byId.filterValues { it.kind == "tool" && it.tool in WorkflowTools }
+    val nodes = byId.filterValues { it.isAgentTool || it.kind == "tool" && it.tool in WorkflowContainers }
     val parents = workflowParents(byId, nodes)
     val children = mutableMapOf<String, MutableList<Entry>>()
     val rootsByPrompt = linkedMapOf<String?, MutableList<Entry>>()
@@ -73,11 +73,16 @@ internal fun agentWorkflow(entries: List<Entry>): AgentWorkflow {
     return AgentWorkflow(groups, counts)
 }
 
-private val AgentTools = setOf("Agent", "Task")
-private val WorkflowTools = AgentTools + setOf("Workflow", "WorkflowPhase")
+private val WorkflowContainers = setOf("Workflow", "WorkflowPhase")
 
 private fun Entry.isWorkflowPrompt(): Boolean = kind == "user" && parent.isNullOrBlank() &&
-    (messageOrigin.isNullOrBlank() || messageOrigin == "human") && crossSessionMessage() == null
+    (messageOrigin.isNullOrBlank() || messageOrigin == "human") && crossSessionMessage() == null && !isClaudeTaskNotification()
+
+internal fun Entry.isClaudeTaskNotification(): Boolean {
+    if (kind != "user" || title != "From PC") return false
+    val body = text?.trimStart() ?: return false
+    return body.startsWith("<task-notification>") && "<task-id>" in body && "<status>" in body
+}
 
 private fun workflowParents(byId: Map<String, Entry>, nodes: Map<String, Entry>): Map<String, String?> {
     val nearest = mutableMapOf<String, String?>()
@@ -152,7 +157,7 @@ private fun flattenWorkflow(roots: List<Entry>, children: Map<String, List<Entry
 private fun workflowCounts(rows: Sequence<AgentWorkflowRow>): AgentWorkflowCounts {
     val counts = IntArray(AgentWorkflowState.entries.size)
     for (row in rows) {
-        if (row.entry.tool in AgentTools) counts[row.state.ordinal]++
+        if (row.entry.isAgentTool) counts[row.state.ordinal]++
     }
     return AgentWorkflowCounts(
         total = counts.sum(),

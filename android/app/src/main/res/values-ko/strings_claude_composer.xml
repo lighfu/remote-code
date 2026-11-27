@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="chat_claude_composer_pair_again">이 연결에서는 Claude 메시지 전송 자격 증명을 사용할 수 없습니다. PC의 페어링 QR 코드를 다시 스캔하세요.</string>
+    <string name="chat_claude_composer_attachments">모니터링 중인 Claude 세션에 본인 메시지를 보낼 때 텍스트를 지원합니다. 첨부 파일을 제거한 뒤 보내세요.</string>
+    <string name="chat_claude_composer_send_now">모니터링 중인 Claude 세션에서는 일반 전송 버튼을 사용하세요. Claude가 다음 턴에 메시지를 받습니다.</string>
+    <string name="chat_claude_composer_queued">Claude가 메시지를 받을 때까지 기다리는 중</string>
+    <string name="chat_claude_composer_rejected">Claude가 메시지를 받지 않았습니다. 초안은 남아 있습니다.</string>
+    <string name="chat_claude_composer_unavailable">Claude에서 본인 메시지를 보낼 수 없습니다. 연결 상태와 PC의 Remote Code 서버 버전을 확인하세요.</string>
+</resources>

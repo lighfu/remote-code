@@ -1,6 +1,6 @@
 param(
     [string]$Output = 'data/releases',
-    [string]$Version = '0.19.25',
+    [string]$Version = '0.19.37',
     [string]$ApkManifest = 'data/prebuilt-apk/remote-code-android.json',
     [string]$ApkRelease = ''
 )
@@ -59,6 +59,13 @@ try {
     $installerScripts = Join-Path $application 'scripts'
     [IO.Directory]::CreateDirectory($installerScripts) | Out-Null
     Copy-Item -LiteralPath (Join-Path $projectRoot 'scripts/install-dependencies.ps1') -Destination $installerScripts
+    Copy-Item -LiteralPath (Join-Path $projectRoot 'scripts/install-claude-code-mod.ps1') -Destination $installerScripts
+    foreach ($file in @('.claude-plugin/plugin.json', 'hooks/hooks.json', 'hooks/register.js', 'hooks/connection.js')) {
+        $relativePath = "integrations/claude-code-mod/$file"
+        $destination = Join-Path $application $relativePath
+        [IO.Directory]::CreateDirectory((Split-Path -Parent $destination)) | Out-Null
+        Copy-Item -LiteralPath (Join-Path $projectRoot $relativePath) -Destination $destination
+    }
     @{ schemaVersion=2; repository='lighfu/remote-code'; launcherProtocol=3; runtime='native-go' } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $payload 'portable.json') -Encoding utf8NoBOM
     @{ schemaVersion=2; version=$Version; highestVersion=$Version; previousVersion=$null; failedVersions=@() } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $payload 'current.json') -Encoding utf8NoBOM
     @"
@@ -73,6 +80,9 @@ Remote Code $Version - Windows x64
 Node.js, Java and Go are not required on this PC.
 Setup uses WinGet when available, or each provider's official Windows downloads.
 The installer can also be run manually from releases/$Version/scripts/install-dependencies.ps1.
+To send text to an open Claude Desktop Code chat, install Claude Code 2.1.325 or newer and run:
+  pwsh -File releases/$Version/scripts/install-claude-code-mod.ps1 -RemoteCodeConfig data/config.json
+Run /reload-plugins once in the open Claude Desktop Code chat, then scan the server connection QR again.
 Data stays in data/. Keep this folder when updating.
 Server updates are checked at startup and when you choose Restart in the console. Installing an update requires confirmation.
 "@ | Set-Content -LiteralPath (Join-Path $payload 'README.txt') -Encoding utf8NoBOM

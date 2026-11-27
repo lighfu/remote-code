@@ -16,7 +16,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.Chat
 import androidx.compose.material.icons.rounded.AccountTree
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ExpandLess
@@ -56,7 +55,9 @@ import dev.remotecode.data.AgentWorkflowCounts
 import dev.remotecode.data.AgentWorkflowRow
 import dev.remotecode.data.AgentWorkflowState
 import dev.remotecode.data.Entry
+import dev.remotecode.data.WorkflowAgentUsage
 import dev.remotecode.data.agentWorkflow
+import dev.remotecode.data.isAgentTool
 import dev.remotecode.ui.common.relativeTime
 import dev.remotecode.ui.theme.Extra
 
@@ -76,7 +77,7 @@ internal fun ClaudeWorkflowSheet(
     canJumpToEntry: (String) -> Boolean = { true },
     loading: Boolean = false,
     refreshError: Boolean = false,
-    onOpenAgent: (Entry) -> Unit,
+    openAgent: OpenAgentAction,
 ) {
     val workflow = remember(entries) { agentWorkflow(entries) }
     val listState = rememberLazyListState()
@@ -150,9 +151,7 @@ internal fun ClaudeWorkflowSheet(
                                     collapsed = if (id in collapsed) collapsed - id else collapsed + id
                                 },
                                 onToggleDetails = { selected = if (showDetails) null else id },
-                                onOpenAgent = if (row.entry.tool == "Agent" || row.entry.tool == "Task") {
-                                    { onOpenAgent(row.entry) }
-                                } else null,
+                                openAgent = openAgent.takeIf { row.entry.isAgentTool },
                                 onJump = if (showDetails) {
                                     listOf(id, row.rootId).firstOrNull(canJumpToEntry)?.let { target -> { onJumpToEntry(target) } }
                                 } else null,
@@ -187,7 +186,7 @@ private fun WorkflowNode(
     result: String?,
     onToggleBranch: () -> Unit,
     onToggleDetails: () -> Unit,
-    onOpenAgent: (() -> Unit)?,
+    openAgent: OpenAgentAction?,
     onJump: (() -> Unit)?,
 ) {
     val entry = row.entry
@@ -263,11 +262,7 @@ private fun WorkflowNode(
                         entry.agentUsage?.let { WorkflowUsageLine(it) }
                     }
                 }
-                if (onOpenAgent != null) {
-                    IconButton(onClick = onOpenAgent) {
-                        Icon(Icons.AutoMirrored.Rounded.Chat, stringResource(R.string.chat_workflow_open_conversation, title))
-                    }
-                }
+                openAgent?.let { AgentChatButton(entry, it) }
                 if (childCountLabel != null) {
                     IconButton(onClick = onToggleBranch, modifier = Modifier.semantics { stateDescription = childCountLabel }) {
                         Icon(
@@ -283,6 +278,17 @@ private fun WorkflowNode(
             }
         }
     }
+}
+
+@Composable
+private fun WorkflowUsageLine(usage: WorkflowAgentUsage) {
+    val prefix = if (usage.partial) "≥" else ""
+    val parts = buildList {
+        usage.contextTokens?.let { tokens -> add(stringResource(R.string.chat_workflow_context_tokens, shortTokens(tokens))) }
+        add(stringResource(R.string.chat_workflow_input_tokens, prefix + shortTokens(usage.inputTokens)))
+        add(stringResource(R.string.chat_workflow_output_tokens, prefix + shortTokens(usage.outputTokens)))
+    }
+    Text(parts.joinToString(" · "), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
 }
 
 private fun Modifier.workflowConnectors(row: AgentWorkflowRow, childrenVisible: Boolean, color: Color): Modifier {

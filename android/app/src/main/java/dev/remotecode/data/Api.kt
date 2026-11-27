@@ -13,12 +13,13 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.builtins.ListSerializer
-import kotlinx.serialization.builtins.nullable
 import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.encodeToJsonElement
@@ -83,7 +84,8 @@ class Api(private val client: OkHttpClient, private val strings: AppStringResolv
     private val attachmentUpload by lazy { AttachmentUpload(fileUploadClient, strings) { server } }
 
     private suspend fun <T> callAs(
-        method: String, path: String, body: JsonElement? = null, cfg: ServerConfig = base(), privatePayload: Boolean = false, decode: (String) -> T,
+        method: String, path: String, body: JsonElement? = null, cfg: ServerConfig = base(), privatePayload: Boolean = false,
+        composerKey: String? = null, decode: (String) -> T,
     ): T {
         val started = System.nanoTime()
         val trace = HttpTrace()
@@ -107,6 +109,7 @@ class Api(private val client: OkHttpClient, private val strings: AppStringResolv
             val req = Request.Builder()
                 .url(cfg.url.trimEnd('/') + path)
                 .auth(cfg)
+                .apply { if (composerKey != null) header("X-Remote-Code-Composer-Key", composerKey) }
                 .tag(HttpTrace::class.java, trace)
                 .method(method, rb ?: if (method == "GET" || method == "DELETE") null else "{}".toRequestBody(jsonType))
                 .build()
@@ -127,8 +130,11 @@ class Api(private val client: OkHttpClient, private val strings: AppStringResolv
                 val timing = NetTiming.fromResponse(it, headersMs, elapsed() - headersMs)
                 if (!it.isSuccessful) {
                     val parsed = runCatching { AppJson.parseToJsonElement(text) }.getOrNull()
-                    val msg = (parsed as? JsonObject)?.get("error")?.jsonPrimitive?.contentOrNull?.let { message -> localizedServerMessage(message, strings) }
-                    NetLog.api(method, path, it.code, elapsed(), text.length.toLong(), msg ?: localString(R.string.core_http_error, it.code), request = loggedRequest, response = loggedResponse, timing = timing)
+                    val msg = (parsed as? JsonObject)?.get("error")?.jsonPrimitive?.contentOrNull?.let { message ->
+                        localizedServerMessage(if (composerKey == null) message else message.replace(composerKey, "[redacted]"), strings)
+                    }
+                    val logMessage = msg?.takeIf { composerKey == null } ?: localString(R.string.core_http_error, it.code)
+                    NetLog.api(method, path, it.code, elapsed(), text.length.toLong(), logMessage, request = loggedRequest, response = loggedResponse, timing = timing)
                     throw ApiException(msg ?: localString(R.string.core_http_error, it.code), it.code)
                 }
                 val decoded = try {
@@ -145,8 +151,12 @@ class Api(private val client: OkHttpClient, private val strings: AppStringResolv
         }
     }
 
-    private suspend fun call(method: String, path: String, body: JsonElement? = null, cfg: ServerConfig = base(), privatePayload: Boolean = false): JsonElement =
-        callAs(method, path, body, cfg, privatePayload) { runCatching { AppJson.parseToJsonElement(it) }.getOrElse { JsonObject(emptyMap()) } }
+    private suspend fun call(
+        method: String, path: String, body: JsonElement? = null, cfg: ServerConfig = base(), privatePayload: Boolean = false,
+        composerKey: String? = null,
+    ): JsonElement = callAs(method, path, body, cfg, privatePayload, composerKey) {
+        runCatching { AppJson.parseToJsonElement(it) }.getOrElse { JsonObject(emptyMap()) }
+    }
 
     /** 中間の JsonElement を作らず復元する。 */
     private suspend fun <T> get(path: String, s: KSerializer<T>): T = callAs("GET", path) { AppJson.decodeFromString(s, it) }
@@ -195,26 +205,18 @@ class Api(private val client: OkHttpClient, private val strings: AppStringResolv
     internal suspend fun claudeWorkflow(id: String, expectedServer: ServerConfig?): List<Entry> =
         callOnServer("/api/sessions/$id/workflow", ListSerializer(Entry.serializer()), expectedServer, ::projectTarget, privatePayload = true)
 
-    internal suspend fun claudeWorkflowAgentTimeline(
-        id: String, entryId: String, expectedServer: ServerConfig, before: String? = null,
-    ): WorkflowAgentTimeline {
-        val query = "entryId=${java.net.URLEncoder.encode(entryId, "UTF-8")}"
-        val cursor = before?.let { "&before=${java.net.URLEncoder.encode(it, "UTF-8")}" }.orEmpty()
-        val path = "/api/sessions/$id/workflow/agent"
-        return try {
-            callOnServer("$path/timeline?$query$cursor", WorkflowAgentTimeline.serializer(),
-                expectedServer, ::projectTarget, privatePayload = true)
-        } catch (e: ApiException) {
-            if (before != null || e.code != 404) throw e
-            val entries = callOnServer("$path?$query", ListSerializer(Entry.serializer()),
-                expectedServer, ::projectTarget, privatePayload = true)
-            WorkflowAgentTimeline(entries)
+    internal suspend fun openAgentChat(id: String, provider: String, entryId: String, title: String?, expectedServer: ServerConfig): SessionInfo {
+        val route = when (provider) {
+            Providers.CLAUDE -> "workflow/agent/open"
+            Providers.CODEX -> "agent/open"
+            else -> throw IllegalArgumentException("Unsupported subagent provider: $provider")
         }
+        return callOnServer("/api/sessions/$id/$route", SessionInfo.serializer(), expectedServer,
+            ::sessionTarget, method = "POST", privatePayload = true, body = buildJsonObject {
+                put("entryId", entryId)
+                if (!title.isNullOrBlank()) put("title", title)
+            })
     }
-
-    internal suspend fun claudeWorkflowAgentUsage(id: String, entryId: String, expectedServer: ServerConfig): WorkflowAgentUsage? =
-        callOnServer("/api/sessions/$id/workflow/agent/usage?entryId=${java.net.URLEncoder.encode(entryId, "UTF-8")}",
-            WorkflowAgentUsage.serializer().nullable, expectedServer, ::projectTarget, privatePayload = true)
 
     private fun projectTarget(expectedServer: ServerConfig?) = checkedTarget(expectedServer, R.string.core_project_server_changed)
 
@@ -326,15 +328,29 @@ class Api(private val client: OkHttpClient, private val strings: AppStringResolv
         expectedServer: ServerConfig? = null,
         quotedCode: Boolean = false,
         clientMessageId: String? = null,
-    ) {
-        if (expectedServer != null && server?.connectionIdentity() != expectedServer.connectionIdentity()) throw ApiException(localString(R.string.core_send_server_changed_retry))
-        call("POST", "/api/sessions/$id/messages", buildJsonObject {
+        manualClaudeComposer: Boolean = false,
+    ): Boolean {
+        val target = checkedTarget(expectedServer, R.string.core_send_server_changed_retry)
+        val current = server ?: target
+        val composerKey = if (manualClaudeComposer && target.composerCredential != null) {
+            if (target.composerCredential != current.composerCredential || target.connectionIdentity() != current.connectionIdentity()) {
+                throw ApiException(localString(R.string.core_send_server_changed_retry))
+            }
+            target.composerKeyForSend() ?: throw ApiException(localString(R.string.chat_claude_composer_pair_again))
+        } else null
+        val result = call("POST", "/api/sessions/$id/messages", buildJsonObject {
             put("text", text)
             put("images", AppJson.encodeToJsonElement(images))
             if (now) put("now", true)
             if (files.isNotEmpty()) put("files", AppJson.encodeToJsonElement(files))
             if (clientMessageId != null) put("clientMessageId", clientMessageId)
-        }, cfg = expectedServer ?: base(), privatePayload = quotedCode)
+        }, cfg = target, privatePayload = quotedCode || composerKey != null, composerKey = composerKey)
+        if (composerKey == null) return false
+        val response = result as? JsonObject
+        val accepted = (response?.get("ok") as? JsonPrimitive)?.booleanOrNull == true
+        val queued = (response?.get("queued") as? JsonPrimitive)?.booleanOrNull
+        if (!accepted || queued == null) throw ApiException(localString(R.string.core_response_decode_error))
+        return queued
     }
 
     internal suspend fun uploadFile(context: android.content.Context, file: SelectedFile, cfg: ServerConfig, onProgress: (Long) -> Unit): UploadedFile =
@@ -452,8 +468,14 @@ class Api(private val client: OkHttpClient, private val strings: AppStringResolv
         }, cfg = sessionTarget(expectedServer))
     }
 
-    suspend fun usage(force: Boolean, expectedServer: ServerConfig? = null): UsageInfo =
-        callOnServer("/api/usage" + if (force) "?force=1" else "", UsageInfo.serializer(), expectedServer, ::sessionTarget)
+    suspend fun usage(force: Boolean, expectedServer: ServerConfig? = null, live: Boolean = false): UsageInfo {
+        val path = when {
+            force -> "/api/usage?force=1"
+            live -> "/api/usage?live=1"
+            else -> "/api/usage"
+        }
+        return callOnServer(path, UsageInfo.serializer(), expectedServer, ::sessionTarget)
+    }
 
     suspend fun dirs(): DirsInfo = get("/api/dirs", DirsInfo.serializer())
 
@@ -843,13 +865,21 @@ class Api(private val client: OkHttpClient, private val strings: AppStringResolv
     suspend fun terminalCreate(cwd: String, title: String? = null): TerminalInfo =
         AppJson.decodeFromJsonElement(TerminalInfo.serializer(), call("POST", "/api/terminals", buildJsonObject { put("cwd", cwd); if (title != null) put("title", title) }))
 
+    suspend fun openClaudeSessionList(expectedServer: ServerConfig): TerminalInfo = try {
+        callOnServer("/api/terminals/claude-sessions", TerminalInfo.serializer(), expectedServer, ::sessionTarget,
+            method = "POST", privatePayload = true)
+    } catch (e: ApiException) {
+        if (e.code != 404) throw e
+        throw ApiException(localString(R.string.claude_history_server_update), e.code)
+    }
+
     suspend fun terminalResolve(tab: String, sessionId: String): String {
         val path = "/api/terminals/resolve?tab=" + java.net.URLEncoder.encode(tab, "UTF-8") + "&session=" + java.net.URLEncoder.encode(sessionId, "UTF-8")
         return call("GET", path).jsonObject["id"]?.jsonPrimitive?.contentOrNull ?: throw ApiException(localString(R.string.core_terminal_not_found))
     }
 
     suspend fun terminalWrite(id: String, data: String) {
-        call("POST", "/api/terminals/$id/write", buildJsonObject { put("data", data) })
+        call("POST", "/api/terminals/$id/write", buildJsonObject { put("data", data) }, privatePayload = true)
     }
 
     suspend fun terminalRename(id: String, title: String) {

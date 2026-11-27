@@ -65,6 +65,12 @@ func normalizeContext(v any) M {
 	return c
 }
 func (a *App) contextSnapshot(ctx context.Context, rec *Record, cached bool) (M, error) {
+	if S(rec.Info, "provider") == "claude" && usesClaudeAgentTranscript(rec.Info) {
+		// Agent transcript analytics already keeps an incremental file cursor.
+		// Read it directly so a manual refresh includes requests just written by Claude.
+		detail, err := a.do(ctx, "contextDetail", rec, M{})
+		return normalizeContext(detail), err
+	}
 	return a.loadContextSnapshot(ctx, rec, cached, func(ctx context.Context) (any, error) {
 		switch S(rec.Info, "provider") {
 		case "codex":
@@ -78,7 +84,7 @@ func (a *App) contextSnapshot(ctx context.Context, rec *Record, cached bool) (M,
 }
 
 func (a *App) codexContextDetail(rec *Record) (M, error) {
-	snapshot, _ := codexContextBreakdown(S(rec.Info, "externalId"), a.Config.Raw)
+	snapshot, _ := codexContextBreakdown(analyticsSessionID(rec.Info), a.Config.Raw)
 	used, window := snapshot.used, snapshot.window
 	// The socket can report a new measurement before it appears in the rollout.
 	if window <= 0 || time.Since(rec.contextReportedAt) < sessionUsageFlushWait {

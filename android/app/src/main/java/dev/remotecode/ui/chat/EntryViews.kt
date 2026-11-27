@@ -90,6 +90,7 @@ import dev.remotecode.data.Entry
 import dev.remotecode.data.ToolWrapPreferences
 import dev.remotecode.data.crossSessionMessage
 import dev.remotecode.data.attachedFileText
+import dev.remotecode.data.isAgentTool
 import dev.remotecode.data.Question
 import dev.remotecode.ui.theme.Extra
 import dev.remotecode.ui.theme.CodeScale
@@ -137,7 +138,7 @@ fun EntryView(
                 e.tool == "wrap_up" -> NextStepCard(e)
                 e.tool == "Widget" && !e.html.isNullOrBlank() -> WidgetCard(e)
                 e.tool == "Artifact" -> ArtifactCard(e)
-                e.tool == "Agent" -> AgentCard(e, children[e.id].orEmpty(), display, respond, children)
+                e.isAgentTool -> AgentCard(e, children[e.id].orEmpty(), display, respond, children)
                 else -> ToolCard(e, display.toolWrap, detailed = display.toolDetail)
             }
             "approval" -> ApprovalCard(e, respond, wrapInput = display.toolWrap.input)

@@ -173,6 +173,34 @@ class DesktopFrameReaderTest {
         }
     }
 
+    @Test fun pauseRetainsThePreviousImageAndResumesWithAFullImage() {
+        val paused = "\r\nX-Remote-Code-Desktop-Paused: 1"
+        val wire = reader(part("one", "1"), part("", "1", extra = paused), part("", "1", extra = paused), part("two", "2"))
+        val before = wire.next { 1 }
+        val firstPause = wire.next { 2 }
+        val heartbeat = wire.next { 3 }
+        val after = wire.next { 4 }
+        assertTrue(firstPause.headers.paused)
+        assertTrue(heartbeat.headers.paused)
+        assertSame(before.bytes, heartbeat.bytes)
+        assertEquals(before.headers.frameAt, heartbeat.headers.frameAt)
+        assertEquals(before.receivedPayloadBytes, heartbeat.receivedPayloadBytes)
+        assertFalse(after.headers.paused)
+        assertEquals("two", after.bytes.decodeToString())
+    }
+
+    @Test fun rejectsPauseWithoutKnownPixelsAndResumeWithoutAFullImage() {
+        val paused = "\r\nX-Remote-Code-Desktop-Paused: 1"
+        assertThrows(IOException::class.java) { reader(part("", "1", extra = paused)).next { 1 } }
+        assertThrows(IOException::class.java) { reader(part("one", "1", extra = paused)).next { 1 } }
+        for (resumption in listOf(part("", "1"), part("patch", "2", extra = region + base))) {
+            val wire = reader(part("one", "1"), part("", "1", extra = paused), resumption, regions = true)
+            wire.next { 1 }
+            wire.next { 2 }
+            assertThrows(IOException::class.java) { wire.next { 3 } }
+        }
+    }
+
     @Test fun rejectsUnboundedPayloadsAndMalformedCoordinates() {
         assertThrows(IOException::class.java) { reader(part("x", "1", length = Int.MAX_VALUE)).next { 0 } }
         assertThrows(IOException::class.java) { reader(part("x", "1", "NaN,1")).next { 0 } }

@@ -107,6 +107,8 @@ type analyticsState struct {
 	codexContext codexContextWeights
 	agyContext   agyContextWeights
 	claudePlan   claudePlanState
+	claudeAgent  string
+	claudeLimits map[string]float64
 	used, window float64
 	file         os.FileInfo
 }
@@ -367,7 +369,23 @@ func (s *analyticsState) line(provider string, line []byte, config M) {
 	var id string
 	switch provider {
 	case "claude":
-		s.claudePlan.observe(r)
+		if s.claudeAgent != "" {
+			if agent := S(r, "agentId"); agent != "" && agent != s.claudeAgent {
+				return
+			}
+			if kind == "result" {
+				for model, value := range providerMap(r["modelUsage"]) {
+					if window := N(providerMap(value), "contextWindow"); window > 0 {
+						if s.claudeLimits == nil {
+							s.claudeLimits = map[string]float64{}
+						}
+						s.claudeLimits[model] = window
+					}
+				}
+			}
+		} else {
+			s.claudePlan.observe(r)
+		}
 		if kind != "assistant" {
 			return
 		}
@@ -376,18 +394,15 @@ func (s *analyticsState) line(provider string, line []byte, config M) {
 		if len(usage) == 0 {
 			return
 		}
-		u.Model = S(message, "model")
-		u.At = providerStamp(r["timestamp"])
-		u.Fresh = N(usage, "input_tokens")
-		u.Read = N(usage, "cache_read_input_tokens")
-		write := N(usage, "cache_creation_input_tokens")
-		u.Write1 = min(write, N(providerMap(usage["cache_creation"]), "ephemeral_1h_input_tokens"))
-		u.Write5 = write - u.Write1
-		u.Output = N(usage, "output_tokens")
 		id = S(message, "id")
 		if id == "" {
 			id = S(r, "uuid")
 		}
+		u = claudeAnalyticsUsage(message, usage, s.seen[id].usage)
+		if s.claudeAgent != "" && (id == "" || u.Model == "<synthetic>" || u.Fresh+u.Read+u.Write5+u.Write1+u.Output == 0) {
+			return
+		}
+		u.At = providerStamp(r["timestamp"])
 		s.used = u.Fresh + u.Read + u.Write5 + u.Write1 + u.Output
 	case "codex":
 		payload := providerMap(r["payload"])
@@ -461,6 +476,31 @@ func (s *analyticsState) line(provider string, line []byte, config M) {
 	}
 	s.add(provider, id, u, config)
 }
+
+func claudeAnalyticsUsage(message, usage M, previous analyticsUsage) analyticsUsage {
+	u := previous
+	if model := S(message, "model"); model != "" {
+		u.Model = model
+	}
+	if value, ok := reportedAmount(usage, "input_tokens"); ok {
+		u.Fresh = value
+	}
+	if value, ok := reportedAmount(usage, "cache_read_input_tokens"); ok {
+		u.Read = value
+	}
+	if write, ok := reportedAmount(usage, "cache_creation_input_tokens"); ok {
+		long, known := reportedAmount(providerMap(usage["cache_creation"]), "ephemeral_1h_input_tokens")
+		if !known && write == previous.Write5+previous.Write1 {
+			long = previous.Write1
+		}
+		u.Write1 = min(write, long)
+		u.Write5 = write - u.Write1
+	}
+	if value, ok := reportedAmount(usage, "output_tokens"); ok {
+		u.Output = value
+	}
+	return u
+}
 func analyticsStateFor(path string) *analyticsState {
 	value, _ := analyticsFiles.LoadOrStore(path, &analyticsState{})
 	return value.(*analyticsState)
@@ -495,6 +535,10 @@ func (s *analyticsState) read(provider, path string, config M) (int64, error) {
 		return 0, err
 	}
 	defer f.Close()
+	return s.readFile(provider, f, config)
+}
+
+func (s *analyticsState) readFile(provider string, f *os.File, config M) (int64, error) {
 	info, err := f.Stat()
 	if err != nil {
 		return 0, err
@@ -555,6 +599,7 @@ func (s *analyticsState) resetTranscript() {
 	s.analyticsSeries, s.codexCounts = analyticsSeries{}, analyticsSeries{}
 	s.codexTotal, s.codexContext = analyticsUsage{}, codexContextWeights{}
 	s.agyContext, s.claudePlan = agyContextWeights{}, claudePlanState{}
+	s.claudeLimits = nil
 	s.used, s.window = 0, 0
 }
 
@@ -601,8 +646,16 @@ func (s *analyticsSeries) result(size int64) (M, M) {
 	}
 	return stats, detail
 }
+func analyticsSessionID(info M) string {
+	id := S(info, "externalId")
+	if id == "" && S(info, "provider") == "codex" {
+		return S(info, "codexAgentThread")
+	}
+	return id
+}
+
 func (a *App) analytics(rec *Record) (M, M, error) {
-	p, id := S(rec.Info, "provider"), S(rec.Info, "externalId")
+	p, id := S(rec.Info, "provider"), analyticsSessionID(rec.Info)
 	path := analyticsPath(p, id)
 	if path == "" {
 		return nil, nil, os.ErrNotExist

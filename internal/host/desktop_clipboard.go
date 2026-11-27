@@ -37,7 +37,7 @@ func registerDesktopClipboard(mux *http.ServeMux, supported bool, read func(*uin
 		}
 		clip, err := read(after)
 		if err != nil {
-			desktopError(w, err)
+			desktopError(w, r, err)
 			return
 		}
 		writeJSON(w, 200, clip)
@@ -67,7 +67,7 @@ func registerDesktopClipboard(mux *http.ServeMux, supported bool, read func(*uin
 		}
 		clip, err := write(*body.Sequence, *body.Text)
 		if err != nil {
-			desktopError(w, err)
+			desktopError(w, r, err)
 			return
 		}
 		writeJSON(w, 200, desktopClip{Sequence: clip.Sequence})

@@ -2,18 +2,153 @@ package host
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"errors"
 	"image"
 	"io"
 	"mime"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"net/textproto"
+	"os"
 	"strconv"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
+
+type slowDesktopWriter struct {
+	*httptest.ResponseRecorder
+	deadline       time.Time
+	bytesPerSecond int
+}
+
+func TestDesktopPausedStatusPreservesLegacyRetries(t *testing.T) {
+	for _, opts := range []struct {
+		query, header string
+		status        int
+	}{{"", "", http.StatusServiceUnavailable}, {"", "1", http.StatusLocked}, {"?pause=1", "", http.StatusLocked}} {
+		req := httptest.NewRequest(http.MethodGet, "/api/desktop/frame"+opts.query, nil)
+		if opts.header != "" {
+			req.Header.Set("X-Remote-Code-Desktop-Pause", opts.header)
+		}
+		resp := httptest.NewRecorder()
+		desktopError(resp, req, errDesktopPaused)
+		if resp.Code != opts.status || resp.Header().Get("Retry-After") != "1" {
+			t.Fatalf("got HTTP %d (%v), want %d with retry advice", resp.Code, resp.Header(), opts.status)
+		}
+	}
+}
+
+func TestDesktopStreamPausesAndResumesWithFullFrame(t *testing.T) {
+	var calls atomic.Int32
+	backend := desktopBackend{supported: true, frame: func(_ string, opt desktopFrameOptions) (desktopFrame, error) {
+		frame := desktopFrame{layout: "layout", capture: "gdi", etag: `"image"`}
+		switch calls.Add(1) {
+		case 1:
+			frame.data = []byte("before")
+		case 2:
+			return desktopFrame{}, errDesktopPaused
+		default:
+			if opt.previousETag == "" {
+				frame.data = []byte("after")
+			}
+		}
+		return frame, nil
+	}}
+	mux := http.NewServeMux()
+	registerDesktopStream(mux, backend, make(desktopGate, 1), nil)
+	server := httptest.NewServer(mux)
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL+"/api/desktop/stream?pause=1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := server.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	r := textproto.NewReader(bufio.NewReader(resp.Body))
+	for i, want := range []string{"before", "", "after"} {
+		line, err := r.ReadLine()
+		if err == nil && line == "" {
+			line, err = r.ReadLine()
+		}
+		if err != nil || line != "--"+desktopStreamBoundary {
+			t.Fatalf("part %d: boundary %q: %v", i, line, err)
+		}
+		header, err := r.ReadMIMEHeader()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if (header.Get("X-Remote-Code-Desktop-Paused") == "1") != (i == 1) || header.Get("Content-Length") != strconv.Itoa(len(want)) {
+			t.Fatalf("part %d: unexpected headers %v", i, header)
+		}
+		body := make([]byte, len(want))
+		if _, err := io.ReadFull(r.R, body); err != nil || string(body) != want {
+			t.Fatalf("part %d: got %q, want %q: %v", i, body, want, err)
+		}
+	}
+}
+
+func (w *slowDesktopWriter) SetWriteDeadline(deadline time.Time) error {
+	w.deadline = deadline
+	return nil
+}
+
+func (w *slowDesktopWriter) Write(p []byte) (int, error) {
+	if w.deadline.IsZero() {
+		return 0, errors.New("stream write without a deadline")
+	}
+	remaining := time.Until(w.deadline)
+	delay := remaining
+	if w.bytesPerSecond > 0 {
+		delay = time.Duration(len(p)) * time.Second / time.Duration(w.bytesPerSecond)
+	}
+	if delay >= remaining {
+		time.Sleep(remaining)
+		return 0, os.ErrDeadlineExceeded
+	}
+	time.Sleep(delay)
+	return w.ResponseRecorder.Write(p)
+}
+
+func TestDesktopStreamWriteProgress(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		rate int
+		stop time.Duration
+	}{
+		{"500 kbps complete native frame", 62_500, 0},
+		{"stalled", 0, 15 * time.Second},
+		{"progress below minimum rate", 8 << 10, 3 * time.Minute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				out := &slowDesktopWriter{ResponseRecorder: httptest.NewRecorder(), bytesPerSecond: tc.rate}
+				writer := multipart.NewWriter(out)
+				body := bytes.Repeat([]byte("abcdefgh"), 1<<20)
+				start := time.Now()
+				err := writeDesktopStreamPart(t.Context(), nil, http.NewResponseController(out), writer, textproto.MIMEHeader{}, body)
+				if tc.stop > 0 {
+					if !(errors.Is(err, os.ErrDeadlineExceeded) || errors.Is(err, context.DeadlineExceeded)) || time.Since(start) != tc.stop {
+						t.Fatalf("got %v after %s, want timeout after %s", err, time.Since(start), tc.stop)
+					}
+					return
+				}
+				if err != nil || !out.Flushed || !out.deadline.IsZero() || !bytes.HasSuffix(out.Body.Bytes(), body) {
+					t.Fatalf("frame incomplete after %s: %v", time.Since(start), err)
+				}
+			})
+		})
+	}
+}
 
 func TestDesktopStreamFramesAndShutdown(t *testing.T) {
 	var calls atomic.Int32

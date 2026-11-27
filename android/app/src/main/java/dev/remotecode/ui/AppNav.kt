@@ -21,6 +21,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -43,16 +44,15 @@ import dev.remotecode.data.AppSettings
 import dev.remotecode.data.CodeQuoteDrafts
 import dev.remotecode.data.ServerConfig
 import dev.remotecode.data.connectionIdentity
-import dev.remotecode.data.isActiveAgent
 import dev.remotecode.MainActivity
 import dev.remotecode.RemoteCodeApp
 import dev.remotecode.notificationServerId
 import dev.remotecode.ui.chat.ChatScreen
-import dev.remotecode.ui.chat.WorkflowAgentScreen
 import dev.remotecode.ui.history.HistoryScreen
 import dev.remotecode.ui.history.LocalOpenServerPicker
 import dev.remotecode.ui.history.ServerPickerDialog
 import dev.remotecode.ui.sessions.SessionsScreen
+import dev.remotecode.ui.sessions.UsageDashboardScreen
 import dev.remotecode.ui.settings.SettingsScreen
 import dev.remotecode.ui.setup.SetupScreen
 import kotlinx.coroutines.CancellationException
@@ -61,9 +61,9 @@ import kotlinx.serialization.Serializable
 
 @Serializable data class SetupRoute(val addServer: Boolean = false)
 @Serializable object SessionsRoute
+@Serializable object UsageDashboardRoute
 @Serializable object DesktopRoute
 @Serializable data class ChatRoute(val id: String)
-@Serializable data class WorkflowAgentRoute(val sessionId: String, val entryId: String, val title: String, val initiallyActive: Boolean)
 @Serializable object HistoryRoute
 @Serializable object SettingsRoute
 @Serializable object AppearanceRoute
@@ -106,9 +106,16 @@ private fun ServerNav(activity: MainActivity, s: AppSettings, showHistoryOnServe
     val openSession by activity.openSession.collectAsState()
     val scope = rememberCoroutineScope()
     val nav = rememberNavController()
+    val current by nav.currentBackStackEntryAsState()
+    val visibleChatId = current?.takeIf { it.destination.hasRoute<ChatRoute>() }?.toRoute<ChatRoute>()?.id
     val serverToken = s.server?.token
     var showServerPicker by remember { mutableStateOf(false) }
     var pairingFailure by remember { mutableStateOf(false) }
+
+    DisposableEffect(visibleChatId) {
+        repo.visibleSession.value = visibleChatId
+        onDispose { repo.visibleSession.compareAndSet(visibleChatId, null) }
+    }
 
     fun showHome() = nav.navigate(SessionsRoute) {
         popUpTo(nav.graph.id) { inclusive = false }
@@ -172,24 +179,29 @@ private fun ServerNav(activity: MainActivity, s: AppSettings, showHistoryOnServe
                     adding = adding,
                     canGoBack = s.server != null && nav.previousBackStackEntry != null,
                     onBack = { nav.popBackStack() },
+                    onScan = activity::startPairingScan,
                     onPair = { target -> acceptPair(target, adding) },
                 )
             }
             composable<SessionsRoute> {
                 SessionsScreen(
                     onOpen = { nav.navigate(ChatRoute(it)) },
+                    onOpenTerminal = { nav.navigate(TerminalRoute(it)) },
+                    onOpenUsage = { nav.navigate(UsageDashboardRoute) { launchSingleTop = true } },
                     onHistory = { nav.navigate(HistoryRoute) },
                     onDesktop = { nav.navigate(DesktopRoute) },
                     onSettings = { nav.navigate(SettingsRoute) },
                     onPairing = { nav.navigate(SetupRoute()) },
                 )
             }
+            composable<UsageDashboardRoute> {
+                UsageDashboardScreen(onBack = { nav.popBackStack() })
+            }
             composable<DesktopRoute> {
                 dev.remotecode.ui.desktop.DesktopScreen(onBack = { nav.popBackStack() })
             }
             composable<ChatRoute> { entry ->
                 val route = entry.toRoute<ChatRoute>()
-                val current by nav.currentBackStackEntryAsState()
                 val lifecycleState by entry.lifecycle.currentStateFlow.collectAsState()
                 ChatScreen(
                     sessionId = route.id,
@@ -197,17 +209,13 @@ private fun ServerNav(activity: MainActivity, s: AppSettings, showHistoryOnServe
                     onTerminals = { cwd -> nav.navigate(TerminalsRoute(cwd)) },
                     onOpenTerminal = { id -> nav.navigate(TerminalRoute(id)) },
                     onProjectFiles = { nav.navigate(ProjectFilesRoute(route.id)) },
-                    showWorkflowInForeground = current == entry && lifecycleState == Lifecycle.State.RESUMED,
-                    onOpenWorkflowAgent = { agent ->
+                    isForeground = current == entry && lifecycleState == Lifecycle.State.RESUMED,
+                    onOpenAgentChat = { id ->
                         if (nav.currentBackStackEntry == entry) {
-                            nav.navigate(WorkflowAgentRoute(route.id, agent.id, agent.title.orEmpty(), isActiveAgent(agent.status, agent.streaming)))
+                            nav.navigate(ChatRoute(id))
                         }
                     },
                 )
-            }
-            composable<WorkflowAgentRoute> { entry ->
-                val route = entry.toRoute<WorkflowAgentRoute>()
-                WorkflowAgentScreen(route.sessionId, route.entryId, route.title, route.initiallyActive, onBack = { nav.popBackStack() })
             }
             composable<ProjectFilesRoute> { entry ->
                 val route = entry.toRoute<ProjectFilesRoute>()
@@ -221,6 +229,7 @@ private fun ServerNav(activity: MainActivity, s: AppSettings, showHistoryOnServe
                 HistoryScreen(
                     onBack = { nav.popBackStack() },
                     onOpen = { id -> nav.navigate(ChatRoute(id)) { popUpTo(SessionsRoute) } },
+                    onOpenTerminal = { nav.navigate(TerminalRoute(it)) },
                 )
             }
             composable<SettingsRoute> {

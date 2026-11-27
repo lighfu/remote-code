@@ -5,6 +5,12 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ComposerSubmissionTest {
+    @Test fun aRestoredAttemptKeepsTheOriginalReceiptId() {
+        val send = ComposerSubmission("hello", 4, emptyList<Any>())
+        val retry = ComposerSubmission("hello", 5, emptyList<Any>(), send.clientMessageId)
+        assertTrue(retry.matchesReceipt(Entry("receipt", kind = "user", clientMessageId = send.clientMessageId)))
+    }
+
     @Test fun approvalOrAnotherSendCannotAcknowledgeDraft() {
         val image = Any()
         val send = ComposerSubmission("hello", 4, listOf(image))

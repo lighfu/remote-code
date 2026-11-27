@@ -21,19 +21,27 @@ const (
 
 type claudeWorkflowAgentSource struct {
 	sessionDir, path, agentID, prompt, status string
-	stored                                    bool
+	statusAt                                  int64
+	stored, resumed                           bool
 }
 
 func (a *App) claudeWorkflowAgentSource(sid, entryID string) (claudeWorkflowAgentSource, error) {
+	provider, _ := a.Providers["claude"].(*nativeProvider)
+	return resolveClaudeWorkflowAgentSource(a.Store, provider, sid, entryID)
+}
+
+func resolveClaudeWorkflowAgentSource(store *Store, provider *nativeProvider, sid, entryID string) (claudeWorkflowAgentSource, error) {
 	if entryID == "" || len(entryID) > 512 {
 		return claudeWorkflowAgentSource{}, &HTTPError{400, "A valid agent entry ID is required"}
 	}
-	external, taskID, prompt, status, storedAgent, found := a.Store.claudeWorkflowAgentSelection(sid, entryID)
+	external, entry, found := store.claudeWorkflowAgentSelection(sid, entryID)
 	if !found {
 		return claudeWorkflowAgentSource{}, &HTTPError{404, "Claude conversation not found"}
 	}
-	source := claudeWorkflowAgentSource{agentID: taskID, prompt: prompt, status: status, stored: storedAgent}
-	if provider, ok := a.Providers["claude"].(*nativeProvider); ok {
+	taskID, storedAgent := S(entry, "claudeTaskId"), entry != nil
+	source := claudeWorkflowAgentSource{agentID: taskID, prompt: S(entry, "detail"), status: S(entry, "status"), stored: storedAgent,
+		statusAt: int64(N(entry, "claudeTaskStatusAt")), resumed: B(entry, "claudeTaskResumed")}
+	if provider != nil {
 		source.sessionDir = provider.claudeWorkflowSessionDir(external)
 	}
 	if source.sessionDir != "" {
@@ -53,6 +61,7 @@ func (a *App) claudeWorkflowAgentSource(sid, entryID string) (claudeWorkflowAgen
 				root.Close()
 				if statErr == nil && info.Mode().IsRegular() && info.Size() > 0 {
 					source.path = path
+					source.status = provider.claudeWorkflow.agentStatus(source)
 					return source, nil
 				}
 			}
@@ -73,6 +82,7 @@ func (a *App) claudeWorkflowAgentSource(sid, entryID string) (claudeWorkflowAgen
 	if !storedAgent {
 		return claudeWorkflowAgentSource{}, &HTTPError{404, "Claude agent not found"}
 	}
+	source.status = (claudeWorkflowLogActivity{}).status(source.status, source.statusAt, source.resumed, time.Now())
 	return source, nil
 }
 
@@ -89,20 +99,20 @@ func (a *App) claudeWorkflowAgentTranscript(sid, entryID string) ([]M, error) {
 	return a.Store.claudeWorkflowAgentMessages(sid, entryID, source.prompt), nil
 }
 
-func (s *Store) claudeWorkflowAgentSelection(sid, entryID string) (external, taskID, prompt, status string, agentFound, sessionFound bool) {
+func (s *Store) claudeWorkflowAgentSelection(sid, entryID string) (string, M, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	rec := s.records[sid]
 	if rec == nil || S(rec.Info, "provider") != "claude" {
-		return "", "", "", "", false, false
+		return "", nil, false
 	}
-	external = S(rec.Info, "externalId")
+	external := S(rec.Info, "externalId")
 	for _, entry := range rec.Entries {
 		if S(entry, "id") == entryID && isClaudeWorkflowAgent(entry) {
-			return external, S(entry, "claudeTaskId"), S(entry, "detail"), S(entry, "status"), true, true
+			return external, snapshotMap(entry), true
 		}
 	}
-	return external, "", "", "", false, true
+	return external, nil, true
 }
 
 func isClaudeWorkflowAgent(entry M) bool {
@@ -136,14 +146,15 @@ func claudeWorkflowJournalAgent(sessionDir, runID, workerID string) (string, boo
 }
 
 type claudeAgentLogRecord struct {
-	Type      string          `json:"type"`
-	UUID      string          `json:"uuid"`
-	Parent    string          `json:"parentUuid"`
-	AgentID   string          `json:"agentId"`
-	Timestamp json.RawMessage `json:"timestamp"`
-	IsMeta    bool            `json:"isMeta"`
-	IsCompact bool            `json:"isCompactSummary"`
-	Message   struct {
+	Type          string          `json:"type"`
+	UUID          string          `json:"uuid"`
+	Parent        string          `json:"parentUuid"`
+	AgentID       string          `json:"agentId"`
+	Timestamp     json.RawMessage `json:"timestamp"`
+	IsMeta        bool            `json:"isMeta"`
+	IsCompact     bool            `json:"isCompactSummary"`
+	ToolUseResult json.RawMessage `json:"toolUseResult"`
+	Message       struct {
 		ID         string          `json:"id"`
 		Content    json.RawMessage `json:"content"`
 		StopReason string          `json:"stop_reason"`
@@ -161,11 +172,16 @@ type claudeAgentLogBlock struct {
 	IsError   bool            `json:"is_error"`
 	Content   json.RawMessage `json:"content"`
 	Input     struct {
-		Description string `json:"description"`
-		Command     string `json:"command"`
-		FilePath    string `json:"file_path"`
-		Path        string `json:"path"`
-		Pattern     string `json:"pattern"`
+		Description  string `json:"description"`
+		Command      string `json:"command"`
+		FilePath     string `json:"file_path"`
+		Path         string `json:"path"`
+		Pattern      string `json:"pattern"`
+		NotebookPath string `json:"notebook_path"`
+		Content      string `json:"content"`
+		NewSource    string `json:"new_source"`
+		claudeEditStrings
+		Edits []claudeEditStrings `json:"edits"`
 	} `json:"input"`
 }
 

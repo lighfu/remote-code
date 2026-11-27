@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="claude_history_other_sessions">別環境の Claude セッション</string>
+    <string name="claude_history_server_update">Claude セッション一覧を開くには、接続先の Remote Code サーバーを更新してください。</string>
+</resources>

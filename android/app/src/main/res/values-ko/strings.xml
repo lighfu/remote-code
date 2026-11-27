@@ -190,6 +190,7 @@
     <string name="chat_context_sheet_012">"윈도우 밖(필요할 때까지 로드하지 않음)"</string>
     <string name="chat_context_sheet_014">" · %1$s에서 자동 요약"</string>
     <string name="chat_context_sheet_015">"%1$s / %2$s 토큰"</string>
+    <string name="chat_context_used_tokens">"%1$s 토큰 사용"</string>
     <string name="chat_context_sheet_016">"요약하기"</string>
     <string name="chat_context_sheet_017">"요약하지 못했습니다"</string>
     <string name="chat_context_sheet_018">"요약 시 남겨둘 내용(선택 사항)"</string>

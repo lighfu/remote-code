@@ -210,6 +210,154 @@ func TestCodexSendNowWaitsForInterruptedTurnAndSteerKeepsTurn(t *testing.T) {
 	}
 }
 
+func TestCodexLateItemDoesNotReviveCompletedTurn(t *testing.T) {
+	store := providerTestStore(t)
+	p := NewProvider("codex", store, t.TempDir()).(*nativeProvider)
+	defer p.Close()
+	rec := store.Create(M{"provider": "codex", "externalId": "thread", "status": "running"})
+	sid := S(rec.Info, "id")
+	r := &nativeSession{external: "thread", turn: "old"}
+	w := codexParityWire(func(method string, params M) (M, error) {
+		if method != "turn/start" {
+			return nil, fmt.Errorf("unexpected method: %s", method)
+		}
+		return M{"turn": M{"id": "new"}}, nil
+	})
+	r.SetWire(w)
+	p.rpc, p.sessions[sid], p.byExternal["thread"] = w, r, sid
+
+	completed := M{"method": "turn/completed", "params": M{"threadId": "thread", "turn": M{"id": "old", "status": "completed"}}}
+	p.codexMessage(completed)
+	p.codexMessage(M{"method": "item/completed", "params": M{
+		"threadId": "thread", "turnId": "old", "item": M{"id": "last-item", "type": "agentMessage", "text": "Done"},
+	}})
+	if r.Turn() != "" || S(store.Get(sid).Info, "status") != "idle" {
+		t.Fatalf("late item revived completed turn %q: %v", r.Turn(), store.Get(sid).Info)
+	}
+	if _, err := p.Do(t.Context(), "send", rec, M{"text": "Continue"}); err != nil || r.Turn() != "new" {
+		t.Fatalf("follow-up did not start: %q %v", r.Turn(), err)
+	}
+	p.addPermission(sid, w, "new-approval", "item/commandExecution/requestApproval", M{"turnId": "new"}, "command", M{})
+	stream := store.Add(sid, M{"kind": "assistant", "streaming": true})
+	p.codexMessage(completed)
+	active := store.Get(sid)
+	if r.Turn() != "new" || S(active.Info, "status") != "waiting" || N(active.Info, "pending") != 1 ||
+		S(active.Entries[len(active.Entries)-1], "id") != S(stream, "id") || !B(active.Entries[len(active.Entries)-1], "streaming") {
+		t.Fatalf("old completion changed the newer turn: %q %v %v", r.Turn(), active.Info, active.Entries)
+	}
+}
+
+func TestCodexRejectedSteerRestartsSameInput(t *testing.T) {
+	store := providerTestStore(t)
+	p := NewProvider("codex", store, t.TempDir()).(*nativeProvider)
+	defer p.Close()
+	rec := store.Create(M{"provider": "codex", "externalId": "thread", "status": "running", "mode": "auto", "model": "model", "effort": "high"})
+	sid := S(rec.Info, "id")
+	r := &nativeSession{external: "thread", turn: "stale", codexModeDirty: true}
+	var methods []string
+	var steer, start M
+	w := &providerWire{shared: true, waiting: map[string]chan providerReply{}, done: make(chan struct{}), closeFunc: func() error { return nil }}
+	w.sendFunc = func(message M) error {
+		method, params := S(message, "method"), providerMap(message["params"])
+		methods = append(methods, method)
+		switch method {
+		case "turn/steer":
+			steer = clone(params)
+			w.receive(M{"id": message["id"], "error": M{"code": -32600, "message": "no active turn to steer"}})
+		case "":
+			if S(message, "id") != "stale-approval" || S(providerMap(message["result"]), "decision") != "decline" {
+				return fmt.Errorf("unexpected approval response: %v", message)
+			}
+		case "turn/start":
+			start = clone(params)
+			w.receive(M{"id": message["id"], "result": M{"turn": M{"id": "new"}}})
+		default:
+			return fmt.Errorf("unexpected method: %s", method)
+		}
+		return nil
+	}
+	r.SetWire(w)
+	p.sessions[sid] = r
+	p.addPermission(sid, w, "stale-approval", "item/commandExecution/requestApproval", M{"turnId": "stale"}, "command", M{})
+	if _, err := p.Do(t.Context(), "send", rec, M{"text": "With image", "images": []M{{"mime": "image/png", "data": "iVBORw0KGgo="}}}); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(methods, []string{"turn/steer", "", "turn/start"}) || S(steer, "expectedTurnId") != "stale" ||
+		start["expectedTurnId"] != nil || S(start, "threadId") != "thread" ||
+		S(steer, "clientUserMessageId") == "" || S(steer, "clientUserMessageId") != S(start, "clientUserMessageId") ||
+		!reflect.DeepEqual(steer["input"], start["input"]) || len(providerRows(start["input"])) != 2 ||
+		S(start, "model") != "model" || S(start, "effort") != "high" || S(start, "approvalPolicy") != "on-request" {
+		t.Fatalf("restart changed the request: %v %v %v", methods, steer, start)
+	}
+	current := store.Get(sid)
+	if r.Turn() != "new" || S(current.Info, "status") != "running" || N(current.Info, "pending") != 0 || len(current.Entries) != 2 ||
+		S(current.Entries[0], "status") != "cancelled" || S(current.Entries[1], "kind") != "user" || len(providerAnswerList(current.Entries[1]["media"])) != 1 {
+		t.Fatalf("restart did not preserve one input and clear the old approval: %q %v %v", r.Turn(), current.Info, current.Entries)
+	}
+}
+
+func TestCodexRejectedSteerKeepsNewerTurn(t *testing.T) {
+	store := providerTestStore(t)
+	p := NewProvider("codex", store, t.TempDir()).(*nativeProvider)
+	defer p.Close()
+	rec := store.Create(M{"provider": "codex", "externalId": "thread", "status": "running"})
+	sid := S(rec.Info, "id")
+	r := &nativeSession{external: "thread", turn: "old"}
+	var targets []string
+	w := codexParityWire(func(method string, params M) (M, error) {
+		if method != "turn/steer" {
+			return nil, fmt.Errorf("unexpected method: %s", method)
+		}
+		turn := S(params, "expectedTurnId")
+		targets = append(targets, turn)
+		if turn == "old" {
+			p.codexMessage(M{"method": "turn/started", "params": M{"threadId": "thread", "turn": M{"id": "new"}}})
+			return nil, fmt.Errorf("no active turn to steer")
+		}
+		return nil, fmt.Errorf("agent connection closed")
+	})
+	r.SetWire(w)
+	p.sessions[sid], p.byExternal["thread"] = r, sid
+	if _, err := p.Do(t.Context(), "send", rec, M{"text": "Continue"}); err == nil || err.Error() != "agent connection closed" {
+		t.Fatalf("send must surface the ambiguous failure without retrying: %v", err)
+	}
+	if r.Turn() != "new" || !reflect.DeepEqual(targets, []string{"old", "new"}) {
+		t.Fatalf("rejected steer replaced the new active turn: %q %v", r.Turn(), targets)
+	}
+}
+
+func TestCodexSendNowRecoversAlreadyFinishedTurn(t *testing.T) {
+	store := providerTestStore(t)
+	p := NewProvider("codex", store, t.TempDir()).(*nativeProvider)
+	defer p.Close()
+	rec := store.Create(M{"provider": "codex", "externalId": "thread", "status": "running"})
+	sid := S(rec.Info, "id")
+	r := &nativeSession{external: "thread", turn: "old"}
+	var methods []string
+	w := codexParityWire(func(method string, params M) (M, error) {
+		methods = append(methods, method)
+		switch method {
+		case "turn/interrupt":
+			return nil, fmt.Errorf("no active turn to interrupt")
+		case "turn/start":
+			return M{"turn": M{"id": "new"}}, nil
+		default:
+			return nil, fmt.Errorf("unexpected method: %s", method)
+		}
+	})
+	r.SetWire(w)
+	p.sessions[sid] = r
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if _, err := p.Do(ctx, "interrupt", rec, nil); err != nil || r.Turn() != "" || S(store.Get(sid).Info, "status") != "idle" {
+		t.Fatalf("already finished turn was not cleared: %v %q", err, r.Turn())
+	}
+	if _, err := p.Do(ctx, "send", rec, M{"text": "Continue", "now": true}); err != nil || r.Turn() != "new" ||
+		!reflect.DeepEqual(methods, []string{"turn/interrupt", "turn/start"}) {
+		t.Fatalf("send now could not start a turn: %v %q %v", err, r.Turn(), methods)
+	}
+}
+
 func TestCodexRestoresReviewArgumentsFastModeValidationAndInlineQuestion(t *testing.T) {
 	store := providerTestStore(t)
 	p := NewProvider("codex", store, t.TempDir()).(*nativeProvider)

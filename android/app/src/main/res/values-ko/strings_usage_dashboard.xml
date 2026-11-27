@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="usage_dashboard_open">사용량 상세</string>
+    <string name="usage_dashboard_account">계정 정보</string>
+    <string name="usage_dashboard_remaining_percent">%1$d%%</string>
+    <string name="usage_dashboard_change_amount">%1$+d 퍼센트포인트</string>
+    <string name="usage_dashboard_change_increased">잔여량이 %1$d 퍼센트포인트 증가했습니다</string>
+    <string name="usage_dashboard_change_decreased">잔여량이 %1$d 퍼센트포인트 감소했습니다</string>
+    <string name="usage_dashboard_reset_pending">초기화 대기 중</string>
+    <string name="usage_dashboard_reset_unknown">초기화 시간 확인 불가</string>
+    <string name="usage_dashboard_sort">정렬</string>
+    <string name="usage_dashboard_sort_remaining">잔여량 적은 순</string>
+    <string name="usage_dashboard_sort_reset">초기화 임박 순</string>
+</resources>

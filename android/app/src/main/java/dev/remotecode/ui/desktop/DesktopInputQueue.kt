@@ -7,22 +7,30 @@ import kotlinx.coroutines.channels.Channel
 // The Windows input API accepts at most twelve wheel notches per request.
 internal const val MaxDesktopWheelTicks = 12
 
-internal data class DesktopCommand(val input: DesktopInput, val layout: String, val capturedAt: Long, val frameAt: Long? = null, val accepted: () -> Unit)
+internal data class DesktopCommand(val input: DesktopInput, val layout: String, val capturedAt: Long, val frameAt: Long? = null,
+                                  val glide: Boolean = false, val glideOrigin: DesktopPoint? = null, val accepted: () -> Unit)
+
+internal data class DesktopGlideRollback(val origin: DesktopPoint?, val remaining: List<DesktopInput>, val awaitingInput: Boolean)
 
 /** Main-thread queue. Combine adjacent touchpad moves while a previous HTTP action is in flight. */
-internal class DesktopInputQueue {
+internal class DesktopInputQueue(private val mergeRelativeMotion: Boolean = true) {
     private val pending = ArrayDeque<DesktopCommand>()
     private val available = Channel<Unit>(Channel.CONFLATED)
     private var closed = false
+    private var delivering = 0
     val hasPending: Boolean get() = pending.isNotEmpty()
+    val hasLaterInput: Boolean get() = hasPending || delivering > 1
+
+    fun beginDelivery() { delivering++ }
+    fun finishDelivery() { delivering-- }
 
     fun offer(cmd: DesktopCommand): Boolean {
         if (closed) return false
         val last = pending.lastOrNull()
-        if (last != null && cmd.layout == last.layout && last.input.type == cmd.input.type &&
+        if (last != null && cmd.layout == last.layout && cmd.glide == last.glide && last.input.type == cmd.input.type &&
             last.input.dragId == cmd.input.dragId) {
             when (cmd.input.type) {
-                "moveBy", "cursorDragMove" -> {
+                "moveBy", "cursorDragMove" -> if (mergeRelativeMotion) {
                     val a = requireNotNull(last.input.point)
                     val b = requireNotNull(cmd.input.point)
                     val delta = DesktopPoint(a.x + b.x, a.y + b.y)
@@ -57,6 +65,15 @@ internal class DesktopInputQueue {
             if (available.receiveCatching().isClosed) return null
         }
         return pending.removeFirst()
+    }
+
+    fun cancelPendingGlide(): DesktopGlideRollback? {
+        val index = pending.indexOfFirst { it.glide }
+        if (index < 0) return null
+        val origin = pending[index].glideOrigin
+        val remaining = pending.drop(index + 1).filterNot { it.glide }.map { it.input }
+        pending.removeAll { it.glide }
+        return DesktopGlideRollback(origin, remaining, hasPending || delivering > 0)
     }
 
     fun close() {

@@ -122,7 +122,7 @@ private fun List<HistoryItem>.sortedBy(sort: HistorySort): List<HistoryItem> = w
 }
 
 @Composable
-fun HistoryScreen(onBack: () -> Unit, onOpen: (String) -> Unit) {
+fun HistoryScreen(onBack: () -> Unit, onOpen: (String) -> Unit, onOpenTerminal: (String) -> Unit) {
     Scaffold(
         topBar = {
             TopAppBar(
@@ -130,12 +130,13 @@ fun HistoryScreen(onBack: () -> Unit, onOpen: (String) -> Unit) {
                 navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, stringResource(R.string.screen_history_005)) } },
             )
         },
-    ) { pad -> HistoryContent(onOpen, Modifier.padding(pad)) }
+    ) { pad -> HistoryContent(onOpen, onOpenTerminal, Modifier.padding(pad)) }
 }
 
 @Composable
 fun HistoryContent(
     onOpen: (String) -> Unit,
+    onOpenTerminal: (String) -> Unit,
     modifier: Modifier = Modifier,
     reloadKey: Any? = null,
     header: (androidx.compose.foundation.lazy.LazyListScope.() -> Unit)? = null,
@@ -154,6 +155,8 @@ fun HistoryContent(
     var items by remember(provider, reloadKey, identity) { mutableStateOf<List<HistoryItem>>(emptyList()) }
     var loading by remember(provider, reloadKey, identity) { mutableStateOf(true) }
     var error by remember(provider, reloadKey, identity) { mutableStateOf<String?>(null) }
+    var terminalError by remember(identity) { mutableStateOf<String?>(null) }
+    var openingClaudeSessions by remember(identity) { mutableStateOf(false) }
     var query by rememberSaveable { mutableStateOf("") }
     var confirm by remember { mutableStateOf<HistoryItem?>(null) }
     var importing by remember { mutableStateOf(false) }
@@ -170,9 +173,31 @@ fun HistoryContent(
 
     fun isActiveHost(): Boolean = server != null && repo.settings.value?.server?.token == server.token && repo.api.server?.token == server.token
 
+    fun openClaudeSessions() {
+        val target = expectedServer ?: return
+        if (openingClaudeSessions || importing || !isActiveHost()) return
+        haptics.tick()
+        openingClaudeSessions = true
+        terminalError = null
+        scope.launch {
+            try {
+                val terminal = repo.api.openClaudeSessionList(target)
+                if (isActiveHost() && repo.api.server?.connectionIdentity() == target.connectionIdentity()) {
+                    onOpenTerminal(terminal.id)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                terminalError = e.localizedMessage ?: e.javaClass.simpleName
+            } finally {
+                openingClaudeSessions = false
+            }
+        }
+    }
+
     fun importHistory(h: HistoryItem) {
         val target = expectedServer ?: return
-        if (importing || !isActiveHost()) return
+        if (importing || openingClaudeSessions || !isActiveHost()) return
         importing = true
         scope.launch {
             val id = try {
@@ -191,7 +216,7 @@ fun HistoryContent(
 
     /** PC で開いている履歴は取り込み済みでも再取得する。 */
     fun open(h: HistoryItem) {
-        if (!isActiveHost() || importing) return
+        if (!isActiveHost() || importing || openingClaudeSessions) return
         val existing = h.sessionId
         when {
             existing != null && h.live -> importHistory(h)
@@ -260,12 +285,21 @@ fun HistoryContent(
                     }
                 }
             }
-            if (server != null && openServerPicker != null) {
-                TextButton(onClick = openServerPicker, enabled = !importing, modifier = Modifier.padding(horizontal = 12.dp)) {
-                    Icon(Icons.Rounded.Computer, null, Modifier.size(18.dp))
-                    Spacer(Modifier.size(6.dp))
-                    val name = server.name.ifBlank { server.pickerHost() ?: stringResource(R.string.server_picker_default_pc) }
-                    Text(stringResource(R.string.server_picker_current, name), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            val canListClaude = provider == Providers.CLAUDE || provider == AllHistory
+            if (server != null && (openServerPicker != null || canListClaude)) {
+                FlowRow(Modifier.fillMaxWidth().padding(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    if (openServerPicker != null) TextButton(onClick = openServerPicker, enabled = !importing && !openingClaudeSessions) {
+                        Icon(Icons.Rounded.Computer, null, Modifier.size(18.dp))
+                        Spacer(Modifier.size(6.dp))
+                        val name = server.name.ifBlank { server.pickerHost() ?: stringResource(R.string.server_picker_default_pc) }
+                        Text(stringResource(R.string.server_picker_current, name), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    if (canListClaude) TextButton(onClick = ::openClaudeSessions, enabled = expectedServer != null && !importing && !openingClaudeSessions) {
+                        if (openingClaudeSessions) LoadingIndicator(Modifier.size(18.dp))
+                        else Icon(Icons.Rounded.Terminal, null, Modifier.size(18.dp))
+                        Spacer(Modifier.size(6.dp))
+                        Text(stringResource(R.string.claude_history_other_sessions))
+                    }
                 }
             }
             OutlinedTextField(
@@ -338,6 +372,7 @@ fun HistoryContent(
                     verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap),
                 ) {
                     header?.invoke(this)
+                    terminalError?.let { item { Text(it, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(16.dp)) } }
                     error?.let { item { Text(it, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(16.dp)) } }
                     if (grouped) {
                         groups.forEach { (project, list) ->

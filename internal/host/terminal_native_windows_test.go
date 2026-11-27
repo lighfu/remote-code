@@ -3,10 +3,40 @@
 package host
 
 import (
+	"context"
+	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestWindowsTerminalLaunchArguments(t *testing.T) {
+	const childMarker = "REMOTE_CODE_TEST_TERMINAL_LAUNCH_ARGUMENTS"
+	want := []string{"--remote-control", "Remote Code session list"}
+	args := append([]string{"-test.run=^TestWindowsTerminalLaunchArguments$", "--"}, want...)
+	if os.Getenv(childMarker) == "1" {
+		if got := os.Args[1:]; !slices.Equal(got, args) {
+			t.Fatalf("terminal arguments = %q, want %q", got, args)
+		}
+		return
+	}
+	t.Setenv(childMarker, "1")
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pty, err := platformPTY(exe, t.TempDir(), 80, 30, os.Environ(), args...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pty.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	if code, err := pty.Wait(ctx); err != nil || code != 0 {
+		t.Fatalf("terminal argument check exited with code %d, error %v", code, err)
+	}
+}
 
 func TestWindowsTerminalRoundTrip(t *testing.T) {
 	set := &terminalSet{terms: map[string]*nativeTerminal{}}

@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="usage_dashboard_open">Usage details</string>
+    <string name="usage_dashboard_account">Account details</string>
+    <string name="usage_dashboard_remaining_percent">%1$d%%</string>
+    <string name="usage_dashboard_change_amount">%1$+d pp</string>
+    <string name="usage_dashboard_change_increased">Remaining quota increased by %1$d percentage points</string>
+    <string name="usage_dashboard_change_decreased">Remaining quota decreased by %1$d percentage points</string>
+    <string name="usage_dashboard_reset_pending">Reset pending</string>
+    <string name="usage_dashboard_reset_unknown">Reset time unavailable</string>
+    <string name="usage_dashboard_sort">Sort</string>
+    <string name="usage_dashboard_sort_remaining">Lowest remaining</string>
+    <string name="usage_dashboard_sort_reset">Next reset</string>
+</resources>

@@ -5,7 +5,7 @@
     <string name="desktop_primary_display">%1$s（メイン）</string>
     <string name="desktop_refresh_displays">画面一覧を更新</string>
     <string name="desktop_help">画面の操作方法</string>
-    <string name="desktop_gestures">1本指を滑らせるとマウスポインターが動きます。1本指でタップすると左クリック、2本指で同時にタップすると右クリックです。2回タップするとダブルクリック、2回目のタップで指を滑らせて離すとドラッグできます。2本指で上下になぞるとホイールでスクロールし、左右になぞると表示範囲を移動します。2本指を広げる・つまむと、マウスポインターを中心に拡大・縮小します。</string>
+    <string name="desktop_gestures">1本指を滑らせるとマウスポインターが動きます。すばやく払うと、指を離したあともポインターが少し滑ります。1本指でタップすると左クリック、2本指で同時にタップすると右クリックです。2回タップするとダブルクリック、2回目のタップで指を滑らせて離すとドラッグできます。2本指で上下になぞるとホイールでスクロールし、左右になぞると表示範囲を移動します。2本指を広げる・つまむと、マウスポインターを中心に拡大・縮小します。</string>
     <string name="desktop_direct_gestures">1本指でタップした場所を左クリックします。2回タップでダブルクリック、1本指を滑らせるとドラッグできます。長押しまたは2本指タップで右クリックできます。2本指を一緒に動かすと表示範囲が移動し、広げる・つまむとマウスポインターを中心に拡大・縮小します。</string>
     <string name="desktop_scroll_up">上にスクロール</string>
     <string name="desktop_scroll_down">下にスクロール</string>
@@ -104,4 +104,6 @@
     <string name="desktop_clipboard_hint">操作画面を開いている間、次にコピーしたテキストを PC とスマートフォンの間で共有します。</string>
     <string name="desktop_clipboard_too_large">64 KiB を超えるテキストはクリップボードで同期できません。</string>
     <string name="desktop_clipboard_error">クリップボードを同期できませんでした。</string>
+    <string name="desktop_connection_reduced">接続が回復するまで、一時的に画質を下げています。</string>
+    <string name="desktop_paused">Windows デスクトップが操作できる状態に戻ると、自動で再開します。</string>
 </resources>

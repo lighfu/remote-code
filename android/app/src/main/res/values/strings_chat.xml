@@ -192,6 +192,7 @@
     <string name="chat_context_sheet_012">ウィンドウの外（必要になるまで読み込まない）</string>
     <string name="chat_context_sheet_014">" · %1$s で自動要約"</string>
     <string name="chat_context_sheet_015">%1$s / %2$s トークン</string>
+    <string name="chat_context_used_tokens">%1$s トークン使用</string>
     <string name="chat_context_sheet_016">要約する</string>
     <string name="chat_context_sheet_017">要約できませんでした</string>
     <string name="chat_context_sheet_018">要約で残してほしいこと（任意）</string>

@@ -3,14 +3,17 @@ package dev.remotecode
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.os.SystemClock
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.lifecycle.lifecycleScope
 import dev.remotecode.data.ServerConfig
+import dev.remotecode.data.composerCredential
 import dev.remotecode.data.pairedServerId
 import dev.remotecode.notify.ConnectionService
 import dev.remotecode.ui.AppNav
+import dev.remotecode.ui.common.openQrReader
 import dev.remotecode.ui.theme.RemoteCodeTheme
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.filterNotNull
@@ -24,6 +27,14 @@ internal fun ServerConfig.notificationServerId(): String = pairedServerId()
 class MainActivity : ComponentActivity() {
     internal val openSession = MutableStateFlow<NotificationSessionTarget?>(null)
     val pairRequest = MutableStateFlow<ServerConfig?>(null)
+    private var pairingScanAt: Long? = null
+
+    internal fun startPairingScan(): Boolean {
+        pairingScanAt = SystemClock.elapsedRealtime()
+        val opened = openQrReader(this) != null
+        if (!opened) pairingScanAt = null
+        return opened
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
@@ -74,27 +85,36 @@ class MainActivity : ComponentActivity() {
         val sessionId = intent.getStringExtra(EXTRA_SESSION)
         val serverId = intent.getStringExtra(EXTRA_NOTIFICATION_SERVER)
         if (sessionId != null && serverId != null) openSession.value = NotificationSessionTarget(sessionId, serverId)
-        parsePairUri(intent.data)?.let { pairRequest.value = it }
+        val scanned = pairingScanAt?.let { SystemClock.elapsedRealtime() - it < 180_000 } == true
+        parsePairUri(intent.data, includeComposerCredential = scanned)?.let {
+            pairingScanAt = null
+            pairRequest.value = it
+        }
     }
 
     companion object {
         const val EXTRA_SESSION = "session"
         internal const val EXTRA_NOTIFICATION_SERVER = "notificationServer"
 
-        fun findPairLink(text: String): String? =
-            Regex("""remotecode://pair\?[A-Za-z0-9%&=._~+\-]+""").find(text)?.value
+        private val pairLinkPattern = Regex("""remotecode://pair\?[A-Za-z0-9%&=._~+\-]+(?:#[A-Za-z0-9%&=._~+\-]+)?""")
 
-        fun parsePairUri(uri: Uri?): ServerConfig? {
+        fun findPairLink(text: String, includeComposerCredential: Boolean = false): String? =
+            pairLinkPattern.find(text)?.value?.let { if (includeComposerCredential) it else it.substringBefore('#') }
+
+        fun parsePairUri(uri: Uri?, includeComposerCredential: Boolean = false): ServerConfig? {
             if (uri == null || uri.scheme != "remotecode" || uri.host != "pair") return null
             val url = uri.getQueryParameter("url")?.trim().orEmpty()
             val token = uri.getQueryParameter("token")?.trim().orEmpty()
             if (url.isEmpty() || token.isEmpty()) return null
+            val composer = if (includeComposerCredential) uri.encodedFragment?.takeIf { it.startsWith("composerKey=") }
+                ?.let { composerCredential(url, it.removePrefix("composerKey=")) } else null
             return ServerConfig(
                 url = url,
                 token = token,
                 name = uri.getQueryParameter("name").orEmpty(),
                 accessId = uri.getQueryParameter("cfid").orEmpty(),
                 accessSecret = uri.getQueryParameter("cfsecret").orEmpty(),
+                composerCredential = composer,
             )
         }
     }

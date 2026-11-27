@@ -38,6 +38,7 @@ func desktopLayoutID(displays []desktopDisplay) string {
 
 var errDesktopDisplayChanged = errors.New("Display layout changed. Refresh the remote desktop.")
 var errDesktopFramePending = errors.New("Waiting for the first desktop frame")
+var errDesktopPaused = errors.New("Waiting for the Windows user desktop")
 
 type desktopInput struct {
 	Display, Layout, Type, DragID string
@@ -238,6 +239,10 @@ func readDesktopInput(w http.ResponseWriter, r *http.Request) (desktopInput, err
 	if decoder.Decode(new(json.RawMessage)) != io.EOF {
 		return desktopInput{}, errors.New("Unexpected data after desktop input")
 	}
+	return parseDesktopInput(body)
+}
+
+func parseDesktopInput(body M) (desktopInput, error) {
 	input := desktopInput{Display: S(body, "display"), Layout: S(body, "layout"), Type: S(body, "type")}
 	if raw, present := body["frameAt"]; present {
 		at, ok := raw.(float64)
@@ -307,25 +312,33 @@ func readDesktopInput(w http.ResponseWriter, r *http.Request) (desktopInput, err
 	return input, nil
 }
 
-func desktopError(w http.ResponseWriter, err error) {
+func desktopHTTPError(err error) *HTTPError {
+	if errors.Is(err, errDesktopPaused) {
+		return &HTTPError{http.StatusLocked, err.Error()}
+	}
 	if errors.Is(err, errDesktopFramePending) {
-		w.Header().Set("Retry-After", "1")
-		apiError(w, &HTTPError{http.StatusTooManyRequests, err.Error()})
-		return
+		return &HTTPError{http.StatusTooManyRequests, err.Error()}
 	}
 	if errors.Is(err, errDesktopDisplayChanged) {
-		apiError(w, &HTTPError{http.StatusConflict, err.Error()})
-		return
+		return &HTTPError{http.StatusConflict, err.Error()}
 	}
 	var httpErr *HTTPError
 	if errors.As(err, &httpErr) {
-		if httpErr.Status == http.StatusTooManyRequests {
-			w.Header().Set("Retry-After", "1")
-		}
-		apiError(w, httpErr)
-		return
+		return httpErr
 	}
-	apiError(w, &HTTPError{http.StatusServiceUnavailable, err.Error()})
+	return &HTTPError{http.StatusServiceUnavailable, err.Error()}
+}
+
+func desktopError(w http.ResponseWriter, r *http.Request, err error) {
+	failure := desktopHTTPError(err)
+	if failure.Status == http.StatusTooManyRequests || failure.Status == http.StatusLocked {
+		w.Header().Set("Retry-After", "1")
+	}
+	if failure.Status == http.StatusLocked && r.Header.Get("X-Remote-Code-Desktop-Pause") != "1" && r.URL.Query().Get("pause") != "1" {
+		// Older clients retry 503 while the Windows user desktop is unavailable.
+		failure = &HTTPError{http.StatusServiceUnavailable, failure.Message}
+	}
+	apiError(w, failure)
 }
 
 func registerDesktop(mux *http.ServeMux, backend desktopBackend, serverDone ...<-chan struct{}) func() {
@@ -337,6 +350,7 @@ func registerDesktop(mux *http.ServeMux, backend desktopBackend, serverDone ...<
 	captureGate := make(desktopGate, 1)
 	registerDesktopStream(mux, backend, captureGate, shutdown)
 	registerDesktopAudio(mux, backend.supported, captureDesktopAudio, shutdown)
+	registerDesktopMotion(mux, backend.supported, &inputState, shutdown)
 	supported := func(w http.ResponseWriter) bool {
 		if !backend.supported {
 			apiError(w, &HTTPError{http.StatusNotImplemented, "Remote desktop requires Windows"})
@@ -349,11 +363,11 @@ func registerDesktop(mux *http.ServeMux, backend desktopBackend, serverDone ...<
 		}
 		displays, err := backend.displays()
 		if err != nil {
-			desktopError(w, err)
+			desktopError(w, r, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, M{"displays": displays, "layout": desktopLayoutID(displays), "captureMethods": backend.captureMethods(displays),
-			"codecs": []string{"jpeg", "png"}, "touchpad": true, "liveDrag": true, "clipboard": true, "audio": true, "nativeResolution": true, "cursorMetadata": true, "conditionalFrames": true, "frameStream": true, "regionFrames": true, "streamBitrate": true, "compressionControls": true})
+			"codecs": []string{"jpeg", "png"}, "touchpad": true, "liveDrag": true, "motionStream": true, "clipboard": true, "audio": true, "nativeResolution": true, "cursorMetadata": true, "conditionalFrames": true, "frameStream": true, "regionFrames": true, "streamBitrate": true, "compressionControls": true})
 	})
 	mux.HandleFunc("GET /api/desktop/frame", func(w http.ResponseWriter, r *http.Request) {
 		if !supported(w) {
@@ -361,7 +375,7 @@ func registerDesktop(mux *http.ServeMux, backend desktopBackend, serverDone ...<
 		}
 		target, opts, err := parseDesktopFrameQuery(r.URL.Query())
 		if err != nil {
-			desktopError(w, err)
+			desktopError(w, r, err)
 			return
 		}
 		if r.Method == http.MethodHead {
@@ -371,7 +385,7 @@ func registerDesktop(mux *http.ServeMux, backend desktopBackend, serverDone ...<
 		opts.previousETag = r.Header.Get("If-None-Match")
 		frame, err := captureDesktopHTTPFrame(r.Context(), shutdown, backend, captureGate, target, opts)
 		if err != nil {
-			desktopError(w, err)
+			desktopError(w, r, err)
 			return
 		}
 		writeDesktopFrameHeaders(w.Header(), frame, opts.codec)
@@ -396,7 +410,7 @@ func registerDesktop(mux *http.ServeMux, backend desktopBackend, serverDone ...<
 			return
 		}
 		if err != nil {
-			desktopError(w, err)
+			desktopError(w, r, err)
 			return
 		}
 		w.Header().Set("X-Remote-Code-Desktop-Cursor-Revision", strconv.FormatUint(revision, 10))

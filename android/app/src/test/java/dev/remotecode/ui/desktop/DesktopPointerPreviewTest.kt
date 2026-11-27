@@ -58,6 +58,22 @@ class DesktopPointerPreviewTest {
         assertEquals(point(0.5), preview.position)
     }
 
+    @Test fun interruptingGlideKeepsManualMotionsWhileThePcAcknowledgementIsPending() {
+        sample(0.3, 3)
+        preview.queued(move(0.2))
+        val glideOrigin = preview.location
+        preview.queued(move(0.3))
+        val nextManual = move(-0.1)
+        preview.queued(nextManual)
+        preview.rewindGlide(DesktopGlideRollback(glideOrigin, listOf(nextManual), awaitingInput = true))
+        sample(0.5, 4)
+        preview.settle(4, true)
+        assertEquals(point(0.4), preview.position)
+        preview.settle(5, false)
+        sample(0.39, 5)
+        assertEquals(point(0.39), preview.position)
+    }
+
     @Test fun virtualDesktopGapsUseTheClosestMonitorAndASelectionChangeDropsTheOldPosition() {
         preview.setDisplays("all", listOf(first, second))
         preview.sample(DesktopCursor(point(0.45, 0.25), revision = 1))

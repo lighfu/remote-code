@@ -23,12 +23,14 @@ internal fun agentState(status: String?, streaming: Boolean, ok: Boolean? = null
     }
 }
 
-internal fun isActiveAgent(status: String?, streaming: Boolean = false): Boolean =
-    agentState(status, streaming) == AgentWorkflowState.ACTIVE
+internal val Entry.isAgentTool: Boolean get() = kind == "tool" && (tool == "Agent" || tool == "Task")
+
+internal fun isActiveAgent(status: String?, streaming: Boolean = false, ok: Boolean? = null): Boolean =
+    agentState(status, streaming, ok) == AgentWorkflowState.ACTIVE
 
 internal data class AgentSections(val active: List<Entry>, val completed: List<Entry>)
 
 internal fun agentSections(agents: List<Entry>): AgentSections {
-    val (active, completed) = agents.asReversed().partition { isActiveAgent(it.status, it.streaming) }
+    val (active, completed) = agents.asReversed().partition { isActiveAgent(it.status, it.streaming, it.ok) }
     return AgentSections(active, completed)
 }

@@ -115,6 +115,8 @@ class SettingsStore(private val context: Context) {
         val accessId = stringPreferencesKey("cf_access_id")
         val accessSecret = stringPreferencesKey("cf_access_secret")
         val publicUrl = stringPreferencesKey("public_url")
+        val composerKey = stringPreferencesKey("server_composer_key")
+        val composerUrl = stringPreferencesKey("server_composer_url")
         val inactiveServers = stringPreferencesKey("inactive_servers")
         val backgroundNotify = booleanPreferencesKey("background_notify")
         val lastProvider = stringPreferencesKey("last_provider")
@@ -176,7 +178,8 @@ class SettingsStore(private val context: Context) {
             val url = p[Keys.url]
             val token = p[Keys.token]
             val active = if (!url.isNullOrBlank() && !token.isNullOrBlank()) {
-                ServerConfig(url, token, p[Keys.name].orEmpty(), p[Keys.accessId].orEmpty(), p[Keys.accessSecret].orEmpty(), p[Keys.publicUrl].orEmpty())
+                ServerConfig(url, token, p[Keys.name].orEmpty(), p[Keys.accessId].orEmpty(), p[Keys.accessSecret].orEmpty(), p[Keys.publicUrl].orEmpty(),
+                    composerCredential(p[Keys.composerUrl].orEmpty(), p[Keys.composerKey].orEmpty()))
             } else null
             return PairedServers.restore(active, p[Keys.inactiveServers])
         }
@@ -202,6 +205,14 @@ class SettingsStore(private val context: Context) {
                 p.remove(Keys.accessId)
                 p.remove(Keys.accessSecret)
                 p.remove(Keys.publicUrl)
+            }
+            val composer = active?.composerCredential
+            if (composer != null) {
+                p[Keys.composerKey] = composer.key
+                p[Keys.composerUrl] = composer.url
+            } else {
+                p.remove(Keys.composerKey)
+                p.remove(Keys.composerUrl)
             }
             if (servers.inactive.isEmpty()) p.remove(Keys.inactiveServers)
             else p[Keys.inactiveServers] = servers.encodeInactive()

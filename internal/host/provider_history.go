@@ -523,6 +523,11 @@ func (p *nativeProvider) readTranscript(rec *Record, path string) error {
 			}
 		}
 		p.readClaudeTranscript(rec, messages, chain, seen)
+		for _, row := range messages {
+			if S(row, "type") == "queue-operation" && !seen[S(row, "_transcript_hash")] {
+				p.consumeClaudeTranscriptTaskNotification(sid, row)
+			}
+		}
 		return nil
 	}
 	pending := []string{}
@@ -712,6 +717,7 @@ func (p *nativeProvider) readClaudeTranscript(rec *Record, messages []M, chain, 
 			for _, block := range providerRows(providerMap(m["message"])["content"]) {
 				if S(block, "type") == "tool_result" {
 					p.store.claudeTaskLaunchResult(sid, S(block, "tool_use_id"), m, block)
+					p.store.claudeTaskResumeResult(sid, m, block)
 				}
 			}
 		}
@@ -850,6 +856,7 @@ func (p *nativeProvider) watchTranscript(rec *Record, path string) {
 func (p *nativeProvider) stopTranscriptFollower(sid string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	delete(p.claudeWatchAttempts, sid)
 	if cancel := p.followers[sid]; cancel != nil {
 		cancel()
 		delete(p.followers, sid)

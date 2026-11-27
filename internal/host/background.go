@@ -49,6 +49,8 @@ func (a *App) StartBackground(ctx context.Context) {
 				return
 			case <-ticker.C:
 				a.refreshActiveClaudePlans(ctx)
+				a.refreshFollowingClaudeAgents(ctx)
+				a.refreshFollowingCodexAgents(ctx)
 			}
 		}
 	})
@@ -66,10 +68,10 @@ func (a *App) StartBackground(ctx context.Context) {
 					if ctx.Err() != nil {
 						return
 					}
-					if !B(info, "archived") && S(info, "externalId") != "" {
+					if !B(info, "archived") && (S(info, "externalId") != "" || followsCodexAgent(info) && B(info, "agentSourceActive")) {
 						a.refreshAnalytics(&Record{Info: info})
-						if B(info, "live") {
-							if rec := a.Store.infoRecord(S(info, "id")); rec != nil && B(rec.Info, "live") && !B(rec.Info, "archived") {
+						if B(info, "live") || followsCodexAgent(info) {
+							if rec := a.Store.infoRecord(S(info, "id")); rec != nil && !B(rec.Info, "archived") && (B(rec.Info, "live") || followsCodexAgent(rec.Info)) {
 								a.refreshLiveContext(ctx, rec)
 							}
 						}
@@ -78,6 +80,29 @@ func (a *App) StartBackground(ctx context.Context) {
 			}
 		}
 	})
+}
+
+func (a *App) refreshFollowingClaudeAgents(ctx context.Context) {
+	provider, _ := a.Providers["claude"].(*nativeProvider)
+	if provider == nil {
+		return
+	}
+	a.Store.mu.RLock()
+	var records []*Record
+	for _, rec := range a.Store.records {
+		parent := a.Store.records[S(rec.Info, "agentParentId")]
+		parentActive := parent != nil && (B(parent.Info, "live") || B(parent.Info, "watching") || S(parent.Info, "status") == "running" || S(parent.Info, "status") == "waiting")
+		if followsClaudeAgent(rec.Info) && (B(rec.Info, "agentSourceActive") || parentActive) {
+			records = append(records, &Record{Info: snapshotMap(rec.Info)})
+		}
+	}
+	a.Store.mu.RUnlock()
+	for _, rec := range records {
+		if ctx.Err() != nil {
+			return
+		}
+		provider.refreshClaudeAgentSession(rec)
+	}
 }
 
 func (a *App) refreshActiveClaudePlans(ctx context.Context) {

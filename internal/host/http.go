@@ -113,7 +113,7 @@ func (a *App) handler(serverDone <-chan struct{}) http.Handler {
 				publicURL = S(rt, "publicUrl")
 			}
 		}
-		return M{"name": "remote-code", "version": Version, "instanceId": a.InstanceID, "startedAt": a.StartedAt, "host": hostname, "home": home, "publicUrl": publicURL, "providers": ps, "usdJpy": a.fx.usdJpy(defaultNumber(a.Config.Raw, "usdJpy", 150)), "usdRates": a.fx.usdRates(), "defaults": pcDefaults(a.DataDir), "acceptingWrites": true}, nil
+		return M{"name": "remote-code", "version": Version, "instanceId": a.InstanceID, "startedAt": a.StartedAt, "host": hostname, "home": home, "publicUrl": publicURL, "providers": ps, "usdJpy": a.fx.usdJpy(defaultNumber(a.Config.Raw, "usdJpy", 150)), "usdRates": a.fx.usdRates(), "defaults": pcDefaults(a.DataDir), "acceptingWrites": true, "claudeComposer": a.claudeMod != nil}, nil
 	})
 	route(mux, "GET /api/sessions", func(r *http.Request, b M) (any, error) { return a.Store.List(), nil })
 	route(mux, "POST /api/sessions", func(r *http.Request, b M) (any, error) {
@@ -170,7 +170,20 @@ func (a *App) handler(serverDone <-chan struct{}) http.Handler {
 		return a.Store.Get(S(rec.Info, "id")).Info, nil
 	})
 	route(mux, "GET /api/sessions/{id}", func(r *http.Request, b M) (any, error) {
-		rec, revision := a.Store.timelineSnapshot(r.PathValue("id"))
+		id := r.PathValue("id")
+		rec, revision := a.Store.timelineSnapshot(id)
+		if rec != nil && followsClaudeAgent(rec.Info) && (!B(rec.Info, "agentSourceAnalyzed") || !claudeAgentTimelineCurrent(rec.Info)) {
+			if provider, ok := a.Providers["claude"].(*nativeProvider); ok {
+				provider.refreshClaudeAgentSession(rec)
+				rec, revision = a.Store.timelineSnapshot(id)
+			}
+		}
+		if rec != nil && followsCodexAgent(rec.Info) {
+			if provider, ok := a.Providers["codex"].(*nativeProvider); ok {
+				provider.refreshCodexAgentSession(r.Context(), rec, !B(rec.Info, "codexAgentHydrated"))
+				rec, revision = a.Store.timelineSnapshot(id)
+			}
+		}
 		if rec == nil {
 			return nil, &HTTPError{404, "Session not found"}
 		}
@@ -178,6 +191,16 @@ func (a *App) handler(serverDone <-chan struct{}) http.Handler {
 		entries := rec.Entries
 		if S(rec.Info, "provider") == "claude" {
 			a.refreshClaudePlan(rec)
+			if provider, ok := a.Providers["claude"].(*nativeProvider); ok {
+				provider.applyClaudeAgentStatuses(rec)
+				if provider.claimClaudeWatchStream(rec) {
+					a.startTask(func() {
+						ctx, cancel := context.WithTimeout(a.taskCtx, 8*time.Second)
+						defer cancel()
+						_, _ = provider.claudeWatchRuntime(ctx, rec)
+					})
+				}
+			}
 			entries = claudeStoredTimeline(entries)
 		}
 		entries = selectEntries(entries, n)
@@ -201,6 +224,12 @@ func (a *App) handler(serverDone <-chan struct{}) http.Handler {
 	})
 	route(mux, "GET /api/sessions/{id}/workflow/agent/usage", func(r *http.Request, _ M) (any, error) {
 		return a.claudeWorkflowAgentUsage(r.PathValue("id"), r.URL.Query().Get("entryId"))
+	})
+	route(mux, "POST /api/sessions/{id}/workflow/agent/open", func(r *http.Request, b M) (any, error) {
+		return a.openClaudeAgentSession(r.PathValue("id"), S(b, "entryId"), S(b, "title"))
+	})
+	route(mux, "POST /api/sessions/{id}/agent/open", func(r *http.Request, b M) (any, error) {
+		return a.openAgentSession(r.Context(), r.PathValue("id"), S(b, "entryId"), S(b, "title"))
 	})
 	route(mux, "PATCH /api/sessions/{id}", func(r *http.Request, b M) (any, error) {
 		rec, err := a.session(r.PathValue("id"))
@@ -260,6 +289,12 @@ func (a *App) handler(serverDone <-chan struct{}) http.Handler {
 			mapped := action
 			switch action {
 			case "messages":
+				if key := r.Header.Get(claudeComposerHeader); key != "" && S(rec.Info, "provider") == "claude" && B(rec.Info, "watching") {
+					if !matchesClaudeModKey(key, a.claudeModKeys.ComposerKey) {
+						return nil, &HTTPError{http.StatusForbidden, "The composer key is invalid. Scan the server pairing QR again."}
+					}
+					return a.sendClaudeComposer(r.Context(), rec, b)
+				}
 				mapped = "send"
 				text, e := a.messageText(b)
 				if e != nil {
@@ -386,7 +421,10 @@ func (a *App) handler(serverDone <-chan struct{}) http.Handler {
 		}
 		return current.Info, nil
 	})
-	route(mux, "GET /api/usage", func(r *http.Request, b M) (any, error) { return a.getUsage(r.URL.Query().Get("force") == "1"), nil })
+	route(mux, "GET /api/usage", func(r *http.Request, b M) (any, error) {
+		query := r.URL.Query()
+		return a.getUsage(query.Get("force") == "1", query.Get("live") == "1"), nil
+	})
 	route(mux, "POST /api/client/crash", func(r *http.Request, b M) (any, error) {
 		text := S(b, "text")
 		if text == "" {
@@ -410,7 +448,14 @@ func (a *App) handler(serverDone <-chan struct{}) http.Handler {
 	a.registerControlPaths(mux)
 	RegisterFiles(a, mux)
 	RegisterPlatform(a, mux)
-	return a.middleware(mux)
+	paired := a.middleware(mux)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == claudeModPollPath || r.URL.Path == claudeModCompletePath {
+			a.claudeModHTTP(w, r)
+			return
+		}
+		paired.ServeHTTP(w, r)
+	})
 }
 func defaultNumber(m M, key string, fallback float64) float64 {
 	if n := N(m, key); n != 0 {
@@ -489,12 +534,16 @@ func selectEntries(entries []M, limit int) []M {
 	}
 	return out
 }
-func (a *App) getUsage(force bool) M {
+func (a *App) getUsage(force, live bool) M {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	for name, p := range a.Providers {
-		if force || time.Since(a.usageAt[name]) >= a.usageIntervalLocked(name) {
-			a.startUsageRefreshLocked(name, p, force)
+		interval := a.usageIntervalLocked(name)
+		if live {
+			interval = liveUsageInterval(name)
+		}
+		if force || time.Since(a.usageAt[name]) >= interval {
+			a.startUsageRefreshLocked(name, p, force || live)
 		}
 	}
 	out := clone(a.usage)
@@ -524,6 +573,22 @@ func (a *App) usageIntervalLocked(name string) time.Duration {
 		return 2 * time.Minute
 	}
 	return 5 * time.Minute
+}
+
+// Live dashboard reads share this minimum time since the last completed refresh,
+// including failures. Codex reuses its app-server. The other providers may
+// launch CLI processes, so check them less often.
+func liveUsageInterval(name string) time.Duration {
+	switch name {
+	case "codex":
+		return 20 * time.Second
+	case "claude":
+		return time.Minute
+	case "antigravity":
+		return 90 * time.Second
+	default:
+		return 5 * time.Minute
+	}
 }
 
 func (a *App) startUsageRefreshLocked(name string, provider Provider, force bool) {

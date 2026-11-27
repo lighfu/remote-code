@@ -190,6 +190,7 @@
     <string name="chat_context_sheet_012">"Outside window (loaded on demand)"</string>
     <string name="chat_context_sheet_014">" · Auto-compact at %1$s"</string>
     <string name="chat_context_sheet_015">"%1$s / %2$s tokens"</string>
+    <string name="chat_context_used_tokens">"%1$s tokens used"</string>
     <string name="chat_context_sheet_016">"Compact"</string>
     <string name="chat_context_sheet_017">"Could not compact"</string>
     <string name="chat_context_sheet_018">"Focus for compaction (optional)"</string>

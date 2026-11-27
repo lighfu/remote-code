@@ -18,9 +18,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.BarChart
 import androidx.compose.material.icons.rounded.ConfirmationNumber
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Savings
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
@@ -28,6 +30,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearWavyProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -63,10 +66,15 @@ fun untilText(ms: Long?, now: Long = System.currentTimeMillis(), includeReset: B
 fun dateText(ms: Long): String = SimpleDateFormat("M/d H:mm", Locale.JAPAN).format(Date(ms))
 
 @Composable
-fun UsageCards(usage: UsageInfo?, onRefresh: () -> Unit, modifier: Modifier = Modifier) {
+fun UsageCards(usage: UsageInfo?, onOpenUsage: () -> Unit, onRefresh: () -> Unit, modifier: Modifier = Modifier) {
     Column(modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(stringResource(R.string.screen_usage_card_007), style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary, modifier = Modifier.weight(1f).padding(start = 8.dp))
+            TextButton(onClick = onOpenUsage) {
+                Icon(Icons.Rounded.BarChart, null, Modifier.size(18.dp))
+                Spacer(Modifier.size(ButtonDefaults.IconSpacing))
+                Text(stringResource(R.string.usage_dashboard_open))
+            }
             IconButton(onClick = onRefresh) { Icon(Icons.Rounded.Refresh, stringResource(R.string.screen_usage_card_008), Modifier.size(20.dp)) }
         }
         ProviderUsageCard("claude", "Claude", usage?.claude)
@@ -97,33 +105,38 @@ private fun ProviderUsageCard(provider: String, name: String, u: ProviderUsage?)
                 u.windows.isEmpty() -> Text(u.error ?: appString(R.string.screen_usage_card_010), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 else -> u.windows.forEach { UsageWindowRow(it) }
             }
-            val tickets = u?.tickets
-            if (tickets != null && tickets.available > 0) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Rounded.ConfirmationNumber, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.tertiary)
-                    Spacer(Modifier.size(6.dp))
-                    Text(stringResource(R.string.screen_usage_card_011, tickets.available), style = MaterialTheme.typography.bodyMedium)
-                }
-                if (open) tickets.items.forEach { t ->
-                    Text(
-                        "・${localizedTicketTitle(provider, t)}" + (t.expiresAt?.let { appString(R.string.screen_usage_card_012, dateText(it)) } ?: ""),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(start = 24.dp),
-                    )
-                }
-            }
-            val c = u?.credits
-            if (c != null && (c.hasCredits || c.unlimited)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Rounded.Savings, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.tertiary)
-                    Spacer(Modifier.size(6.dp))
-                    Text(
-                        if (c.unlimited) appString(R.string.screen_usage_card_013) else appString(R.string.screen_usage_card_014, c.balance?.toDoubleOrNull()?.let { "%,.0f".format(it) } ?: c.balance ?: "-"),
-                        style = MaterialTheme.typography.bodyMedium,
-                    )
-                }
-            }
+            UsageAccountDetails(provider, u, expanded = open)
+        }
+    }
+}
+
+@Composable
+internal fun UsageAccountDetails(provider: String, usage: ProviderUsage?, expanded: Boolean) {
+    val tickets = usage?.tickets
+    if (tickets != null && tickets.available > 0) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(Icons.Rounded.ConfirmationNumber, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.tertiary)
+            Spacer(Modifier.size(6.dp))
+            Text(stringResource(R.string.screen_usage_card_011, tickets.available), style = MaterialTheme.typography.bodyMedium)
+        }
+        if (expanded) tickets.items.forEach { ticket ->
+            Text(
+                "・${localizedTicketTitle(provider, ticket)}" + (ticket.expiresAt?.let { appString(R.string.screen_usage_card_012, dateText(it)) } ?: ""),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(start = 24.dp),
+            )
+        }
+    }
+    val credits = usage?.credits
+    if (credits != null && (credits.hasCredits || credits.unlimited)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(Icons.Rounded.Savings, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.tertiary)
+            Spacer(Modifier.size(6.dp))
+            Text(
+                if (credits.unlimited) appString(R.string.screen_usage_card_013) else appString(R.string.screen_usage_card_014, credits.balance?.toDoubleOrNull()?.let { "%,.0f".format(it) } ?: credits.balance ?: "-"),
+                style = MaterialTheme.typography.bodyMedium,
+            )
         }
     }
 }

@@ -117,13 +117,6 @@ data class WorkflowAgentUsage(
     val partial: Boolean = false,
 )
 
-@Serializable
-internal data class WorkflowAgentTimeline(
-    val entries: List<Entry> = emptyList(),
-    val before: String? = null,
-    val active: Boolean? = null,
-)
-
 /** 本会話を止めず、履歴に残さない /btw。 */
 @Serializable
 data class BtwItem(
@@ -160,6 +153,7 @@ data class Meta(
     val usdRates: Map<String, Double>? = null,
     /** 「PC の設定どおり」の実効値。 */
     val defaults: Map<String, ProviderDefaults> = emptyMap(),
+    val claudeComposer: Boolean = false,
 )
 
 @Serializable
@@ -343,6 +337,7 @@ data class MessageTokens(
 @Serializable
 data class UsageWindow(
     val label: String,
+    @Serializable(with = UsagePercentSerializer::class)
     val usedPercent: Int = 0,
     val resetsAt: Long? = null,
     val resetsText: String? = null,
@@ -466,6 +461,22 @@ data class FsListing(val path: String, val parent: String? = null, val dirs: Lis
 data class ImagePayload(val mime: String, val data: String)
 
 @Serializable
+data class ComposerCredential(val url: String, val key: String) {
+    override fun toString(): String = "ComposerCredential"
+}
+
+private val composerKeyPattern = Regex("[a-f0-9]{64}")
+
+internal fun composerCredential(url: String, key: String): ComposerCredential? {
+    if (!composerKeyPattern.matches(key)) return null
+    val address = url.trimEnd('/')
+    val uri = runCatching { java.net.URI(address) }.getOrNull() ?: return null
+    if (uri.host == null || uri.userInfo != null || uri.rawQuery != null || uri.rawFragment != null) return null
+    if (uri.scheme != "https" && (uri.scheme != "http" || cleartextBlocked(address))) return null
+    return ComposerCredential(address, key)
+}
+
+@Serializable
 data class ServerConfig(
     val url: String,
     val token: String,
@@ -475,10 +486,15 @@ data class ServerConfig(
     val accessSecret: String = "",
     /** 主接続に失敗した場合の公開 URL。 */
     val publicUrl: String = "",
+    val composerCredential: ComposerCredential? = null,
 ) {
     val hasAccess get() = accessId.isNotBlank() && accessSecret.isNotBlank()
 
     val candidates: List<String> get() = listOf(url, publicUrl).filter { it.isNotBlank() }.map { it.trimEnd('/') }.distinct()
+}
+
+internal fun ServerConfig.composerKeyForSend(): String? = composerCredential?.let { credential ->
+    composerCredential(url, credential.key)?.takeIf { it.url == credential.url }?.key
 }
 
 fun isPublicUrl(url: String) = url.startsWith("https://")
@@ -533,4 +549,5 @@ data class TerminalInfo(
     val self: Boolean = false,
     val cols: Int = 0,
     val rows: Int = 0,
+    val claudeSessionList: Boolean = false,
 )

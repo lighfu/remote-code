@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="claude_session_terminal_hint">Sign in through Claude Code. Send the command once Remote Control connects.</string>
+    <string name="claude_session_terminal_fill_command">Fill list command</string>
+</resources>

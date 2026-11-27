@@ -70,7 +70,6 @@ import dev.remotecode.RemoteCodeApp
 import dev.remotecode.data.CLEARTEXT_BLOCKED_MESSAGE
 import dev.remotecode.data.ServerConfig
 import dev.remotecode.data.cleartextBlocked
-import dev.remotecode.ui.common.openQrReader
 import dev.remotecode.ui.theme.Mono
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
@@ -78,7 +77,7 @@ import kotlinx.coroutines.launch
 private const val SERVER_DOWNLOAD_URL = "https://github.com/lighfu/remote-code/releases/latest"
 
 @Composable
-fun SetupScreen(initial: ServerConfig?, adding: Boolean, canGoBack: Boolean, onBack: () -> Unit, onPair: suspend (ServerConfig) -> Unit) {
+fun SetupScreen(initial: ServerConfig?, adding: Boolean, canGoBack: Boolean, onBack: () -> Unit, onScan: () -> Boolean, onPair: suspend (ServerConfig) -> Unit) {
     val repo = RemoteCodeApp.instance.repository
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -119,7 +118,8 @@ fun SetupScreen(initial: ServerConfig?, adding: Boolean, canGoBack: Boolean, onB
             val cm = context.getSystemService(android.content.ClipboardManager::class.java)
             cm?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(context)?.toString()
         }.getOrNull().orEmpty()
-        val cfg = MainActivity.findPairLink(clip)?.let { MainActivity.parsePairUri(Uri.parse(it)) }
+        val cfg = MainActivity.findPairLink(clip, includeComposerCredential = true)
+            ?.let { MainActivity.parsePairUri(Uri.parse(it), includeComposerCredential = true) }
         if (cfg == null) {
             error = appString(R.string.screen_setup_002)
             return
@@ -166,7 +166,7 @@ fun SetupScreen(initial: ServerConfig?, adding: Boolean, canGoBack: Boolean, onB
             FilledTonalButton(
                 onClick = {
                     error = null
-                    if (openQrReader(context) == null) {
+                    if (!onScan()) {
                         error = appString(R.string.screen_setup_005)
                     }
                 },

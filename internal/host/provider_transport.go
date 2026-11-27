@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -140,18 +141,19 @@ func startProviderWire(path string, args []string, cwd string, claude bool, onMe
 	return startProviderWireContext(context.Background(), path, args, cwd, claude, onMessage)
 }
 
+func withoutClaudeCodeMarker(env []string) []string {
+	return slices.DeleteFunc(env, func(entry string) bool {
+		key, _, ok := strings.Cut(entry, "=")
+		return ok && strings.EqualFold(key, "CLAUDECODE")
+	})
+}
+
 func startProviderWireContext(ctx context.Context, path string, args []string, cwd string, claude bool, onMessage func(M)) (*providerWire, error) {
 	cmd := HostCommand(ctx, path, args...)
 	cmd.Dir = cwd
 	cmd.Env = os.Environ()
 	if claude {
-		env := cmd.Env[:0]
-		for _, v := range cmd.Env {
-			if !strings.HasPrefix(v, "CLAUDECODE=") {
-				env = append(env, v)
-			}
-		}
-		cmd.Env = append(env, "CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING=true")
+		cmd.Env = append(withoutClaudeCodeMarker(cmd.Env), "CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING=true")
 	}
 	in, err := cmd.StdinPipe()
 	if err != nil {

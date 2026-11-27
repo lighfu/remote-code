@@ -20,7 +20,8 @@ internal data class PairedServers(val active: ServerConfig?, val inactive: List<
         } else {
             existing.copy(url = incoming.url, name = incoming.name.ifBlank { existing.name })
         }
-        return PairedServers(next, all.filterNot { it.token == next.token })
+        return PairedServers(next.copy(composerCredential = incoming.composerCredential ?: existing?.composerCredential),
+            all.filterNot { it.token == next.token })
     }
 
     fun select(token: String): PairedServers? {

@@ -45,6 +45,7 @@ internal class DesktopAutoBitrate(val initialKbps: Int, private val maxKbps: Int
     private var latestOffset: Long? = null
     private var queuedSamples = 0
     private var healthySamples = 0
+    private var missingSamples = 0
     private var warmup = 0
 
     fun newStream() {
@@ -52,6 +53,7 @@ internal class DesktopAutoBitrate(val initialKbps: Int, private val maxKbps: Int
         latestOffset = null
         queuedSamples = 0
         healthySamples = 0
+        missingSamples = 0
         warmup = 2
     }
 
@@ -73,10 +75,12 @@ internal class DesktopAutoBitrate(val initialKbps: Int, private val maxKbps: Int
             return current
         }
         if (offset == null || sample.decodeMs == null || mbps == null || mbps <= 0f) {
-            queuedSamples = 0
+            // At low throughput, a complete image can span several sampling ticks.
+            if (++missingSamples > 5) queuedSamples = 0
             healthySamples = 0
             return current
         }
+        missingSamples = 0
         val backlogMs = offset - (bestOffset ?: offset)
         // A host clock adjustment starts a new timing baseline.
         if (backlogMs > 60_000) {

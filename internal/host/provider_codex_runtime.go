@@ -19,10 +19,83 @@ func (r *nativeSession) codexTurn() (string, uint64) {
 func (r *nativeSession) setCodexTurnFromReply(revision uint64, turn string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if turn != "" && revision == r.codexTurnRevision {
+	if turn != "" && turn != r.codexInactiveTurn && revision == r.codexTurnRevision {
 		r.turn = turn
 		r.codexTurnRevision++
 	}
+}
+
+func (r *nativeSession) inferCodexTurn(turn string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.turn != "" || turn == "" || turn == r.codexInactiveTurn {
+		return false
+	}
+	r.turn = turn
+	r.codexTurnRevision++
+	return true
+}
+
+func (r *nativeSession) beginCodexTurnCompletion(turn string) (uint64, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.turn != "" && turn != "" && r.turn != turn {
+		return 0, false
+	}
+	if turn == "" {
+		turn = r.turn
+	}
+	if turn != "" {
+		r.codexInactiveTurn = turn
+	}
+	// Invalidate in-flight replies before settling without releasing send-now waiters yet.
+	r.codexTurnRevision++
+	return r.codexTurnRevision, true
+}
+
+func (r *nativeSession) finishCodexTurnCompletion(revision uint64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.codexTurnRevision == revision {
+		r.turn = ""
+		r.codexTurnRevision++
+	}
+}
+
+func (r *nativeSession) clearInactiveCodexTurn(turn string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.turn != turn {
+		return false
+	}
+	r.codexInactiveTurn = turn
+	r.turn = ""
+	r.codexTurnRevision++
+	return true
+}
+
+func codexNoActiveTurn(err error, action string) bool {
+	return err != nil && err.Error() == "no active turn to "+action
+}
+
+func (p *nativeProvider) interruptCodex(ctx context.Context, sid string, r *nativeSession) error {
+	turn := r.Turn()
+	if turn == "" {
+		return nil
+	}
+	p.cancelPending(sid)
+	_, err := r.Wire().request(ctx, "turn/interrupt", M{"threadId": r.External(), "turnId": turn})
+	if !codexNoActiveTurn(err, "interrupt") {
+		return err
+	}
+	if r.clearInactiveCodexTurn(turn) {
+		r.mu.Lock()
+		if r.turn == "" && p.store.codexPending(sid) == 0 {
+			p.store.Update(sid, M{"status": "idle"}, false)
+		}
+		r.mu.Unlock()
+	}
+	return nil
 }
 
 func codexModeFromSettings(approval any, sandbox any) string {
@@ -105,6 +178,11 @@ func (p *nativeProvider) runCodexCommand(ctx context.Context, rec *Record, name,
 	}
 	r, err := p.ensure(ctx, rec)
 	if err != nil {
+		return err
+	}
+	r.codexPromptMu.Lock()
+	defer r.codexPromptMu.Unlock()
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	sid := S(rec.Info, "id")

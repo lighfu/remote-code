@@ -14,7 +14,7 @@ func registerDesktopAudio(mux *http.ServeMux, supported bool, capture desktopAud
 	slots := make(desktopGate, 2)
 	mux.HandleFunc("GET /api/desktop/audio", func(w http.ResponseWriter, r *http.Request) {
 		if !supported {
-			desktopError(w, &HTTPError{http.StatusNotImplemented, "Desktop audio requires Windows"})
+			desktopError(w, r, &HTTPError{http.StatusNotImplemented, "Desktop audio requires Windows"})
 			return
 		}
 		if r.Method == http.MethodHead {
@@ -22,7 +22,7 @@ func registerDesktopAudio(mux *http.ServeMux, supported bool, capture desktopAud
 			return
 		}
 		if err := slots.acquire(r.Context(), shutdown, "Desktop audio is busy"); err != nil {
-			desktopError(w, err)
+			desktopError(w, r, err)
 			return
 		}
 		defer slots.release()
@@ -45,7 +45,7 @@ func registerDesktopAudio(mux *http.ServeMux, supported bool, capture desktopAud
 			return controller.Flush()
 		})
 		if err != nil && !started && r.Context().Err() == nil {
-			desktopError(w, err)
+			desktopError(w, r, err)
 		}
 	})
 }

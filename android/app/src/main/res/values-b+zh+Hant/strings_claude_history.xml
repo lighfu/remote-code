@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="claude_history_other_sessions">其他環境的 Claude 工作階段</string>
+    <string name="claude_history_server_update">請更新已連線的 Remote Code 伺服器，以開啟 Claude 工作階段清單。</string>
+</resources>

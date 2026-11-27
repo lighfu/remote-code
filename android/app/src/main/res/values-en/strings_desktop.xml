@@ -5,7 +5,7 @@
     <string name="desktop_primary_display">%1$s (Primary)</string>
     <string name="desktop_refresh_displays">Refresh displays</string>
     <string name="desktop_help">Touch controls</string>
-    <string name="desktop_gestures">Slide one finger to move the pointer. Tap with one finger to left-click, or tap with two fingers to right-click. Double-tap to double-click, and drag on the second tap to drag. Drag up or down with two fingers to scroll the wheel, or drag left or right to pan. Pinch with two fingers to zoom centered on the pointer.</string>
+    <string name="desktop_gestures">Slide one finger to move the pointer. Flick to let it glide a little after you lift your finger. Tap with one finger to left-click, or tap with two fingers to right-click. Double-tap to double-click, and drag on the second tap to drag. Drag up or down with two fingers to scroll the wheel, or drag left or right to pan. Pinch with two fingers to zoom centered on the pointer.</string>
     <string name="desktop_scroll_up">Scroll up</string>
     <string name="desktop_scroll_down">Scroll down</string>
     <string name="desktop_keyboard">Keyboard</string>
@@ -104,4 +104,6 @@
     <string name="desktop_decode_latest_hint">When on, skips unprocessed images that are completely replaced by a newer image, reducing display lag. When off, decodes received images in order.</string>
     <string name="desktop_pixelated">Show crisp pixels when zoomed in</string>
     <string name="desktop_pixelated_hint">When zoomed in, each pixel of the received image appears as a square. To see the same pixels as on the PC screen, select full resolution and PNG.</string>
+    <string name="desktop_connection_reduced">Video quality is temporarily reduced while the connection recovers.</string>
+    <string name="desktop_paused">Waiting for the Windows desktop to become available.</string>
 </resources>

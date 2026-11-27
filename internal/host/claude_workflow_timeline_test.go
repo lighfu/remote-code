@@ -139,3 +139,18 @@ func TestClaudeWorkflowAgentTimelinePagesNestedStoreEntries(t *testing.T) {
 		t.Fatal("cursor could be reused for a different agent")
 	}
 }
+
+func TestClaudeStoredAgentTimelineKeepsCompleteEditDetails(t *testing.T) {
+	app := testApp(t)
+	sid := S(app.Store.Create(M{"provider": "claude"}).Info, "id")
+	app.Store.Add(sid, M{"id": "agent", "kind": "tool", "tool": "Agent"})
+	detail := "--- before\n+++ after\n- before\n+ " + strings.Repeat("word ", claudeAgentTimelineTool)
+	app.Store.Add(sid, M{"id": "edit", "parent": "agent", "kind": "tool", "tool": "Edit", "status": "done",
+		"path": "example.cpp", "files": []string{"example.cpp"}, "detail": detail})
+	page, err := app.claudeWorkflowAgentTimeline(sid, "agent", "")
+	rows := providerRows(page["entries"])
+	if err != nil || len(rows) != 1 || S(rows[0], "detail") != detail || S(rows[0], "path") != "example.cpp" ||
+		providerAnswerText(rows[0]["files"]) != "example.cpp" {
+		t.Fatalf("Stored edit lost its details: %v", err)
+	}
+}

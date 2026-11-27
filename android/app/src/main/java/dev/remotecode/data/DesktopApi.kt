@@ -50,11 +50,13 @@ internal data class DesktopDisplays(
     val compressionControls: Boolean = false,
     val audio: Boolean = false,
     val liveDrag: Boolean = false,
+    val motionStream: Boolean = false,
 )
 
 internal class DesktopStreamUnsupported : IOException()
 internal class DesktopStreamHttpError(val status: Int) : IOException("Desktop stream HTTP $status")
 internal class DesktopFrameExpired(message: String) : Exception(message)
+internal const val DesktopPausedStatus = 423
 
 @Serializable
 internal data class DesktopClipboard(val sequence: Long, val text: String? = null, val tooLarge: Boolean = false)
@@ -97,15 +99,37 @@ internal data class DesktopInput(
 internal class DesktopApi(client: OkHttpClient, private val strings: AppStringResolver, private val current: () -> ServerConfig?) {
     private val http = client.newBuilder().cache(null).retryOnConnectionFailure(false)
         .followRedirects(false).followSslRedirects(false).callTimeout(6, TimeUnit.SECONDS).build()
-    private val streamHttp = http.newBuilder().dispatcher(Dispatcher()).callTimeout(0, TimeUnit.SECONDS).readTimeout(12, TimeUnit.SECONDS).build()
+    private val displayHttp = http.newBuilder().connectTimeout(12, TimeUnit.SECONDS).callTimeout(18, TimeUnit.SECONDS).build()
+    private val streamHttp = http.newBuilder().dispatcher(Dispatcher()).connectTimeout(12, TimeUnit.SECONDS)
+        .callTimeout(0, TimeUnit.SECONDS).readTimeout(16, TimeUnit.SECONDS).build()
     private val frameHttp = streamHttp.newBuilder().callTimeout(60, TimeUnit.SECONDS).build()
 
     private fun request(server: ServerConfig, path: String): Request.Builder =
         Request.Builder().url(server.url.trimEnd('/') + "/api/desktop/" + path)
+            .header("X-Remote-Code-Desktop-Pause", "1")
             .auth(server).cacheControl(CacheControl.Builder().noStore().noCache().build())
 
     private fun checkTarget(server: ServerConfig) {
         if (server.connectionIdentity() != current()?.connectionIdentity()) throw ApiException(strings.text(R.string.core_server_changed))
+    }
+
+    private fun responseError(status: Int, detail: String?): Exception {
+        if (status == 409 && detail?.startsWith("Desktop frame has expired") == true) {
+            return DesktopFrameExpired(strings.text(R.string.desktop_input_wait_frame))
+        }
+        val message = when (status) {
+            404, 405 -> strings.text(R.string.desktop_old_server)
+            409 -> strings.text(R.string.desktop_layout_changed)
+            DesktopPausedStatus -> strings.text(R.string.desktop_paused)
+            501 -> strings.text(R.string.desktop_unavailable)
+            else -> detail ?: strings.text(R.string.core_http_error, status)
+        }
+        return ApiException(message, status)
+    }
+
+    fun openMotionStream(server: ServerConfig): DesktopMotionStream {
+        checkTarget(server)
+        return DesktopMotionStream(http, request(server, "motion").build(), { checkTarget(server) }, ::responseError)
     }
 
     private suspend fun <T> execute(
@@ -116,24 +140,14 @@ internal class DesktopApi(client: OkHttpClient, private val strings: AppStringRe
         return client.newCall(request).readResponse(strings::connectionError) { response, _ ->
             checkTarget(server)
             if (!response.isSuccessful && !(allowNotModified && response.code == 304)) {
-                val detail = response.peekServerError()
-                if (response.code == 409 && detail?.startsWith("Desktop frame has expired") == true) {
-                    throw DesktopFrameExpired(strings.text(R.string.desktop_input_wait_frame))
-                }
-                val message = when (response.code) {
-                    404, 405 -> strings.text(R.string.desktop_old_server)
-                    409 -> strings.text(R.string.desktop_layout_changed)
-                    501 -> strings.text(R.string.desktop_unavailable)
-                    else -> detail ?: strings.text(R.string.core_http_error, response.code)
-                }
-                throw ApiException(message, response.code)
+                throw responseError(response.code, response.peekServerError())
             }
             read(response).also { checkTarget(server) }
         }
     }
 
     suspend fun displayInfo(server: ServerConfig): DesktopDisplays =
-        execute(server, request(server, "displays").build()) {
+        execute(server, request(server, "displays").build(), client = displayHttp) {
             AppJson.decodeFromString<DesktopDisplays>(it.body.string())
         }
 
@@ -184,7 +198,7 @@ internal class DesktopApi(client: OkHttpClient, private val strings: AppStringRe
             .addQueryParameter("capture", capture).addQueryParameter("codec", codec)
         if (resolution != DesktopResolution.Standard) url.addQueryParameter("detail", resolution.wire)
         if (separateCursor) url.addQueryParameter("cursor", "separate")
-        if (fps != null) url.addQueryParameter("fps", fps.toString())
+        if (fps != null) url.addQueryParameter("fps", fps.toString()).addQueryParameter("pause", "1")
         if (regions) url.addQueryParameter("regions", "1")
         when (compression) {
             is DesktopCompression.Jpeg -> if (codec == "jpeg") url.addQueryParameter("jpegQuality", compression.quality.toString())

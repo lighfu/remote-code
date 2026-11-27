@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="chat_claude_composer_pair_again">この接続先では Claude の送信用キーを使えません。PC のペアリング QR を読み取り直してください。</string>
+    <string name="chat_claude_composer_attachments">監視中の Claude セッションへの本人送信はテキストに対応しています。添付を外してから送信してください。</string>
+    <string name="chat_claude_composer_send_now">監視中の Claude セッションには通常の送信ボタンで送信してください。Claude の次のターンに届きます。</string>
+    <string name="chat_claude_composer_queued">Claude への送信を待っています</string>
+    <string name="chat_claude_composer_rejected">Claude がメッセージを受け付けませんでした。下書きは残っています。</string>
+    <string name="chat_claude_composer_unavailable">Claude の本人送信を利用できません。PC の Remote Code サーバーの接続とバージョンを確認してください。</string>
+</resources>

@@ -42,14 +42,15 @@ func (c *terminalClient) send(m M) error {
 }
 
 type nativeTerminal struct {
-	mu          sync.Mutex
-	info        M
-	pty         terminalPTY
-	screen      vt10x.Terminal
-	clients     map[*terminalClient]bool
-	history     []any
-	screenDirty bool
-	closed      bool
+	mu           sync.Mutex
+	info         M
+	pty          terminalPTY
+	screen       vt10x.Terminal
+	clients      map[*terminalClient]bool
+	history      []any
+	screenDirty  bool
+	closed       bool
+	temporaryDir string
 }
 type terminalSet struct {
 	mu         sync.Mutex
@@ -107,6 +108,14 @@ func registerTerminals(a *App, mux *http.ServeMux) {
 		info, e := terminalCreate(set, S(m, "cwd"), S(m, "title"))
 		if e != nil {
 			apiError(w, e)
+			return
+		}
+		writeJSON(w, 200, info)
+	})
+	mux.HandleFunc("POST /api/terminals/claude-sessions", func(w http.ResponseWriter, r *http.Request) {
+		info, err := terminalCreateClaudeSessionList(set)
+		if err != nil {
+			apiError(w, err)
 			return
 		}
 		writeJSON(w, 200, info)
@@ -276,8 +285,43 @@ func terminalCreate(set *terminalSet, cwd, title string) (M, error) {
 	if e != nil || !stat.IsDir() {
 		return nil, fmt.Errorf("Folder not found: %s", cwd)
 	}
+	shell := platformFind("pwsh.exe", `C:\Program Files\PowerShell\7\pwsh.exe`)
+	if shell == "" {
+		shell = "powershell.exe"
+	}
 	set.mu.Lock()
 	defer set.mu.Unlock()
+	return set.startLocked(shell, cwd, title, false, "-NoLogo")
+}
+
+func terminalCreateClaudeSessionList(set *terminalSet) (M, error) {
+	set.mu.Lock()
+	defer set.mu.Unlock()
+	for _, terminal := range set.terms {
+		terminal.mu.Lock()
+		if B(terminal.info, "claudeSessionList") && B(terminal.info, "alive") && !terminal.closed {
+			info := clone(terminal.info)
+			terminal.mu.Unlock()
+			return info, nil
+		}
+		terminal.mu.Unlock()
+	}
+	cli, err := FindProviderExecutable("claude")
+	if err != nil {
+		return nil, err
+	}
+	cwd, err := os.MkdirTemp("", "remote-code-claude-sessions-")
+	if err != nil {
+		return nil, err
+	}
+	info, err := set.startLocked(cli, cwd, "Claude Code session list", true, "--remote-control", "Remote Code session list")
+	if err != nil {
+		_ = os.Remove(cwd)
+	}
+	return info, err
+}
+
+func (set *terminalSet) startLocked(executable, cwd, title string, claudeSessionList bool, args ...string) (M, error) {
 	alive := 0
 	for _, t := range set.terms {
 		t.mu.Lock()
@@ -289,11 +333,11 @@ func terminalCreate(set *terminalSet, cwd, title string) (M, error) {
 	if alive >= 12 {
 		return nil, errors.New("You can open up to 12 terminals. Please close unused ones")
 	}
-	shell := platformFind("pwsh.exe", `C:\Program Files\PowerShell\7\pwsh.exe`)
-	if shell == "" {
-		shell = "powershell.exe"
+	env := os.Environ()
+	if claudeSessionList {
+		env = withoutClaudeCodeMarker(env)
 	}
-	pty, e := platformPTY(shell, cwd, 80, 30)
+	pty, e := platformPTY(executable, cwd, 80, 30, env, args...)
 	if e != nil {
 		return nil, e
 	}
@@ -302,11 +346,16 @@ func terminalCreate(set *terminalSet, cwd, title string) (M, error) {
 	}
 	id := strings.ReplaceAll(NewID(), "-", "")[:12]
 	now := time.Now().UnixMilli()
-	t := &nativeTerminal{info: M{"id": id, "title": title, "cwd": cwd, "shell": shell, "alive": true, "exitCode": nil, "createdAt": now, "lastOutputAt": now, "lastLine": "", "cols": 80, "rows": 30, "kind": "own", "source": "Remote Code", "self": false}, pty: pty, clients: map[*terminalClient]bool{}}
+	t := &nativeTerminal{info: M{"id": id, "title": title, "cwd": cwd, "shell": executable, "alive": true, "exitCode": nil, "createdAt": now, "lastOutputAt": now, "lastLine": "", "cols": 80, "rows": 30, "kind": "own", "source": "Remote Code", "self": false}, pty: pty, clients: map[*terminalClient]bool{}}
+	if claudeSessionList {
+		t.info["claudeSessionList"] = true
+		t.temporaryDir = cwd
+	}
 	t.screen = newTerminalScreen(t, 80, 30)
 	set.terms[id] = t
+	info := clone(t.info)
 	go terminalRead(t)
-	return clone(t.info), nil
+	return info, nil
 }
 
 func newTerminalScreen(t *nativeTerminal, cols, rows int) vt10x.Terminal {
@@ -333,6 +382,9 @@ func terminalRead(t *nativeTerminal) {
 		time.Sleep(80 * time.Millisecond)
 		t.pty.Close()
 		<-done
+		if t.temporaryDir != "" {
+			_ = os.Remove(t.temporaryDir)
+		}
 		exit <- code
 	}()
 	go func() {

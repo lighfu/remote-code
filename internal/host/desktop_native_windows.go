@@ -15,6 +15,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -50,6 +52,8 @@ var (
 
 func desktopSupported() bool { return true }
 
+var desktopPausedAt atomic.Int64
+
 // Keep GDI and monitor coordinates in physical pixels on this thread only.
 // Windows changes the input desktop for lock screens and secure prompts.
 func enterInteractiveDesktop() (func(), error) {
@@ -80,7 +84,8 @@ func checkInteractiveDesktop() error {
 	var receivingInput, length uint32
 	ok, _, _ := desktopUserInfo.Call(threadDesk, 6 /* UOI_IO */, uintptr(unsafe.Pointer(&receivingInput)), 4, uintptr(unsafe.Pointer(&length)))
 	if ok == 0 || receivingInput == 0 {
-		return errors.New("the Windows user desktop is unavailable or locked")
+		desktopPausedAt.Store(time.Now().UnixMilli())
+		return errDesktopPaused
 	}
 	return nil
 }
@@ -218,17 +223,25 @@ func captureDesktopFrame(display string, options desktopFrameOptions) (desktopFr
 	if options.capture == "dxgi" || options.capture == "auto" {
 		frame.capture = "dxgi"
 		err = captureDuplicatedFrame(&frame, monitors, display, target, size, options)
-		if err == nil || options.capture == "dxgi" {
+		if err == nil {
 			return frame, err
 		}
-		if err = checkInteractiveDesktop(); err != nil {
-			return desktopFrame{}, err
+		if paused := checkInteractiveDesktop(); paused != nil {
+			return desktopFrame{}, paused
+		}
+		if options.capture == "dxgi" {
+			return frame, err
 		}
 	}
 	frame.capture, frame.etag, frame.data = "gdi", "", nil
 	frame.regions, frame.baseETag = nil, ""
 	cursor := sampleDesktopCursor(&frame, options.separateCursor, target, nil)
 	err = renderDesktopFrame(&frame, cursor, monitors, nil, target, size, options)
+	if err != nil {
+		if paused := checkInteractiveDesktop(); paused != nil {
+			return desktopFrame{}, paused
+		}
+	}
 	return frame, err
 }
 

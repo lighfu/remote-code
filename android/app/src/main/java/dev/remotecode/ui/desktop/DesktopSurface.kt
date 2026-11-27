@@ -8,6 +8,7 @@ import android.graphics.Path
 import android.graphics.RectF
 import android.os.SystemClock
 import android.view.MotionEvent
+import android.view.VelocityTracker
 import android.view.View
 import android.view.ViewConfiguration
 import dev.remotecode.data.DesktopCursor
@@ -17,6 +18,7 @@ import dev.remotecode.data.DesktopInput
 import dev.remotecode.data.DesktopPoint
 import java.util.UUID
 import kotlin.math.abs
+import kotlin.math.exp
 import kotlin.math.max
 import kotlin.math.hypot
 import kotlin.math.min
@@ -48,6 +50,9 @@ internal data class DesktopViewport(val left: Float, val top: Float, val width: 
         return copy(left = origin(viewWidth, width, point.x), top = origin(viewHeight, height, point.y))
     }
 
+    fun keepCenterIn(next: DesktopViewport, viewWidth: Int, viewHeight: Int): DesktopViewport =
+        point(viewWidth / 2f, viewHeight / 2f)?.let { next.centeredOn(it, viewWidth, viewHeight) } ?: next
+
     fun followNearEdge(point: DesktopPoint, viewWidth: Int, viewHeight: Int): DesktopViewport {
         fun follow(origin: Float, content: Float, view: Int, coordinate: Double): Float {
             if (content <= view) return origin
@@ -56,6 +61,20 @@ internal data class DesktopViewport(val left: Float, val top: Float, val width: 
             return (origin + (visible - position)).coerceIn(view - content, 0f)
         }
         return copy(left = follow(left, width, viewWidth, point.x), top = follow(top, height, viewHeight, point.y))
+    }
+
+    fun easeFollow(point: DesktopPoint, viewWidth: Int, viewHeight: Int, elapsedMs: Long): DesktopViewport {
+        val target = followNearEdge(point, viewWidth, viewHeight)
+        val fraction = (1.0 - exp(-elapsedMs.coerceIn(1L, 48L) / 55.0)).toFloat()
+        fun advance(origin: Float, goal: Float, content: Float, view: Int, coordinate: Double): Float {
+            if (content <= view) return origin
+            val next = if (abs(goal - origin) <= 0.5f) goal else origin + (goal - origin) * fraction
+            val position = next + coordinate.toFloat() * content
+            if (position in 0f..view.toFloat()) return next
+            return (next + position.coerceIn(0f, view.toFloat()) - position).coerceIn(view - content, 0f)
+        }
+        return copy(left = advance(left, target.left, width, viewWidth, point.x),
+            top = advance(top, target.top, height, viewHeight, point.y))
     }
 
     companion object {
@@ -106,7 +125,7 @@ internal class DesktopTouchGestures(
         }
     var pointerSpeed = 1f
     private data class Contact(val start: DesktopFinger, val at: Long, var last: DesktopFinger = start,
-                               var moved: Boolean = false, var held: Boolean = false)
+                               var moved: Boolean = false, var held: Boolean = false, val afterPair: Boolean = false)
     private data class Tap(val finger: DesktopFinger, val at: Long)
     private data class Drag(val id: String?, var refreshAt: Long)
     private enum class PairMotion { Pending, Pan, Pinch, Wheel }
@@ -229,6 +248,15 @@ internal class DesktopTouchGestures(
         one.last = finger
     }
 
+    fun pointerUp(lifted: DesktopFinger, remaining: DesktopFinger, time: Long) {
+        move(lifted, remaining, time)
+        if (!touchpad || second == null || twoFingerTap) return
+        first = Contact(remaining, time, moved = true, afterPair = true)
+        second = null
+        previousPair = null
+        startingPair = null
+    }
+
     private fun beginDrag(now: Long): Drag {
         val active = Drag(if (liveDrag) UUID.randomUUID().toString() else null, now + DesktopDragRefreshMs)
         drag = active
@@ -291,10 +319,12 @@ internal class DesktopTouchGestures(
         previousPair = next
     }
 
-    fun up(finger: DesktopFinger, time: Long) {
-        val one = first ?: return
+    fun up(finger: DesktopFinger, time: Long): Boolean {
+        val one = first ?: return false
         move(finger, time = time)
         val activeDrag = drag
+        val canGlide = touchpad && second == null && !one.afterPair && !one.held && activeDrag == null && doubleTap == null &&
+            one.moved && finger.distance(one.start) >= slop * 2f
         when {
             second != null -> if (twoFingerTap && time - one.at <= doubleTimeout) {
                 click("rightClick", "cursorRightClick", one.start)
@@ -325,6 +355,7 @@ internal class DesktopTouchGestures(
         previousPair = null
         startingPair = null
         twoFingerTap = false
+        return canGlide
     }
 
     private fun relativeDelta(from: DesktopFinger, to: DesktopFinger): DesktopPoint? {
@@ -353,9 +384,11 @@ internal class DesktopTouchGestures(
 }
 
 internal const val MaxDesktopZoom = 32f
+private const val GlideReleasePauseMs = 70L
 
 internal class DesktopSurface(context: Context) : View(context) {
-    var send: (DesktopInput) -> Boolean = { false }
+    var send: (DesktopInput, Boolean, DesktopPoint?) -> Boolean = { _, _, _ -> false }
+    var discardPendingGlide: () -> DesktopGlideRollback? = { null }
     var onZoomChanged: (Float) -> Unit = {}
     var onFrameDrawn: (DesktopImage) -> Unit = {}
     private var image: DesktopImage? = null
@@ -386,34 +419,93 @@ internal class DesktopSurface(context: Context) : View(context) {
     private var panX = 0f
     private var panY = 0f
     private val configuration = ViewConfiguration.get(context)
+    private var velocityTracker: VelocityTracker? = null
+    private var lastTrackedFinger: DesktopFinger? = null
+    private var lastMotionAt = -1L
+    private var glide: DesktopCursorGlide? = null
+    private var followedAt: Long? = null
+    private val followTick = Runnable {
+        val previous = followedAt
+        followedAt = null
+        val point = followingPoint()
+        if (previous != null && point != null) {
+            val next = viewport().easeFollow(point, width, height, SystemClock.uptimeMillis() - previous)
+            panTo(next)
+            invalidate()
+            followPointer()
+        }
+    }
+    private val glideTick = object : Runnable {
+        override fun run() {
+            val motion = glide ?: return
+            val delta = motion.advance(SystemClock.uptimeMillis())
+            if (delta != null && !dispatch(DesktopInput("moveBy", delta), gliding = true)) {
+                stopCursorGlide()
+                return
+            }
+            if (motion.finished) glide = null
+            else postOnAnimation(this)
+        }
+    }
     private val gestures = DesktopTouchGestures(
         configuration.scaledTouchSlop.toFloat(), configuration.scaledDoubleTapSlop.toFloat(),
         ViewConfiguration.getDoubleTapTimeout().toLong(), ViewConfiguration.getLongPressTimeout().toLong(),
-        ::viewport, ::sendGesture, ::transformView, ::previewDrag,
+        ::viewport, ::sendGesture, { from, to, scale -> transformView(from, to, scale) }, ::previewDrag,
     )
     var touchpad: Boolean
         get() = gestures.touchpad
         set(value) {
             if (value != gestures.touchpad) {
+                stopCursorGlide()
+                clearTouchVelocity()
                 gestures.touchpad = value
                 followingPointer = value
-                if (followPointer()) invalidate()
+                if (value) followPointer() else stopFollowing()
             }
         }
     var pointerSpeed: Float
         get() = gestures.pointerSpeed
-        set(value) { gestures.pointerSpeed = value.coerceIn(0.25f, 4f) }
+        set(value) {
+            val next = value.coerceIn(0.25f, 4f)
+            if (next == gestures.pointerSpeed) return
+            stopCursorGlide()
+            clearTouchVelocity()
+            gestures.pointerSpeed = next
+        }
     var liveDrag: Boolean
         get() = gestures.liveDrag
         set(value) {
             if (value == gestures.liveDrag) return
+            stopCursorGlide()
+            clearTouchVelocity()
             gestures.liveDrag = value
             scheduleTick()
         }
 
     fun cancelGestures() {
+        stopCursorGlide()
+        stopFollowing()
+        clearTouchVelocity()
         gestures.cancel()
         scheduleTick()
+    }
+
+    fun stopCursorGlide() {
+        if (glide != null) {
+            glide = null
+            removeCallbacks(glideTick)
+        }
+        discardPendingGlide()?.let {
+            pointer.rewindGlide(it)
+            postInvalidateOnAnimation()
+        }
+    }
+
+    private fun clearTouchVelocity() {
+        velocityTracker?.recycle()
+        velocityTracker = null
+        lastTrackedFinger = null
+        lastMotionAt = -1L
     }
 
     private val tick = Runnable {
@@ -433,12 +525,15 @@ internal class DesktopSurface(context: Context) : View(context) {
         if (pointer.location == null) dragPosition = null
         val newImage = this.image !== image
         if (newImage) {
-            if (this.image?.width != image.width || this.image?.height != image.height) fit()
+            val previousImage = this.image
+            val previousBox = previousImage?.takeIf { it.width != image.width || it.height != image.height }?.let { viewport() }
             this.image = image
+            if (previousBox != null) panTo(previousBox.keepCenterIn(viewport(), width, height))
+            if (previousImage == null) onZoomChanged(zoom)
             reportFrame = true
         }
-        val panned = followPointer()
-        if (newImage || panned || previous != pointer.position || embedded != pointer.embedded) postInvalidateOnAnimation()
+        followPointer()
+        if (newImage || previous != pointer.position || embedded != pointer.embedded) postInvalidateOnAnimation()
     }
 
     fun setDisplays(display: String, displays: List<DesktopDisplay>) {
@@ -448,16 +543,23 @@ internal class DesktopSurface(context: Context) : View(context) {
     fun settleCursor(revision: Long?, moreQueued: Boolean) {
         val previous = pointer.position
         pointer.settle(revision, moreQueued)
-        if (followPointer() || previous != pointer.position) postInvalidateOnAnimation()
+        followPointer()
+        if (previous != pointer.position) postInvalidateOnAnimation()
     }
 
     fun resetCursorPrediction() {
+        stopCursorGlide()
+        stopFollowing()
+        clearTouchVelocity()
         dragPosition = null
         pointer.reset()
         postInvalidateOnAnimation()
     }
 
     fun fit() {
+        stopCursorGlide()
+        stopFollowing()
+        clearTouchVelocity()
         followingPointer = touchpad
         zoom = 1f
         panX = 0f
@@ -468,23 +570,29 @@ internal class DesktopSurface(context: Context) : View(context) {
 
     fun zoomBy(factor: Float) {
         if (!factor.isFinite() || factor <= 0f) return
+        stopCursorGlide()
+        clearTouchVelocity()
         val center = FingerPair(width / 2f, height / 2f, 1f)
-        transformView(center, center, factor)
+        transformView(center, center, factor, dragPosition ?: pointer.location)
     }
 
-    private fun transformView(from: FingerPair, to: FingerPair, scale: Float?) {
+    private fun transformView(from: FingerPair, to: FingerPair, scale: Float?, cursor: DesktopPoint? = null) {
+        stopFollowing()
         val next = (zoom * (scale ?: 1f)).coerceIn(1f, MaxDesktopZoom)
         val box = viewport()
-        val cursor = if (scale != null) dragPosition ?: pointer.location else null
-        followingPointer = touchpad && scale != null
+        followingPointer = touchpad && cursor != null
         val result = box.transform(from, to, next / zoom, cursor, width, height)
-        panX = result.left - (width - result.width) / 2
-        panY = result.top - (height - result.height) / 2
+        panTo(result)
         if (next != zoom) {
             zoom = next
             onZoomChanged(next)
         }
-        invalidate()
+        postInvalidateOnAnimation()
+    }
+
+    private fun panTo(box: DesktopViewport) {
+        panX = box.left - (width - box.width) / 2f
+        panY = box.top - (height - box.height) / 2f
     }
 
     private fun viewport(): DesktopViewport {
@@ -500,15 +608,23 @@ internal class DesktopSurface(context: Context) : View(context) {
     }
 
     // Keep the zoomed image still during precise movement and pan only near an edge.
-    private fun followPointer(): Boolean {
-        if (!touchpad || !followingPointer || zoom <= 1f || width <= 0 || height <= 0) return false
-        val point = dragPosition ?: pointer.location ?: return false
+    private fun followingPoint(): DesktopPoint? =
+        if (touchpad && followingPointer && zoom > 1f && width > 0 && height > 0) dragPosition ?: pointer.location else null
+
+    private fun followPointer() {
+        if (followedAt != null) return
+        val point = followingPoint() ?: return
         val box = viewport()
-        val next = box.followNearEdge(point, width, height)
-        if (box.left == next.left && box.top == next.top) return false
-        panX = next.left - (width - box.width) / 2f
-        panY = next.top - (height - box.height) / 2f
-        return true
+        if (box != box.followNearEdge(point, width, height)) {
+            followedAt = SystemClock.uptimeMillis()
+            postOnAnimation(followTick)
+        }
+    }
+
+    private fun stopFollowing() {
+        if (followedAt == null) return
+        followedAt = null
+        removeCallbacks(followTick)
     }
 
     private fun previewDrag(delta: DesktopPoint?) {
@@ -522,6 +638,8 @@ internal class DesktopSurface(context: Context) : View(context) {
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
+        stopCursorGlide()
+        clearTouchVelocity()
         followPointer()
     }
 
@@ -580,20 +698,23 @@ internal class DesktopSurface(context: Context) : View(context) {
         } else dispatch(input)
     }
 
-    private fun dispatch(input: DesktopInput) {
-        val precise = pointer.quantize(input) ?: return
-        if (!send(precise)) return
+    private fun dispatch(input: DesktopInput, gliding: Boolean = false): Boolean {
+        val precise = pointer.quantize(input) ?: return true
+        if (!send(precise, gliding, pointer.location.takeIf { gliding })) return false
         val previous = pointer.position
         pointer.queued(precise)
         if (touchpad && precise.point?.let { it.x != 0.0 || it.y != 0.0 } == true &&
             (precise.type == "moveBy" || precise.type == "cursorDragBy" || precise.type == "cursorDragMove")) {
             followingPointer = true
         }
-        if (followPointer() || previous != pointer.position) postInvalidateOnAnimation()
+        followPointer()
+        if (previous != pointer.position) postInvalidateOnAnimation()
+        return true
     }
 
     override fun performClick(): Boolean {
         super.performClick()
+        stopCursorGlide()
         val action = touchClick ?: if (touchpad) DesktopInput("cursorClick")
             else viewport().point(width / 2f, height / 2f)?.let { DesktopInput("click", it) }
         if (action != null) dispatch(action)
@@ -602,28 +723,71 @@ internal class DesktopSurface(context: Context) : View(context) {
 
     private fun MotionEvent.finger(index: Int) = DesktopFinger(getPointerId(index), getX(index), getY(index))
 
+    private fun finishTouch(finger: DesktopFinger, time: Long) {
+        val eligible = gestures.up(finger, time)
+        val tracker = velocityTracker
+        if (eligible && tracker != null && lastMotionAt >= 0 && time - lastMotionAt in 0..GlideReleasePauseMs) {
+            // MOVE includes Android's batched samples. A stationary ACTION_UP must not replace them.
+            tracker.computeCurrentVelocity(1000, configuration.scaledMaximumFlingVelocity.toFloat())
+            val minSpeed = max(configuration.scaledMinimumFlingVelocity * 3f, 300f * resources.displayMetrics.density)
+            glide = DesktopCursorGlide.start(
+                tracker.getXVelocity(finger.id), tracker.getYVelocity(finger.id),
+                minSpeed, viewport(), pointerSpeed, time,
+            )
+            if (glide != null) postOnAnimation(glideTick)
+        }
+        clearTouchVelocity()
+    }
+
     override fun onTouchEvent(event: MotionEvent): Boolean {
         val time = event.eventTime
         when (event.actionMasked) {
-            MotionEvent.ACTION_DOWN -> gestures.down(event.finger(0), time)
-            MotionEvent.ACTION_POINTER_DOWN -> if (event.pointerCount == 2) {
-                gestures.secondDown(event.finger(1 - event.actionIndex), event.finger(event.actionIndex), time)
-            } else gestures.cancel()
-            MotionEvent.ACTION_MOVE, MotionEvent.ACTION_POINTER_UP -> if (event.pointerCount <= 2) {
-                gestures.move(event.finger(0), if (event.pointerCount == 2) event.finger(1) else null, time)
+            MotionEvent.ACTION_DOWN -> {
+                stopCursorGlide()
+                clearTouchVelocity()
+                val finger = event.finger(0)
+                if (touchpad && event.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER) {
+                    velocityTracker = VelocityTracker.obtain().also { it.addMovement(event) }
+                    lastTrackedFinger = finger
+                }
+                gestures.down(finger, time)
             }
-            MotionEvent.ACTION_UP -> gestures.up(event.finger(0), time)
-            MotionEvent.ACTION_CANCEL -> gestures.cancel()
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                clearTouchVelocity()
+                if (event.pointerCount == 2) {
+                    gestures.secondDown(event.finger(1 - event.actionIndex), event.finger(event.actionIndex), time)
+                } else gestures.cancel()
+            }
+            MotionEvent.ACTION_MOVE -> if (event.pointerCount <= 2) {
+                val finger = event.finger(0)
+                if (event.pointerCount == 1) {
+                    velocityTracker?.let {
+                        it.addMovement(event)
+                        if (lastTrackedFinger != finger) lastMotionAt = time
+                        lastTrackedFinger = finger
+                    }
+                }
+                gestures.move(finger, if (event.pointerCount == 2) event.finger(1) else null, time)
+            }
+            MotionEvent.ACTION_POINTER_UP -> if (event.pointerCount == 2) {
+                gestures.pointerUp(event.finger(event.actionIndex), event.finger(1 - event.actionIndex), time)
+            }
+            MotionEvent.ACTION_UP -> finishTouch(event.finger(0), time)
+            MotionEvent.ACTION_CANCEL -> cancelGestures()
         }
         scheduleTick()
         return true
     }
 
     override fun onDetachedFromWindow() {
+        stopCursorGlide()
+        stopFollowing()
+        clearTouchVelocity()
         gestures.cancel()
         removeCallbacks(tick)
         scheduled = null
-        send = { false }
+        send = { _, _, _ -> false }
+        discardPendingGlide = { null }
         onZoomChanged = {}
         onFrameDrawn = {}
         image = null

@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="claude_session_terminal_hint">Claude Code에서 로그인하세요. Remote Control이 연결되면 명령을 보내세요.</string>
+    <string name="claude_session_terminal_fill_command">목록 명령 입력</string>
+</resources>

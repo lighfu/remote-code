@@ -90,9 +90,17 @@ internal class DesktopPointerPreview {
             reset()
             return
         }
-        acknowledged = revision
+        acknowledged = maxOf(revision, acknowledged ?: revision)
         awaitingInput = moreQueued
         reconcile()
+    }
+
+    fun rewindGlide(rollback: DesktopGlideRollback) {
+        if (predicted == null || rollback.origin == null) return
+        predicted = rollback.origin
+        rollback.remaining.forEach(::queued)
+        awaitingInput = rollback.awaitingInput
+        if (!awaitingInput && acknowledged == null) clearPrediction() else reconcile()
     }
 
     private fun reconcile() {
