@@ -24,6 +24,10 @@ import (
 type handler func(*http.Request, M) (any, error)
 
 func route(mux *http.ServeMux, pattern string, f handler) {
+	routeStatus(mux, pattern, http.StatusOK, f)
+}
+
+func routeStatus(mux *http.ServeMux, pattern string, status int, f handler) {
 	mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
 		body := M{}
 		if r.Method != "GET" && r.Method != "HEAD" && r.ContentLength != 0 {
@@ -42,7 +46,7 @@ func route(mux *http.ServeMux, pattern string, f handler) {
 		if v == nil {
 			v = M{"ok": true}
 		}
-		writeJSON(w, 200, v)
+		writeJSON(w, status, v)
 	})
 }
 func (a *App) session(id string) (*Record, error) {
@@ -60,6 +64,25 @@ func (a *App) sessionInfoRecord(id string) (*Record, error) {
 	}
 	return rec, nil
 }
+
+func (a *App) sessionInfo(id string) (M, error) {
+	rec, err := a.sessionInfoRecord(id)
+	if err != nil {
+		return nil, err
+	}
+	return rec.Info, nil
+}
+
+func withSession(lookup func(string) (*Record, error), f func(*http.Request, *Record, M) (any, error)) handler {
+	return func(r *http.Request, body M) (any, error) {
+		rec, err := lookup(r.PathValue("id"))
+		if err != nil {
+			return nil, err
+		}
+		return f(r, rec, body)
+	}
+}
+
 func (a *App) provider(name string) (Provider, error) {
 	p := a.Providers[name]
 	if p == nil {
@@ -81,18 +104,11 @@ func (a *App) Handler() http.Handler {
 func (a *App) handler(serverDone <-chan struct{}) http.Handler {
 	mux := http.NewServeMux()
 	route(mux, "GET /api/dependencies", func(r *http.Request, b M) (any, error) { return a.dependencyState(), nil })
-	mux.HandleFunc("POST /api/dependencies/{target}/install", func(w http.ResponseWriter, r *http.Request) {
-		if r.ContentLength != 0 {
-			if _, err := readJSON(w, r); err != nil {
-				apiError(w, err)
-				return
-			}
-		}
+	routeStatus(mux, "POST /api/dependencies/{target}/install", http.StatusAccepted, func(r *http.Request, _ M) (any, error) {
 		if err := a.startDependencyInstall(r.PathValue("target")); err != nil {
-			apiError(w, err)
-			return
+			return nil, err
 		}
-		writeJSON(w, http.StatusAccepted, a.dependencyState())
+		return a.dependencyState(), nil
 	})
 	route(mux, "GET /api/health", func(r *http.Request, b M) (any, error) { return M{"ok": true, "name": "remote-code"}, nil })
 	route(mux, "GET /api/meta", func(r *http.Request, b M) (any, error) {
@@ -167,7 +183,7 @@ func (a *App) handler(serverDone <-chan struct{}) http.Handler {
 			// The empty draft remains usable if the CLI is temporarily offline.
 			_, _ = p.Do(r.Context(), "initialize", rec, nil)
 		}
-		return a.Store.Get(S(rec.Info, "id")).Info, nil
+		return a.sessionInfo(S(rec.Info, "id"))
 	})
 	route(mux, "GET /api/sessions/{id}", func(r *http.Request, b M) (any, error) {
 		id := r.PathValue("id")
@@ -231,136 +247,27 @@ func (a *App) handler(serverDone <-chan struct{}) http.Handler {
 	route(mux, "POST /api/sessions/{id}/agent/open", func(r *http.Request, b M) (any, error) {
 		return a.openAgentSession(r.Context(), r.PathValue("id"), S(b, "entryId"), S(b, "title"))
 	})
-	route(mux, "PATCH /api/sessions/{id}", func(r *http.Request, b M) (any, error) {
-		rec, err := a.session(r.PathValue("id"))
-		if err != nil {
-			return nil, err
-		}
-		id := S(rec.Info, "id")
-		patch := M{}
-		if title := strings.TrimSpace(S(b, "title")); title != "" {
-			patch["title"] = title
-			patch["titlePinned"] = true
-		}
-		if v, ok := b["archived"].(bool); ok {
-			patch["archived"] = v
-		}
-		a.Store.Update(id, patch, false)
-		_, model := b["model"]
-		_, effort := b["effort"]
-		_, fastMode := b["fastMode"].(bool)
-		_, ultra := b["ultra"]
-		combineCodexSettings := S(rec.Info, "provider") == "codex" && (model || effort) && fastMode && !ultra
-		for _, item := range []struct{ key, action string }{{"mode", "setMode"}, {"thinking", "setThinking"}, {"model", "setModel"}, {"ultra", "setUltra"}, {"fastMode", "setFastMode"}} {
-			_, has := b[item.key]
-			if item.key == "model" {
-				has = model || effort
-				if combineCodexSettings {
-					item.action = "setModelAndFastMode"
-				}
-			} else if item.key == "fastMode" && combineCodexSettings {
-				continue
-			}
-			if has {
-				if _, err = a.do(r.Context(), item.action, a.Store.Get(id), b); err != nil {
-					return nil, err
-				}
-			}
-		}
-		return a.Store.Get(id).Info, nil
-	})
-	route(mux, "DELETE /api/sessions/{id}", func(r *http.Request, b M) (any, error) {
-		rec, err := a.session(r.PathValue("id"))
-		if err != nil {
-			return nil, err
-		}
-		if _, err = a.do(r.Context(), "detach", rec, b); err != nil {
+	route(mux, "PATCH /api/sessions/{id}", withSession(a.sessionInfoRecord, a.patchSession))
+	route(mux, "DELETE /api/sessions/{id}", withSession(a.session, func(r *http.Request, rec *Record, b M) (any, error) {
+		if _, err := a.do(r.Context(), "detach", rec, b); err != nil {
 			return nil, err
 		}
 		return nil, a.Store.Remove(S(rec.Info, "id"))
-	})
-	for _, action := range []string{"messages", "interrupt", "detach", "respond", "takeover", "command", "rewind", "compact", "compact-window"} {
-		action := action
-		route(mux, "POST /api/sessions/{id}/"+action, func(r *http.Request, b M) (any, error) {
-			rec, err := a.session(r.PathValue("id"))
-			if err != nil {
-				return nil, err
-			}
-			mapped := action
-			switch action {
-			case "messages":
-				if key := r.Header.Get(claudeComposerHeader); key != "" && S(rec.Info, "provider") == "claude" && B(rec.Info, "watching") {
-					if !matchesClaudeModKey(key, a.claudeModKeys.ComposerKey) {
-						return nil, &HTTPError{http.StatusForbidden, "The composer key is invalid. Scan the server pairing QR again."}
-					}
-					return a.sendClaudeComposer(r.Context(), rec, b)
-				}
-				mapped = "send"
-				text, e := a.messageText(b)
-				if e != nil {
-					return nil, e
-				}
-				b["text"] = text
-				if text == "" && len(array(b["images"])) == 0 {
-					return nil, errors.New("Message is empty")
-				}
-				if B(b, "now") && S(rec.Info, "status") != "idle" {
-					_, _ = a.do(r.Context(), "interrupt", rec, M{})
-					rec, err = a.session(r.PathValue("id"))
-					if err != nil {
-						return nil, err
-					}
-				}
-			case "command":
-				mapped = "runCommand"
-				b["name"] = strings.TrimLeft(strings.TrimSpace(S(b, "name")), "/$")
-				if S(b, "name") == "" {
-					return nil, errors.New("Missing command name")
-				}
-			case "compact-window":
-				mapped = "setCompactWindow"
-				if b["tokens"] != nil && (N(b, "tokens") < 100000 || N(b, "tokens") > 1000000) {
-					return nil, errors.New("Length must be between 100k and 1M tokens")
-				}
-			case "respond":
-				if S(b, "requestId") == "" {
-					return nil, errors.New("Missing requestId")
-				}
-			}
-			v, err := a.do(r.Context(), mapped, rec, b)
-			if err != nil {
-				return nil, err
-			}
-			if action == "compact-window" || action == "takeover" {
-				return a.Store.Get(S(rec.Info, "id")).Info, nil
-			}
-			if action == "rewind" {
-				return v, nil
-			}
-			return M{"ok": true}, nil
-		})
+	}))
+	route(mux, "POST /api/sessions/{id}/messages", withSession(a.session, a.sendSessionMessage))
+	for _, action := range []string{"interrupt", "detach", "respond", "takeover", "command", "rewind", "compact", "compact-window"} {
+		route(mux, "POST /api/sessions/{id}/"+action, withSession(a.session, a.sessionAction(action)))
 	}
-	for _, item := range []struct{ path, action string }{{"context", "contextDetail"}, {"cache", "cacheDetail"}} {
-		item := item
-		route(mux, "GET /api/sessions/{id}/"+item.path, func(r *http.Request, b M) (any, error) {
-			rec, err := a.sessionInfoRecord(r.PathValue("id"))
-			if err != nil {
-				return nil, err
-			}
-			if item.path == "cache" {
-				_, detail, analysisErr := a.analytics(rec)
-				if analysisErr == nil && detail["summary"] != nil {
-					return detail, nil
-				}
-			}
-			if item.path == "context" {
-				return a.contextSnapshot(r.Context(), rec, r.URL.Query().Get("cached") == "1")
-			}
-			return a.do(r.Context(), item.action, rec, M{"cached": r.URL.Query().Get("cached") == "1"})
-		})
-	}
+	route(mux, "GET /api/sessions/{id}/context", withSession(a.sessionInfoRecord, func(r *http.Request, rec *Record, _ M) (any, error) {
+		return a.contextSnapshot(r.Context(), rec, r.URL.Query().Get("cached") == "1")
+	}))
+	route(mux, "GET /api/sessions/{id}/cache", withSession(a.sessionInfoRecord, func(r *http.Request, rec *Record, _ M) (any, error) {
+		if _, detail, err := a.analytics(rec); err == nil && detail["summary"] != nil {
+			return detail, nil
+		}
+		return a.do(r.Context(), "cacheDetail", rec, M{"cached": r.URL.Query().Get("cached") == "1"})
+	}))
 	for _, item := range []struct{ path, action string }{{"models", "listModels"}, {"commands", "listCommands"}, {"history", "listHistory"}} {
-		item := item
 		route(mux, "GET /api/"+item.path+"/{provider}", func(r *http.Request, b M) (any, error) {
 			name := r.PathValue("provider")
 			p, err := a.provider(name)
@@ -368,22 +275,19 @@ func (a *App) handler(serverDone <-chan struct{}) http.Handler {
 				return nil, err
 			}
 			v, err := p.Do(r.Context(), item.action, a.Store.Get(r.URL.Query().Get("session")), b)
-			if err != nil {
-				return nil, err
+			if err != nil || item.action != "listHistory" {
+				return v, err
 			}
-			if item.action == "listHistory" {
-				rows := maps(v)
-				a.rememberFolderHistory(name, rows)
-				sessions := a.Store.historySessions(name)
-				for _, row := range rows {
-					row["sessionId"] = nil
-					if session, ok := sessions[S(row, "externalId")]; ok {
-						row["sessionId"] = session.id
-					}
+			rows := maps(v)
+			a.rememberFolderHistory(name, rows)
+			sessions := a.Store.historySessions(name)
+			for _, row := range rows {
+				row["sessionId"] = nil
+				if session, ok := sessions[S(row, "externalId")]; ok {
+					row["sessionId"] = session.id
 				}
-				return rows, nil
 			}
-			return v, nil
+			return rows, nil
 		})
 	}
 	route(mux, "POST /api/history/{provider}/import", func(r *http.Request, b M) (any, error) {
@@ -400,11 +304,7 @@ func (a *App) handler(serverDone <-chan struct{}) http.Handler {
 			check, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 			_, _ = p.Do(check, "rejoin", rec, b)
 			cancel()
-			current, err := a.session(S(rec.Info, "id"))
-			if err != nil {
-				return nil, err
-			}
-			return current.Info, nil
+			return a.sessionInfo(S(rec.Info, "id"))
 		}
 		cwd := S(b, "cwd")
 		if cwd == "" {
@@ -415,11 +315,7 @@ func (a *App) handler(serverDone <-chan struct{}) http.Handler {
 		if _, err = p.Do(r.Context(), "importHistory", rec, b); err != nil {
 			a.Store.Add(id, M{"kind": "system", "level": "error", "text": "Failed to load history: " + err.Error()})
 		}
-		current, err := a.session(id)
-		if err != nil {
-			return nil, err
-		}
-		return current.Info, nil
+		return a.sessionInfo(id)
 	})
 	route(mux, "GET /api/usage", func(r *http.Request, b M) (any, error) {
 		query := r.URL.Query()
@@ -457,6 +353,111 @@ func (a *App) handler(serverDone <-chan struct{}) http.Handler {
 		paired.ServeHTTP(w, r)
 	})
 }
+
+func (a *App) patchSession(r *http.Request, rec *Record, body M) (any, error) {
+	id := S(rec.Info, "id")
+	patch := M{}
+	if title := strings.TrimSpace(S(body, "title")); title != "" {
+		patch["title"], patch["titlePinned"] = title, true
+	}
+	if archived, ok := body["archived"].(bool); ok {
+		patch["archived"] = archived
+	}
+	a.Store.Update(id, patch, false)
+
+	has := func(key string) bool { _, ok := body[key]; return ok }
+	modelChanged := has("model") || has("effort")
+	_, fastModeValid := body["fastMode"].(bool)
+	combined := S(rec.Info, "provider") == "codex" && modelChanged && fastModeValid && !has("ultra")
+	modelAction := "setModel"
+	if combined {
+		modelAction = "setModelAndFastMode"
+	}
+	// Apply provider settings in order, giving each action the latest session state.
+	for _, setting := range []struct {
+		action  string
+		changed bool
+	}{
+		{"setMode", has("mode")},
+		{"setThinking", has("thinking")},
+		{modelAction, modelChanged},
+		{"setUltra", has("ultra")},
+		{"setFastMode", has("fastMode") && !combined},
+	} {
+		if !setting.changed {
+			continue
+		}
+		current, err := a.session(id)
+		if err != nil {
+			return nil, err
+		}
+		if _, err = a.do(r.Context(), setting.action, current, body); err != nil {
+			return nil, err
+		}
+	}
+	return a.sessionInfo(id)
+}
+
+func (a *App) sendSessionMessage(r *http.Request, rec *Record, body M) (any, error) {
+	if key := r.Header.Get(claudeComposerHeader); key != "" && S(rec.Info, "provider") == "claude" && B(rec.Info, "watching") {
+		if !matchesClaudeModKey(key, a.claudeModKeys.ComposerKey) {
+			return nil, &HTTPError{http.StatusForbidden, "The composer key is invalid. Scan the server pairing QR again."}
+		}
+		return a.sendClaudeComposer(r.Context(), rec, body)
+	}
+	text, err := a.messageText(body)
+	if err != nil {
+		return nil, err
+	}
+	if text == "" && len(array(body["images"])) == 0 {
+		return nil, errors.New("Message is empty")
+	}
+	body["text"] = text
+	if B(body, "now") && S(rec.Info, "status") != "idle" {
+		_, _ = a.do(r.Context(), "interrupt", rec, M{})
+		rec, err = a.session(r.PathValue("id"))
+		if err != nil {
+			return nil, err
+		}
+	}
+	_, err = a.do(r.Context(), "send", rec, body)
+	return nil, err
+}
+
+func (a *App) sessionAction(action string) func(*http.Request, *Record, M) (any, error) {
+	return func(r *http.Request, rec *Record, body M) (any, error) {
+		providerAction := action
+		switch action {
+		case "command":
+			name := strings.TrimLeft(strings.TrimSpace(S(body, "name")), "/$")
+			if name == "" {
+				return nil, errors.New("Missing command name")
+			}
+			body["name"], providerAction = name, "runCommand"
+		case "compact-window":
+			if tokens := N(body, "tokens"); body["tokens"] != nil && (tokens < 100000 || tokens > 1000000) {
+				return nil, errors.New("Length must be between 100k and 1M tokens")
+			}
+			providerAction = "setCompactWindow"
+		case "respond":
+			if S(body, "requestId") == "" {
+				return nil, errors.New("Missing requestId")
+			}
+		}
+		value, err := a.do(r.Context(), providerAction, rec, body)
+		if err != nil {
+			return nil, err
+		}
+		switch action {
+		case "compact-window", "takeover":
+			return a.sessionInfo(S(rec.Info, "id"))
+		case "rewind":
+			return value, nil
+		}
+		return nil, nil
+	}
+}
+
 func defaultNumber(m M, key string, fallback float64) float64 {
 	if n := N(m, key); n != 0 {
 		return n

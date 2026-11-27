@@ -133,14 +133,7 @@ func startProviderProxy(ctx context.Context, path string, onMessage func(M)) (*p
 		}
 		_ = connection.Close()
 		_ = cmd.Wait()
-		w.mu.Lock()
-		for id, ch := range w.waiting {
-			ch <- providerReply{err: failure}
-			delete(w.waiting, id)
-		}
-		close(w.done)
-		w.mu.Unlock()
-		onMessage(M{"_exit": failure.Error()})
+		w.finish(failure)
 	}()
 	return w, nil
 }

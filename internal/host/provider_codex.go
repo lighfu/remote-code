@@ -1,6 +1,7 @@
 package host
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"math"
@@ -99,10 +100,6 @@ func (p *nativeProvider) loadedCodexThreads(ctx context.Context) (map[string]boo
 }
 
 func (p *nativeProvider) codexMessage(msg M) {
-	if msg["_exit"] != nil {
-		p.rpcExit(msg)
-		return
-	}
 	method := S(msg, "method")
 	params := providerMap(msg["params"])
 	if p.codexSideMessage(msg, params) {
@@ -112,10 +109,7 @@ func (p *nativeProvider) codexMessage(msg M) {
 		p.rememberUsage(p.codexUsage(params))
 		return
 	}
-	external := S(params, "threadId")
-	if external == "" {
-		external = S(providerMap(params["thread"]), "id")
-	}
+	external := cmp.Or(S(params, "threadId"), S(providerMap(params["thread"]), "id"))
 	sid := p.providerSID(external)
 	if method == "thread/started" {
 		thread := providerMap(params["thread"])
@@ -134,10 +128,7 @@ func (p *nativeProvider) codexMessage(msg M) {
 				p.mu.Lock()
 				p.byExternal[external] = parentSID
 				p.mu.Unlock()
-				title := S(thread, "agentNickname")
-				if title == "" {
-					title = "Subagent"
-				}
+				title := cmp.Or(S(thread, "agentNickname"), "Subagent")
 				p.store.Add(parentSID, M{"id": card, "kind": "tool", "tool": "Agent", "title": title, "status": "running", "codexAgentThreadIds": []string{external}})
 			}
 		}
@@ -239,9 +230,7 @@ func (p *nativeProvider) codexMessage(msg M) {
 		if model := S(settings, "model"); model != "" {
 			patch["model"] = model
 		}
-		if _, ok := settings["serviceTier"]; ok {
-			patch["fastMode"], patch["serviceTier"] = S(settings, "serviceTier") == "priority", settings["serviceTier"]
-		}
+		applyCodexServiceTier(patch, settings)
 		if len(patch) > 0 {
 			p.store.Update(sid, patch, false)
 		}
@@ -265,11 +254,7 @@ func (p *nativeProvider) codexMessage(msg M) {
 	case "thread/name/updated":
 		rec := p.store.Get(sid)
 		if rec != nil && !B(rec.Info, "titlePinned") && parent == "" {
-			title := S(params, "threadName")
-			if title == "" {
-				title = S(params, "name")
-			}
-			if title != "" {
+			if title := cmp.Or(S(params, "threadName"), S(params, "name")); title != "" {
 				p.store.Update(sid, M{"title": title}, false)
 			}
 		}
@@ -299,10 +284,7 @@ func (p *nativeProvider) codexMessage(msg M) {
 		}
 		p.store.Update(sid, M{"plan": M{"items": items, "updatedAt": providerNow()}}, false)
 		if turn := S(params, "turnId"); turn != "" {
-			title := S(params, "explanation")
-			if title == "" {
-				title = "Update plan"
-			}
+			title := cmp.Or(S(params, "explanation"), "Update plan")
 			status := "running"
 			if len(items) > 0 && complete {
 				status = "done"
@@ -431,10 +413,7 @@ func codexClientMessageID(item M) string {
 func codexFileChange(change M, multi bool) (string, string) {
 	path, detail := S(change, "path"), S(change, "diff")
 	kind := providerMap(change["kind"])
-	changeType := S(kind, "type")
-	if changeType == "" {
-		changeType = S(change, "kind")
-	}
+	changeType := cmp.Or(S(kind, "type"), S(change, "kind"))
 	switch changeType {
 	case "add", "delete":
 		verb, sign := "New", "+"
@@ -686,10 +665,7 @@ func (p *nativeProvider) projectCodexItem(sid string, item M, completed bool, pa
 						}
 						output = append(output, "["+typ+"]")
 						if data := S(part, "data"); typ == "image" && data != "" {
-							mime := S(part, "mimeType")
-							if mime == "" {
-								mime = "image/png"
-							}
+							mime := cmp.Or(S(part, "mimeType"), "image/png")
 							if image := MediaFromBase64(p.data, data, mime); image != "" {
 								media = append(media, image)
 							}

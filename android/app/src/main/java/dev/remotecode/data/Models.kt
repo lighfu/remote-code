@@ -184,9 +184,6 @@ data class ConfirmCommand(val command: String, val sha256: String)
 @Serializable
 data class InstallResult(val ok: Boolean = false, val needsConfirm: ConfirmCommand? = null, val message: String = "")
 
-@Serializable
-data class SkillInfo(val name: String, val description: String = "", val source: String = "", val path: String, val editable: Boolean = false)
-
 /** enabled が null なら切り替え不可。 */
 @Serializable
 data class AgentSkill(val name: String, val description: String = "", val source: String = "", val path: String, val editable: Boolean = false, val enabled: Boolean? = null)

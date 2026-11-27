@@ -45,9 +45,9 @@
             {
               "id": "sdk",
               "label": "Installed Claude Code",
-              "description": "Starts conversation via query() and receives output, tool usage, and approvals.",
+              "description": "Communicates directly with the locally installed CLI using streamed JSON control messages.",
               "kind": "cli",
-              "protocol": "Installed CLI"
+              "protocol": "stdio / stream-json"
             },
             {
               "id": "cli",
@@ -122,10 +122,10 @@
             },
             {
               "id": "sdk",
-              "label": "Remote Control Connection",
-              "description": "Connects to the bridge enabled on the PC using existing Claude credentials.",
+              "label": "Installed Claude Code",
+              "description": "Communicates directly with the locally installed CLI using streamed JSON control messages.",
               "kind": "cli",
-              "protocol": "HTTPS / SSE"
+              "protocol": "stdio / stream-json"
             },
             {
               "id": "cloud",
@@ -173,9 +173,10 @@
             },
             {
               "id": "sdk",
-              "label": "Installed CLI",
-              "description": "Fetches the list from a running CLI or via short initialization.",
-              "kind": "cli"
+              "label": "Installed Claude Code",
+              "description": "Communicates directly with the locally installed CLI using streamed JSON control messages.",
+              "kind": "cli",
+              "protocol": "stdio / stream-json"
             }
           ],
           "notes": [
@@ -217,7 +218,7 @@
             }
           ],
           "notes": [
-            "Uses PC CLI credentials. Successful results are cached for 5 minutes."
+            "Uses PC CLI credentials. Successful responses are cached."
           ]
         },
         {

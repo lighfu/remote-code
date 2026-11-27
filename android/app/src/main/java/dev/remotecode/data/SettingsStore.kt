@@ -14,6 +14,10 @@ import kotlinx.coroutines.flow.map
 
 private val Context.dataStore by preferencesDataStore(name = "settings")
 
+private fun <T> MutablePreferences.setOrRemove(key: Preferences.Key<T>, value: T?) {
+    if (value == null) remove(key) else this[key] = value
+}
+
 const val DEFAULT_BODY_FONT = "Noto Serif JP"
 const val DEFAULT_CODE_FONT = "JetBrains Mono"
 
@@ -191,31 +195,16 @@ class SettingsStore(private val context: Context) {
                 p.remove(Keys.desktopAudio)
                 p.remove(Keys.lastCwd)
             }
-            if (active != null) {
-                p[Keys.url] = active.url
-                p[Keys.token] = active.token
-                p[Keys.name] = active.name
-                p[Keys.accessId] = active.accessId
-                p[Keys.accessSecret] = active.accessSecret
-                p[Keys.publicUrl] = active.publicUrl
-            } else {
-                p.remove(Keys.url)
-                p.remove(Keys.token)
-                p.remove(Keys.name)
-                p.remove(Keys.accessId)
-                p.remove(Keys.accessSecret)
-                p.remove(Keys.publicUrl)
-            }
+            p.setOrRemove(Keys.url, active?.url)
+            p.setOrRemove(Keys.token, active?.token)
+            p.setOrRemove(Keys.name, active?.name)
+            p.setOrRemove(Keys.accessId, active?.accessId)
+            p.setOrRemove(Keys.accessSecret, active?.accessSecret)
+            p.setOrRemove(Keys.publicUrl, active?.publicUrl)
             val composer = active?.composerCredential
-            if (composer != null) {
-                p[Keys.composerKey] = composer.key
-                p[Keys.composerUrl] = composer.url
-            } else {
-                p.remove(Keys.composerKey)
-                p.remove(Keys.composerUrl)
-            }
-            if (servers.inactive.isEmpty()) p.remove(Keys.inactiveServers)
-            else p[Keys.inactiveServers] = servers.encodeInactive()
+            p.setOrRemove(Keys.composerKey, composer?.key)
+            p.setOrRemove(Keys.composerUrl, composer?.url)
+            p.setOrRemove(Keys.inactiveServers, servers.takeIf { it.inactive.isNotEmpty() }?.encodeInactive())
         }
 
         fun readDesktopPreferences(p: Preferences) = DesktopPreferences(
@@ -291,9 +280,7 @@ class SettingsStore(private val context: Context) {
     }
 
     private suspend fun <T> set(key: Preferences.Key<T>, value: T?) {
-        context.dataStore.edit { prefs ->
-            if (value == null) prefs.remove(key) else prefs[key] = value
-        }
+        context.dataStore.edit { it.setOrRemove(key, value) }
     }
 
     suspend fun savePublicUrl(expectedToken: String, url: String) {
@@ -370,8 +357,7 @@ class SettingsStore(private val context: Context) {
             it[Keys.desktopCodec] = prefs.codec
             it[Keys.desktopFixedJpegQuality] = prefs.fixedJpegQuality
             it[Keys.desktopJpegQuality] = prefs.jpegQuality
-            if (prefs.pngCompression == null) it.remove(Keys.desktopPngCompression)
-            else it[Keys.desktopPngCompression] = prefs.pngCompression.wire
+            it.setOrRemove(Keys.desktopPngCompression, prefs.pngCompression?.wire)
             it[Keys.desktopTouchpad] = prefs.touchpad
             it[Keys.desktopPointerSpeed] = prefs.pointerSpeed
             it[Keys.desktopControl] = prefs.control

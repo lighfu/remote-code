@@ -30,8 +30,8 @@ android {
         minSdk = 29
         targetSdk = 36
         // 更新時はバージョン番号とビルド番号を両方上げる。
-        versionCode = 98
-        versionName = "0.18.39"
+        versionCode = 101
+        versionName = "0.18.42"
     }
 
     signingConfigs {

@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -112,6 +113,18 @@ func gitRoot(cwd string) (string, error) {
 	}
 	return filepath.EvalSymlinks(strings.TrimRight(out, "\r\n"))
 }
+
+func gitRequiredRoot(cwd, missing string) (string, error) {
+	root, err := gitRoot(cwd)
+	if err == nil && root == "" {
+		err = fileProblem(http.StatusNotFound, missing)
+	}
+	return root, err
+}
+
+const gitNoRepo = "This folder is not managed by Git."
+const gitNoChanges = "No modified files found. Please refresh and check again."
+
 func gitEmpty() M {
 	return M{"isRepo": false, "ahead": 0, "behind": 0, "files": []M{}, "changedFiles": 0, "additions": 0, "deletions": 0, "stagedFiles": 0, "unstagedFiles": 0, "untrackedFiles": 0, "conflictedFiles": 0, "lineStatsPartial": false, "remotes": []M{}, "at": time.Now().UnixMilli()}
 }
@@ -463,27 +476,20 @@ func gitDiff(cwd, path string, staged bool) (M, error) {
 	if err := gitPath(path); err != nil {
 		return nil, err
 	}
-	root, err := gitRoot(cwd)
+	root, err := gitRequiredRoot(cwd, gitNoChanges)
 	if err != nil {
 		return nil, err
-	}
-	if root == "" {
-		return nil, fileProblem(404, "No modified files found. Please refresh and check again.")
 	}
 	status, err := gitReadPorcelain(root)
 	if err != nil {
 		return nil, err
 	}
-	var file M
-	for _, v := range gitFiles(status) {
-		if S(v, "path") == path {
-			file = v
-			break
-		}
+	files := gitFiles(status)
+	index := slices.IndexFunc(files, func(file M) bool { return S(file, "path") == path })
+	if index < 0 {
+		return nil, fileProblem(http.StatusNotFound, gitNoChanges)
 	}
-	if file == nil {
-		return nil, fileProblem(404, "No modified files found. Please refresh and check again.")
-	}
+	file := files[index]
 	result := M{"path": path, "staged": staged, "text": "", "binary": false, "truncated": false}
 	var text string
 	if B(file, "untracked") && !staged {
@@ -539,12 +545,9 @@ func gitDiff(cwd, path string, staged bool) (M, error) {
 	return result, nil
 }
 func gitLog(cwd string) ([]M, error) {
-	root, err := gitRoot(cwd)
+	root, err := gitRequiredRoot(cwd, gitNoRepo)
 	if err != nil {
 		return nil, err
-	}
-	if root == "" {
-		return nil, fileProblem(404, "This folder is not managed by Git.")
 	}
 	status, err := gitStatus(root, false)
 	if err != nil {
@@ -568,13 +571,14 @@ func gitLog(cwd string) ([]M, error) {
 	return result, nil
 }
 func gitBranches(cwd string) ([]M, error) {
-	root, err := gitRoot(cwd)
+	root, err := gitRequiredRoot(cwd, gitNoRepo)
 	if err != nil {
 		return nil, err
 	}
-	if root == "" {
-		return nil, fileProblem(404, "This folder is not managed by Git.")
-	}
+	return gitBranchesAt(root)
+}
+
+func gitBranchesAt(root string) ([]M, error) {
 	text, err := gitRun(root, "", 12*time.Second, "for-each-ref", "--format=%(refname)%00%(HEAD)", "refs/heads", "refs/remotes")
 	if err != nil {
 		return nil, err
@@ -594,30 +598,32 @@ func gitBranches(cwd string) ([]M, error) {
 func gitMutation(cwd, action string, b M) (M, error) {
 	gitWrites.Lock()
 	defer gitWrites.Unlock()
-	root, err := gitRoot(cwd)
+	root, err := gitRequiredRoot(cwd, gitNoRepo)
 	if err != nil {
 		return nil, err
-	}
-	if root == "" {
-		return nil, fileProblem(404, "This folder is not managed by Git.")
 	}
 	defer gitSnapshots.invalidate(fileKey(root))
 	status, err := gitReadPorcelain(root)
 	if err != nil {
 		return nil, err
 	}
-	args := []string{}
-	input := ""
+	var args []string
+	var input, message string
 	timeout := 12 * time.Second
-	message := "Operation completed."
 	switch action {
 	case "stage", "unstage":
 		raw, ok := b["paths"].([]any)
 		if !ok || len(raw) == 0 || len(raw) > 5000 {
 			return nil, fileProblem(400, "Please select a file to operate on")
 		}
-		selected := []string{}
-		seen := map[string]bool{}
+		files := gitFiles(status)
+		originals := make(map[string]string, len(files))
+		// Preserve the first porcelain entry if a path is reported more than once.
+		for _, file := range slices.Backward(files) {
+			originals[S(file, "path")] = S(file, "originalPath")
+		}
+		selected := make([]string, 0, len(raw))
+		seen := make(map[string]bool, len(raw))
 		for _, value := range raw {
 			path, ok := value.(string)
 			if !ok {
@@ -626,34 +632,30 @@ func gitMutation(cwd, action string, b M) (M, error) {
 			if err = gitPath(path); err != nil {
 				return nil, err
 			}
-			var file M
-			for _, v := range gitFiles(status) {
-				if S(v, "path") == path {
-					file = v
-					break
-				}
-			}
-			if file == nil {
+			original, found := originals[path]
+			if !found {
 				return nil, fileProblem(409, "Selected modified file not found. Please refresh and check again.")
 			}
-			for _, p := range []string{path, S(file, "originalPath")} {
-				if p != "" && !seen[p] {
-					if err = gitPath(p); err != nil {
-						return nil, err
-					}
-					seen[p] = true
-					selected = append(selected, p)
+			for _, p := range []string{path, original} {
+				if p == "" || seen[p] {
+					continue
 				}
+				if err = gitPath(p); err != nil {
+					return nil, err
+				}
+				seen[p] = true
+				selected = append(selected, p)
 			}
 		}
 		input = strings.Join(selected, "\x00") + "\x00"
-		if action == "stage" {
+		message = "Unstaged selected file(s)."
+		switch {
+		case action == "stage":
 			args = []string{"add", "--all", "--pathspec-from-file=-", "--pathspec-file-nul"}
 			message = "Staged selected file(s)."
-		} else if S(status, "head") != "" {
+		case S(status, "head") != "":
 			args = []string{"restore", "--staged", "--source=HEAD", "--pathspec-from-file=-", "--pathspec-file-nul"}
-			message = "Unstaged selected file(s)."
-		} else {
+		default:
 			format, err := gitRun(root, "", timeout, "rev-parse", "--show-object-format")
 			if err != nil {
 				return nil, err
@@ -662,12 +664,12 @@ func gitMutation(cwd, action string, b M) (M, error) {
 			if strings.TrimSpace(format) == "sha256" {
 				zero = strings.Repeat("0", 64)
 			}
-			input = ""
+			var indexInfo strings.Builder
 			for _, p := range selected {
-				input += "0 " + zero + "\t" + p + "\x00"
+				indexInfo.WriteString("0 " + zero + "\t" + p + "\x00")
 			}
+			input = indexInfo.String()
 			args = []string{"update-index", "-z", "--index-info"}
-			message = "Unstaged selected file(s)."
 		}
 	case "commit":
 		messageText := strings.TrimSpace(S(b, "message"))
@@ -716,17 +718,11 @@ func gitMutation(cwd, action string, b M) (M, error) {
 			args = []string{"switch", "-c", name}
 			message = "Created branch."
 		} else {
-			branches, err := gitBranches(root)
+			branches, err := gitBranchesAt(root)
 			if err != nil {
 				return nil, err
 			}
-			found := false
-			for _, branch := range branches {
-				if S(branch, "name") == name && !B(branch, "remote") {
-					found = true
-				}
-			}
-			if !found {
+			if !slices.ContainsFunc(branches, func(branch M) bool { return S(branch, "name") == name && !B(branch, "remote") }) {
 				return nil, fileProblem(400, "Please select a local branch.")
 			}
 			args = []string{"switch", "--no-guess", name}

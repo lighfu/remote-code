@@ -255,9 +255,59 @@ func TestAgyBackgroundCommandsFollowLiveShells(t *testing.T) {
 	r.agyPromptActive.Store(true)
 	notify("disconnected", "execute", "", marker("disconnected"))
 	assertState(1, "idle")
-	p.rpcExit(M{"_exit": "connection closed"})
+	p.rpc = &providerWire{}
+	p.rpcExit(p.rpc, errors.New("connection closed"))
 	assertState(0, "idle")
 	assertTool("disconnected", "error")
+}
+
+func TestProviderReconnectDiscardsOnlyExitedRPC(t *testing.T) {
+	t.Setenv("AGY_BIN", filepath.Join(t.TempDir(), "missing.exe"))
+	store := providerTestStore(t)
+	p := NewProvider("antigravity", store, t.TempDir()).(*nativeProvider)
+	rec := store.Create(M{"provider": "antigravity", "externalId": "session", "live": true})
+	sid := S(rec.Info, "id")
+	old := &providerWire{done: make(chan struct{}), onMessage: func(M) {}}
+	p.rpc, p.sessions[sid], p.byExternal["session"] = old, &nativeSession{wire: old}, sid
+	failure := errors.New("connection closed")
+	old.finish(failure)
+	if _, err := p.ensureRPC(t.Context()); err == nil {
+		t.Fatal("expected a failed launch with a missing executable")
+	}
+	if p.rpc != nil || p.session(sid) != nil || p.providerSID("session") != "" || B(store.Get(sid).Info, "live") {
+		t.Fatal("exited connection left a live session registered")
+	}
+	replacement := &providerWire{done: make(chan struct{})}
+	runtime := &nativeSession{wire: replacement}
+	p.rpc, p.sessions[sid], p.byExternal["session"] = replacement, runtime, sid
+	p.rpcExit(old, failure)
+	if got, err := p.ensureRPC(t.Context()); err != nil || got != replacement || p.session(sid) != runtime {
+		t.Fatalf("old exit discarded the replacement: got %p, err %v", got, err)
+	}
+}
+
+func TestProviderRetriesSessionWhenStartupReturnsNoID(t *testing.T) {
+	store := providerTestStore(t)
+	p := NewProvider("codex", store, t.TempDir()).(*nativeProvider)
+	rec := store.Create(M{"provider": "codex"})
+	defer p.Close()
+	starts := 0
+	p.rpc = codexParityWire(func(method string, _ M) (M, error) {
+		if method != "thread/start" {
+			return nil, fmt.Errorf("unexpected method: %s", method)
+		}
+		starts++
+		if starts == 1 {
+			return M{}, nil
+		}
+		return M{"thread": M{"id": "retry", "status": M{"type": "idle"}}}, nil
+	})
+	if _, err := p.ensure(t.Context(), rec); err == nil {
+		t.Fatal("startup succeeded without a session ID")
+	}
+	if session, err := p.ensure(t.Context(), rec); err != nil || session.External() != "retry" || starts != 2 {
+		t.Fatalf("retry did not start a new session: starts %d, err %v", starts, err)
+	}
 }
 
 func TestBackgroundCommandCountIsNotPersisted(t *testing.T) {

@@ -5,47 +5,32 @@ import dev.remotecode.R
 import dev.remotecode.i18n.appString
 import androidx.compose.ui.res.stringResource
 
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
-import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -53,13 +38,9 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.remotecode.RemoteCodeApp
-import dev.remotecode.data.AgentSkill
-import dev.remotecode.data.McpServerInfo
 import dev.remotecode.data.SettingField
 import dev.remotecode.data.SettingFile
 import dev.remotecode.ui.common.hapticArea
@@ -79,8 +60,8 @@ fun AgentManageScreen(provider: String, onBack: () -> Unit) {
     ) { tab, reload, act, ask ->
         when (tab) {
             0 -> SettingsTab(provider, reload, act)
-            1 -> AgentMcpTab(provider, reload, act, ask)
-            2 -> AgentSkillsTab(provider, reload, act, ask)
+            1 -> McpTab(provider, reload, act, ask)
+            2 -> SkillsTab(provider, reload, act, ask)
             else -> AgentPluginsTab(provider, reload, act, ask)
         }
     }
@@ -176,154 +157,23 @@ private fun SettingDialog(f: SettingField, onDismiss: () -> Unit, onSet: (String
 @Composable
 private fun FileSheet(provider: String, f: SettingFile, onDismiss: () -> Unit, onSave: (String) -> Unit) {
     val api = RemoteCodeApp.instance.repository.api
-    var loaded by remember { mutableStateOf<dev.remotecode.data.SettingFileText?>(null) }
-    var text by remember { mutableStateOf("") }
-    var editing by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(f.id) { runCatching { api.agentFileRead(provider, f.id) }.onSuccess { loaded = it; text = it.text }.onFailure { error = it.message } }
-    ModalBottomSheet(modifier = hapticArea(), onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
-        Column(Modifier.padding(horizontal = 20.dp).padding(bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text(f.label, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+    FileEditorSheet(
+        key = provider to f.id,
+        name = f.label,
+        subtitle = {
             Text(f.path, style = MaterialTheme.typography.labelSmall.copy(fontFamily = Mono), color = MaterialTheme.colorScheme.onSurfaceVariant)
-            val l = loaded
-            when {
-                l == null && error == null -> LoadingIndicator()
-                error != null -> Text(error!!, color = MaterialTheme.colorScheme.error)
-                editing -> OutlinedTextField(text, { text = it }, textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = Mono), modifier = Modifier.fillMaxWidth().heightIn(min = 240.dp, max = 460.dp))
-                else -> Surface(color = MaterialTheme.colorScheme.surfaceContainerHigh, shape = RoundedCornerShape(12.dp)) {
-                    SelectionContainer {
-                        Text(text.ifEmpty { appString(R.string.screen_agent_manage_019) }, style = MaterialTheme.typography.bodySmall.copy(fontFamily = Mono), modifier = Modifier.padding(12.dp).fillMaxWidth().heightIn(max = 460.dp).verticalScroll(rememberScrollState()))
-                    }
-                }
-            }
-            if (l != null) {
-                if (l.masked) {
-                    Hint(appString(R.string.screen_agent_manage_020))
-                } else {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        if (editing) {
-                            Button(onClick = { onSave(text) }, modifier = Modifier.weight(1f)) { Text(stringResource(R.string.screen_agent_manage_017)) }
-                            OutlinedButton(onClick = { editing = false; text = l.text }) { Text(stringResource(R.string.screen_agent_manage_008)) }
-                        } else {
-                            Button(onClick = { editing = true }, modifier = Modifier.weight(1f)) { Text(if (l.text.isEmpty()) appString(R.string.screen_agent_manage_021) else appString(R.string.screen_agent_manage_022)) }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-
-@Composable
-private fun AgentMcpTab(provider: String, reload: Int, act: (suspend () -> String) -> Unit, ask: (Confirm) -> Unit) {
-    val api = RemoteCodeApp.instance.repository.api
-    val haptics = rememberHaptics()
-    var detailOf by remember { mutableStateOf<McpServerInfo?>(null) }
-    var adding by remember { mutableStateOf(false) }
-    Box(Modifier.fillMaxSize()) {
-        Loaded(reload, load = { api.agentMcpList(provider) }) { list ->
-            LazyColumn(contentPadding = PaddingValues(16.dp, 12.dp, 16.dp, 96.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (list.isEmpty()) item { Hint(appString(R.string.screen_agent_manage_023)) }
-                items(list, key = { it.name }) { s ->
-                    ItemCard(onClick = { detailOf = s }) {
-                        Row(Modifier.padding(start = 14.dp, end = 8.dp, top = 10.dp, bottom = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-                            val dot = if (s.ok) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline
-                            Box(Modifier.size(10.dp).clip(CircleShape).background(dot))
-                            Spacer(Modifier.size(12.dp))
-                            Column(Modifier.weight(1f)) {
-                                Text(s.name, style = MaterialTheme.typography.titleSmall)
-                                Text(s.target, style = MaterialTheme.typography.bodySmall.copy(fontFamily = Mono), color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                            }
-                            Switch(checked = s.ok, onCheckedChange = { on ->
-                                haptics.toggle(on)
-                                act { api.agentMcpEnable(provider, s.name, on); if (on) appString(R.string.screen_agent_manage_024, s.name) else appString(R.string.screen_agent_manage_025, s.name) }
-                            })
-                        }
-                    }
-                }
-            }
-        }
-        ExtendedFloatingActionButton(
-            onClick = { adding = true },
-            icon = { Icon(Icons.Rounded.Add, null) },
-            text = { Text(stringResource(R.string.screen_agent_manage_026)) },
-            modifier = Modifier.align(Alignment.BottomEnd).padding(16.dp),
-        )
-    }
-    detailOf?.let { s ->
-        McpDetailSheet(s.name, load = { api.agentMcpGet(provider, s.name) }, hint = R.string.screen_agent_manage_034, onDismiss = { detailOf = null }) {
-            detailOf = null
-            ask(Confirm(appString(R.string.screen_agent_manage_027, s.name), appString(R.string.screen_agent_manage_028), appString(R.string.screen_agent_manage_029)) { api.agentMcpRemove(provider, s.name); appString(R.string.screen_agent_manage_030, s.name) })
-        }
-    }
-    if (adding) McpAddDialog(
-        onDismiss = { adding = false },
-        scopeHint = if (provider == "codex") appString(R.string.screen_agent_manage_031) else appString(R.string.screen_agent_manage_032),
-        sse = false,
-    ) { body ->
-        adding = false
-        act { api.agentMcpAdd(provider, body); appString(R.string.screen_agent_manage_033) }
-    }
-}
-
-@Composable
-private fun AgentSkillsTab(provider: String, reload: Int, act: (suspend () -> String) -> Unit, ask: (Confirm) -> Unit) {
-    val api = RemoteCodeApp.instance.repository.api
-    val haptics = rememberHaptics()
-    var open by remember { mutableStateOf<AgentSkill?>(null) }
-    var creating by remember { mutableStateOf(false) }
-    val where = if (provider == "codex") appString(R.string.screen_agent_manage_035) else appString(R.string.screen_agent_manage_036)
-    Box(Modifier.fillMaxSize()) {
-        Loaded(reload, load = { api.agentSkills(provider) }) { list ->
-            LazyColumn(contentPadding = PaddingValues(16.dp, 12.dp, 16.dp, 96.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                items(list, key = { it.path }) { s ->
-                    ItemCard(onClick = { open = s }) {
-                        Row(Modifier.padding(start = 14.dp, end = 8.dp, top = 12.dp, bottom = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Text(s.name, style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f, fill = false))
-                                    Spacer(Modifier.size(8.dp))
-                                    Text(s.source, style = MaterialTheme.typography.labelSmall, color = if (s.editable) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
-                                }
-                                if (s.description.isNotBlank()) Text(s.description, style = MaterialTheme.typography.bodySmall, maxLines = 3, overflow = TextOverflow.Ellipsis)
-                            }
-                            if (s.enabled != null) {
-                                Switch(checked = s.enabled, onCheckedChange = { on ->
-                                    haptics.toggle(on)
-                                    act { api.agentSkillEnable(provider, s.path, on); if (on) appString(R.string.screen_agent_manage_024, s.name) else appString(R.string.screen_agent_manage_025, s.name) }
-                                })
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        ExtendedFloatingActionButton(
-            onClick = { creating = true },
-            icon = { Icon(Icons.Rounded.Add, null) },
-            text = { Text(stringResource(R.string.screen_agent_manage_037)) },
-            modifier = Modifier.align(Alignment.BottomEnd).padding(16.dp),
-        )
-    }
-    open?.let { s ->
-        SkillEditorSheet(
-            s.name, s.source, s.path,
-            load = { api.agentSkillRead(provider, s.path) },
-            onDismiss = { open = null },
-            onSave = { text -> open = null; act { api.agentSkillWrite(provider, s.path, text); appString(R.string.screen_agent_manage_038) } },
-            cancelLabel = R.string.screen_agent_manage_008,
-            editLabel = R.string.screen_agent_manage_022,
-            readOnlyHint = R.string.screen_agent_manage_043,
-        ) {
-            open = null
-            ask(Confirm(appString(R.string.screen_agent_manage_027, s.name), appString(R.string.screen_agent_manage_039), appString(R.string.screen_agent_manage_029)) { api.agentSkillDelete(provider, s.path); appString(R.string.screen_agent_manage_040) })
-        }
-    }
-    if (creating) SkillCreateDialog(onDismiss = { creating = false }, where = where) { name, desc, body ->
-        creating = false
-        act { api.agentSkillCreate(provider, name, desc, body); appString(R.string.screen_agent_manage_041, name) }
-    }
+        },
+        load = { api.agentFileRead(provider, f.id).let { FileEditorText(it.text, !it.masked) } },
+        onDismiss = onDismiss,
+        onSave = onSave,
+        saveLabel = R.string.screen_agent_manage_017,
+        cancelLabel = R.string.screen_agent_manage_008,
+        editLabel = R.string.screen_agent_manage_022,
+        readOnlyHint = R.string.screen_agent_manage_020,
+        emptyLabel = R.string.screen_agent_manage_019,
+        createLabel = R.string.screen_agent_manage_021,
+        expandPreview = true,
+    )
 }
 
 @Composable

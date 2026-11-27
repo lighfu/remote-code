@@ -17,7 +17,6 @@ import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
@@ -36,6 +35,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.IOException
+import java.util.concurrent.TimeUnit
 
 class ApiException(message: String, val code: Int = 0) : Exception(message)
 
@@ -68,42 +68,33 @@ class Api(private val client: OkHttpClient, private val strings: AppStringResolv
     private fun base(): ServerConfig = server ?: throw ApiException(localString(R.string.core_server_not_configured))
 
     /** 時間のかかる管理操作用。 */
-    private val slowClient: OkHttpClient by lazy { client.newBuilder().readTimeout(6, java.util.concurrent.TimeUnit.MINUTES).build() }
+    private val slowClient: OkHttpClient by lazy { client.newBuilder().readTimeout(6, TimeUnit.MINUTES).build() }
     /** 接続先を固定し、リダイレクトと自動再送を行わない。 */
     private val directClient: OkHttpClient by lazy {
         client.newBuilder().retryOnConnectionFailure(false).followRedirects(false).followSslRedirects(false).build()
     }
     private val projectActionClient: OkHttpClient by lazy {
-        directClient.newBuilder().readTimeout(6, java.util.concurrent.TimeUnit.MINUTES).callTimeout(6, java.util.concurrent.TimeUnit.MINUTES).build()
+        directClient.newBuilder().readTimeout(6, TimeUnit.MINUTES).callTimeout(6, TimeUnit.MINUTES).build()
     }
     private val fileUploadClient: OkHttpClient by lazy {
-        client.newBuilder().retryOnConnectionFailure(false).followRedirects(false).followSslRedirects(false)
-            .writeTimeout(2, java.util.concurrent.TimeUnit.MINUTES).readTimeout(2, java.util.concurrent.TimeUnit.MINUTES)
-            .callTimeout(5, java.util.concurrent.TimeUnit.MINUTES).build()
+        directClient.newBuilder()
+            .writeTimeout(2, TimeUnit.MINUTES).readTimeout(2, TimeUnit.MINUTES)
+            .callTimeout(5, TimeUnit.MINUTES).build()
     }
     private val attachmentUpload by lazy { AttachmentUpload(fileUploadClient, strings) { server } }
 
     private suspend fun <T> callAs(
-        method: String, path: String, body: JsonElement? = null, cfg: ServerConfig = base(), privatePayload: Boolean = false,
-        composerKey: String? = null, decode: (String) -> T,
+        method: String, path: String, body: JsonElement? = null, cfg: ServerConfig = base(),
+        privatePayload: Boolean = false, composerKey: String? = null, activeClient: OkHttpClient = client,
+        decode: (String) -> T,
     ): T {
         val started = System.nanoTime()
         val trace = HttpTrace()
         fun elapsed() = (System.nanoTime() - started) / 1_000_000
         return withContext(Dispatchers.IO) {
             trace.dispatched()
-            val activeClient = when {
-                method == "POST" && path.startsWith("/api/dependencies/") && path.endsWith("/install") -> directClient
-                method == "POST" && path.endsWith("/project/action") -> projectActionClient
-                method == "POST" && path.startsWith("/api/sessions/") && (path.contains("/git/") || path.contains("/project/")) -> directClient
-                method == "POST" && path.endsWith("/messages") && body is JsonObject && (body["files"] as? JsonArray)?.isNotEmpty() == true -> fileUploadClient
-                method == "POST" && path.endsWith("/messages") && privatePayload -> directClient
-                path.startsWith("/api/claude/") -> slowClient
-                else -> client
-            }
             val sent = body?.toString()
-            // ソースや設定値をログへ残さない。
-            val logBodies = !privatePayload && !(path.startsWith("/api/sessions/") && path.substringBefore('?').endsWith("/project/file"))
+            val logBodies = !privatePayload
             val loggedRequest = if (logBodies) sent else null
             val rb = sent?.toRequestBody(jsonType)
             val req = Request.Builder()
@@ -116,8 +107,9 @@ class Api(private val client: OkHttpClient, private val strings: AppStringResolv
             val res = try {
                 activeClient.newCall(req).execute()
             } catch (e: IOException) {
-                NetLog.api(method, path, null, elapsed(), null, localString(R.string.core_pc_connection_error, e.message ?: e.javaClass.simpleName), request = loggedRequest)
-                throw ApiException(localString(R.string.core_pc_connection_error, e.message ?: e.javaClass.simpleName))
+                val message = localString(R.string.core_pc_connection_error, e.message ?: e.javaClass.simpleName)
+                NetLog.api(method, path, null, elapsed(), null, message, request = loggedRequest)
+                throw ApiException(message)
             }
             val headersMs = elapsed()
             res.use {
@@ -152,18 +144,26 @@ class Api(private val client: OkHttpClient, private val strings: AppStringResolv
     }
 
     private suspend fun call(
-        method: String, path: String, body: JsonElement? = null, cfg: ServerConfig = base(), privatePayload: Boolean = false,
-        composerKey: String? = null,
-    ): JsonElement = callAs(method, path, body, cfg, privatePayload, composerKey) {
-        runCatching { AppJson.parseToJsonElement(it) }.getOrElse { JsonObject(emptyMap()) }
+        method: String, path: String, body: JsonElement? = null, cfg: ServerConfig = base(),
+        privatePayload: Boolean = false, composerKey: String? = null, activeClient: OkHttpClient = client,
+    ): JsonElement = callAs(method, path, body, cfg, privatePayload, composerKey, activeClient, ::parseResponse)
+
+    private fun parseResponse(text: String): JsonElement =
+        runCatching { AppJson.parseToJsonElement(text) }.getOrElse { JsonObject(emptyMap()) }
+
+    private suspend fun <T> call(
+        serializer: KSerializer<T>, method: String, path: String, body: JsonObject? = null,
+        cfg: ServerConfig = base(), activeClient: OkHttpClient = client,
+    ): T = callAs(method, path, body, cfg, activeClient = activeClient) {
+        AppJson.decodeFromJsonElement(serializer, parseResponse(it))
     }
 
-    /** 中間の JsonElement を作らず復元する。 */
-    private suspend fun <T> get(path: String, s: KSerializer<T>): T = callAs("GET", path) { AppJson.decodeFromString(s, it) }
+    private suspend fun <T> get(path: String, serializer: KSerializer<T>, activeClient: OkHttpClient = client): T =
+        callAs("GET", path, activeClient = activeClient) { AppJson.decodeFromString(serializer, it) }
 
     suspend fun check(cfg: ServerConfig): Meta {
         withContext(Dispatchers.IO) { cfg.url.trimEnd('/').toHttpUrl() }
-        return AppJson.decodeFromJsonElement(Meta.serializer(), call("GET", "/api/meta", cfg = cfg))
+        return call(Meta.serializer(), "GET", "/api/meta", cfg = cfg)
     }
 
     suspend fun meta(): Meta = get("/api/meta", Meta.serializer())
@@ -181,10 +181,12 @@ class Api(private val client: OkHttpClient, private val strings: AppStringResolv
     private suspend fun <T> callOnServer(
         path: String, serializer: KSerializer<T>, expectedServer: ServerConfig?, resolve: (ServerConfig?) -> ServerConfig,
         method: String = "GET", body: JsonObject? = null, privatePayload: Boolean = false,
+        activeClient: OkHttpClient = client,
     ): T {
         val target = resolve(expectedServer)
-        return callAs(method, path, body, cfg = target, privatePayload = privatePayload) { AppJson.decodeFromString(serializer, it) }
-            .also { resolve(target) }
+        return callAs(method, path, body, target, privatePayload, activeClient = activeClient) {
+            AppJson.decodeFromString(serializer, it)
+        }.also { resolve(target) }
     }
 
     private fun dependencyTarget(expectedServer: ServerConfig?) = checkedTarget(expectedServer, R.string.server_dependencies_changed)
@@ -195,7 +197,7 @@ class Api(private val client: OkHttpClient, private val strings: AppStringResolv
     suspend fun installDependency(dependency: String, expectedServer: ServerConfig? = null): ServerDependencies {
         if (dependency !in serverDependencyTargets) throw ApiException(localString(R.string.server_dependencies_unknown), 400)
         return callOnServer("/api/dependencies/$dependency/install", ServerDependencies.serializer(), expectedServer,
-            ::dependencyTarget, method = "POST", body = buildJsonObject {})
+            ::dependencyTarget, method = "POST", activeClient = directClient)
     }
 
     suspend fun sessions(): List<SessionInfo> = get("/api/sessions", ListSerializer(SessionInfo.serializer()))
@@ -220,14 +222,15 @@ class Api(private val client: OkHttpClient, private val strings: AppStringResolv
 
     private fun projectTarget(expectedServer: ServerConfig?) = checkedTarget(expectedServer, R.string.core_project_server_changed)
 
-    private suspend fun <T> projectGet(path: String, serializer: KSerializer<T>, expectedServer: ServerConfig?): T =
-        callOnServer(path, serializer, expectedServer, ::projectTarget)
+    private suspend fun <T> projectGet(
+        path: String, serializer: KSerializer<T>, expectedServer: ServerConfig?, privatePayload: Boolean = false,
+    ): T = callOnServer(path, serializer, expectedServer, ::projectTarget, privatePayload = privatePayload)
 
     suspend fun projectFiles(sessionId: String, path: String = "", expectedServer: ServerConfig? = null, query: String = ""): ProjectDirectory =
         projectGet("/api/sessions/$sessionId/project/files?path=" + java.net.URLEncoder.encode(path, "UTF-8") + "&query=" + java.net.URLEncoder.encode(query, "UTF-8"), ProjectDirectory.serializer(), expectedServer)
 
     suspend fun projectFile(sessionId: String, path: String, expectedServer: ServerConfig? = null): ProjectDocument =
-        projectGet("/api/sessions/$sessionId/project/file?path=" + java.net.URLEncoder.encode(path, "UTF-8"), ProjectDocument.serializer(), expectedServer)
+        projectGet("/api/sessions/$sessionId/project/file?path=" + java.net.URLEncoder.encode(path, "UTF-8"), ProjectDocument.serializer(), expectedServer, privatePayload = true)
 
     suspend fun saveProjectFile(sessionId: String, document: ProjectDocument, text: String, expectedServer: ServerConfig? = null): ProjectDocument {
         val target = projectTarget(expectedServer)
@@ -236,7 +239,7 @@ class Api(private val client: OkHttpClient, private val strings: AppStringResolv
             put("path", document.path)
             put("text", text)
             put("revision", document.revision)
-        }, cfg = target) { AppJson.decodeFromString(ProjectDocument.serializer(), it) }
+        }, cfg = target, privatePayload = true, activeClient = directClient) { AppJson.decodeFromString(ProjectDocument.serializer(), it) }
     }
 
     suspend fun createProjectEntry(sessionId: String, root: String, path: String, kind: String, expectedServer: ServerConfig? = null): ProjectCreateResult {
@@ -245,7 +248,7 @@ class Api(private val client: OkHttpClient, private val strings: AppStringResolv
             put("root", root)
             put("path", path)
             put("kind", kind)
-        }, cfg = target) { AppJson.decodeFromString(ProjectCreateResult.serializer(), it) }
+        }, cfg = target, activeClient = directClient) { AppJson.decodeFromString(ProjectCreateResult.serializer(), it) }
     }
 
     suspend fun projectEntry(sessionId: String, path: String, expectedServer: ServerConfig? = null): ProjectEntryInfo =
@@ -260,7 +263,7 @@ class Api(private val client: OkHttpClient, private val strings: AppStringResolv
             put("action", action)
             if (destination != null) put("destination", destination)
             if (action == "delete") put("confirm", true)
-        }, cfg = target) { AppJson.decodeFromString(ProjectActionResult.serializer(), it) }
+        }, cfg = target, activeClient = projectActionClient) { AppJson.decodeFromString(ProjectActionResult.serializer(), it) }
     }
 
     suspend fun gitStatus(id: String, force: Boolean = false): GitStatus =
@@ -290,7 +293,7 @@ class Api(private val client: OkHttpClient, private val strings: AppStringResolv
                 put("setUpstream", setUpstream)
             }
         }
-        return AppJson.decodeFromJsonElement(GitActionResult.serializer(), call("POST", "/api/sessions/$id/git/$action", body))
+        return call(GitActionResult.serializer(), "POST", "/api/sessions/$id/git/$action", body, activeClient = directClient)
     }
 
     suspend fun createSession(
@@ -315,7 +318,7 @@ class Api(private val client: OkHttpClient, private val strings: AppStringResolv
             put("text", text)
             put("images", AppJson.encodeToJsonElement(images))
         }
-        return AppJson.decodeFromJsonElement(SessionInfo.serializer(), call("POST", "/api/sessions", body))
+        return call(SessionInfo.serializer(), "POST", "/api/sessions", body)
     }
 
     /** now: 実行中の作業を中断して送る。 */
@@ -338,13 +341,19 @@ class Api(private val client: OkHttpClient, private val strings: AppStringResolv
             }
             target.composerKeyForSend() ?: throw ApiException(localString(R.string.chat_claude_composer_pair_again))
         } else null
+        val privatePayload = quotedCode || composerKey != null
+        val sendClient = when {
+            files.isNotEmpty() -> fileUploadClient
+            privatePayload -> directClient
+            else -> client
+        }
         val result = call("POST", "/api/sessions/$id/messages", buildJsonObject {
             put("text", text)
             put("images", AppJson.encodeToJsonElement(images))
             if (now) put("now", true)
             if (files.isNotEmpty()) put("files", AppJson.encodeToJsonElement(files))
             if (clientMessageId != null) put("clientMessageId", clientMessageId)
-        }, cfg = target, privatePayload = quotedCode || composerKey != null, composerKey = composerKey)
+        }, cfg = target, privatePayload = privatePayload, composerKey = composerKey, activeClient = sendClient)
         if (composerKey == null) return false
         val response = result as? JsonObject
         val accepted = (response?.get("ok") as? JsonPrimitive)?.booleanOrNull == true
@@ -383,14 +392,14 @@ class Api(private val client: OkHttpClient, private val strings: AppStringResolv
     }
 
     suspend fun setUltra(id: String, on: Boolean): SessionInfo =
-        AppJson.decodeFromJsonElement(SessionInfo.serializer(), call("PATCH", "/api/sessions/$id", buildJsonObject { put("ultra", on) }))
+        call(SessionInfo.serializer(), "PATCH", "/api/sessions/$id", buildJsonObject { put("ultra", on) })
 
     /** 会話に残らない /btw の問答。 */
     suspend fun btwList(id: String): List<BtwItem> = get("/api/sessions/$id/btw", ListSerializer(BtwItem.serializer()))
 
     /** pending を返し、回答は WebSocket で受け取る。 */
     suspend fun btwAsk(id: String, question: String): BtwItem =
-        AppJson.decodeFromJsonElement(BtwItem.serializer(), call("POST", "/api/sessions/$id/btw", buildJsonObject { put("question", question) }))
+        call(BtwItem.serializer(), "POST", "/api/sessions/$id/btw", buildJsonObject { put("question", question) })
 
     /** itemId が null なら全件削除。 */
     suspend fun btwRemove(id: String, itemId: String? = null) {
@@ -398,10 +407,10 @@ class Api(private val client: OkHttpClient, private val strings: AppStringResolv
     }
 
     suspend fun rewind(id: String, entryId: String, files: Boolean): RewindResult =
-        AppJson.decodeFromJsonElement(RewindResult.serializer(), call("POST", "/api/sessions/$id/rewind", buildJsonObject {
+        call(RewindResult.serializer(), "POST", "/api/sessions/$id/rewind", buildJsonObject {
             put("entryId", entryId)
             put("files", files)
-        }))
+        })
 
     suspend fun interrupt(id: String) {
         call("POST", "/api/sessions/$id/interrupt")
@@ -439,11 +448,11 @@ class Api(private val client: OkHttpClient, private val strings: AppStringResolv
             if (archived != null) put("archived", archived)
             if (fastMode != null) put("fastMode", fastMode)
         }
-        return AppJson.decodeFromJsonElement(SessionInfo.serializer(), call("PATCH", "/api/sessions/$id", body, cfg = checkedTarget(expectedServer, R.string.core_server_changed)))
+        return call(SessionInfo.serializer(), "PATCH", "/api/sessions/$id", body, cfg = checkedTarget(expectedServer, R.string.core_server_changed))
     }
 
     suspend fun setThinking(id: String, thinking: String): SessionInfo =
-        AppJson.decodeFromJsonElement(SessionInfo.serializer(), call("PATCH", "/api/sessions/$id", buildJsonObject { put("thinking", thinking) }))
+        call(SessionInfo.serializer(), "PATCH", "/api/sessions/$id", buildJsonObject { put("thinking", thinking) })
 
     /** null は PC の設定に従う。 */
     suspend fun setModel(id: String, model: String?, effort: String?, fastMode: Boolean? = null): SessionInfo {
@@ -452,7 +461,7 @@ class Api(private val client: OkHttpClient, private val strings: AppStringResolv
             put("effort", effort?.let { kotlinx.serialization.json.JsonPrimitive(it) } ?: kotlinx.serialization.json.JsonNull)
             if (fastMode != null) put("fastMode", fastMode)
         }
-        return AppJson.decodeFromJsonElement(SessionInfo.serializer(), call("PATCH", "/api/sessions/$id", body))
+        return call(SessionInfo.serializer(), "PATCH", "/api/sessions/$id", body)
     }
 
     suspend fun models(provider: String, expectedServer: ServerConfig? = null): List<ModelOption> =
@@ -559,45 +568,29 @@ class Api(private val client: OkHttpClient, private val strings: AppStringResolv
 
     private fun msg(e: JsonElement): String = (e as? JsonObject)?.str("message") ?: localString(R.string.core_done)
 
-    suspend fun mcpList(): List<McpServerInfo> = get("/api/claude/mcp", ListSerializer(McpServerInfo.serializer()))
-
-    suspend fun mcpGet(name: String): McpDetail =
-        AppJson.decodeFromJsonElement(McpDetail.serializer(), call("POST", "/api/claude/mcp/get", buildJsonObject { put("name", name) }))
-
-    suspend fun mcpAdd(body: JsonObject) {
-        call("POST", "/api/claude/mcp/add", body)
-    }
-
-    suspend fun mcpRemove(name: String, scope: String?) {
-        call("POST", "/api/claude/mcp/remove", buildJsonObject {
-            put("name", name)
-            if (scope != null) put("scope", scope)
-        })
-    }
-
-    suspend fun plugins(): PluginsOverview = get("/api/claude/plugins", PluginsOverview.serializer())
+    suspend fun plugins(): PluginsOverview = get("/api/claude/plugins", PluginsOverview.serializer(), slowClient)
 
     suspend fun pluginSearch(q: String): List<PluginHit> =
-        get("/api/claude/plugins/search?q=" + java.net.URLEncoder.encode(q, "UTF-8"), ListSerializer(PluginHit.serializer()))
+        get("/api/claude/plugins/search?q=" + java.net.URLEncoder.encode(q, "UTF-8"), ListSerializer(PluginHit.serializer()), slowClient)
 
     suspend fun pluginInstall(id: String, acceptCommand: String? = null): InstallResult =
-        AppJson.decodeFromJsonElement(InstallResult.serializer(), call("POST", "/api/claude/plugins/install", buildJsonObject {
+        call(InstallResult.serializer(), "POST", "/api/claude/plugins/install", buildJsonObject {
             put("id", id)
             if (acceptCommand != null) put("acceptCommand", acceptCommand)
-        }))
+        }, activeClient = slowClient)
 
     suspend fun pluginAction(id: String, action: String, scope: String? = null): String = msg(call("POST", "/api/claude/plugins/action", buildJsonObject {
         put("id", id)
         put("action", action)
         if (scope != null) put("scope", scope)
-    }))
+    }, activeClient = slowClient))
 
-    suspend fun marketplaceAdd(source: String): String = msg(call("POST", "/api/claude/marketplaces/add", buildJsonObject { put("source", source) }))
+    suspend fun marketplaceAdd(source: String): String = msg(call("POST", "/api/claude/marketplaces/add", buildJsonObject { put("source", source) }, activeClient = slowClient))
 
     suspend fun marketplaceAction(name: String, action: String): String = msg(call("POST", "/api/claude/marketplaces/action", buildJsonObject {
         put("name", name)
         put("action", action)
-    }))
+    }, activeClient = slowClient))
 
     private fun mg(p: String, path: String) = "/api/manage/$p$path"
 
@@ -608,44 +601,64 @@ class Api(private val client: OkHttpClient, private val strings: AppStringResolv
     }
 
     suspend fun agentFileRead(p: String, id: String): SettingFileText =
-        AppJson.decodeFromJsonElement(SettingFileText.serializer(), call("POST", mg(p, "/file/read"), buildJsonObject { put("id", id) }))
+        call(SettingFileText.serializer(), "POST", mg(p, "/file/read"), buildJsonObject { put("id", id) })
 
     suspend fun agentFileWrite(p: String, id: String, text: String) {
         call("POST", mg(p, "/file/write"), buildJsonObject { put("id", id); put("text", text) })
     }
 
-    suspend fun agentMcpList(p: String): List<McpServerInfo> = get(mg(p, "/mcp"), ListSerializer(McpServerInfo.serializer()))
+    suspend fun mcpList(provider: String): List<McpServerInfo> =
+        get(managementRoute(provider, "/mcp"), ListSerializer(McpServerInfo.serializer()), managementClient(provider))
 
-    suspend fun agentMcpGet(p: String, name: String): McpDetail =
-        AppJson.decodeFromJsonElement(McpDetail.serializer(), call("POST", mg(p, "/mcp/get"), buildJsonObject { put("name", name) }))
+    suspend fun mcpGet(provider: String, name: String): McpDetail =
+        call(McpDetail.serializer(), "POST", managementRoute(provider, "/mcp/get"), buildJsonObject { put("name", name) },
+            activeClient = managementClient(provider))
 
-    suspend fun agentMcpAdd(p: String, body: JsonObject) {
-        call("POST", mg(p, "/mcp/add"), body)
+    suspend fun mcpAdd(provider: String, body: JsonObject) {
+        call("POST", managementRoute(provider, "/mcp/add"), body, activeClient = managementClient(provider))
     }
 
-    suspend fun agentMcpRemove(p: String, name: String) {
-        call("POST", mg(p, "/mcp/remove"), buildJsonObject { put("name", name) })
+    suspend fun mcpRemove(provider: String, name: String, scope: String? = null) {
+        call("POST", managementRoute(provider, "/mcp/remove"), buildJsonObject {
+            put("name", name)
+            if (provider == Providers.CLAUDE && scope != null) put("scope", scope)
+        }, activeClient = managementClient(provider))
     }
 
     suspend fun agentMcpEnable(p: String, name: String, on: Boolean) {
         call("POST", mg(p, "/mcp/enable"), buildJsonObject { put("name", name); put("enabled", on) })
     }
 
-    suspend fun agentSkills(p: String): List<AgentSkill> = get(mg(p, "/skills"), ListSerializer(AgentSkill.serializer()))
+    private fun managementRoute(provider: String, path: String) =
+        if (provider == Providers.CLAUDE) "/api/claude$path" else mg(provider, path)
 
-    suspend fun agentSkillRead(p: String, path: String): SkillText =
-        AppJson.decodeFromJsonElement(SkillText.serializer(), call("POST", mg(p, "/skills/read"), buildJsonObject { put("path", path) }))
+    private fun managementClient(provider: String) = if (provider == Providers.CLAUDE) slowClient else client
 
-    suspend fun agentSkillCreate(p: String, name: String, description: String, body: String) {
-        call("POST", mg(p, "/skills/create"), buildJsonObject { put("name", name); put("description", description); put("body", body) })
+    suspend fun skills(provider: String): List<AgentSkill> =
+        get(managementRoute(provider, "/skills"), ListSerializer(AgentSkill.serializer()), managementClient(provider))
+
+    suspend fun skillRead(provider: String, path: String): SkillText =
+        call(SkillText.serializer(), "POST", managementRoute(provider, "/skills/read"), buildJsonObject { put("path", path) },
+            activeClient = managementClient(provider))
+
+    suspend fun skillCreate(provider: String, name: String, description: String, body: String) {
+        call("POST", managementRoute(provider, "/skills/create"), buildJsonObject {
+            put("name", name)
+            put("description", description)
+            put("body", body)
+        }, activeClient = managementClient(provider))
     }
 
-    suspend fun agentSkillWrite(p: String, path: String, text: String) {
-        call("POST", mg(p, "/skills/write"), buildJsonObject { put("path", path); put("text", text) })
+    suspend fun skillWrite(provider: String, path: String, text: String) {
+        call("POST", managementRoute(provider, "/skills/write"), buildJsonObject {
+            put("path", path)
+            put("text", text)
+        }, activeClient = managementClient(provider))
     }
 
-    suspend fun agentSkillDelete(p: String, path: String) {
-        call("POST", mg(p, "/skills/delete"), buildJsonObject { put("path", path) })
+    suspend fun skillDelete(provider: String, path: String) {
+        call("POST", managementRoute(provider, "/skills/delete"), buildJsonObject { put("path", path) },
+            activeClient = managementClient(provider))
     }
 
     suspend fun agentSkillEnable(p: String, path: String, on: Boolean) {
@@ -656,30 +669,6 @@ class Api(private val client: OkHttpClient, private val strings: AppStringResolv
 
     suspend fun agentPluginAction(p: String, id: String, action: String): String =
         msg(call("POST", mg(p, "/plugins/action"), buildJsonObject { put("id", id); put("action", action) }))
-
-    suspend fun skills(): List<SkillInfo> = get("/api/claude/skills", ListSerializer(SkillInfo.serializer()))
-
-    suspend fun skillRead(path: String): SkillText =
-        AppJson.decodeFromJsonElement(SkillText.serializer(), call("POST", "/api/claude/skills/read", buildJsonObject { put("path", path) }))
-
-    suspend fun skillCreate(name: String, description: String, body: String) {
-        call("POST", "/api/claude/skills/create", buildJsonObject {
-            put("name", name)
-            put("description", description)
-            put("body", body)
-        })
-    }
-
-    suspend fun skillWrite(path: String, text: String) {
-        call("POST", "/api/claude/skills/write", buildJsonObject {
-            put("path", path)
-            put("text", text)
-        })
-    }
-
-    suspend fun skillDelete(path: String) {
-        call("POST", "/api/claude/skills/delete", buildJsonObject { put("path", path) })
-    }
 
     suspend fun reportCrash(text: String) {
         call("POST", "/api/client/crash", buildJsonObject { put("text", text.take(60_000)) })
@@ -753,7 +742,7 @@ class Api(private val client: OkHttpClient, private val strings: AppStringResolv
             put("title", item.title)
             put("cwd", item.cwd)
         }
-        return AppJson.decodeFromJsonElement(SessionInfo.serializer(), call("POST", "/api/history/$provider/import", body, cfg = sessionTarget(expectedServer)))
+        return call(SessionInfo.serializer(), "POST", "/api/history/$provider/import", body, cfg = sessionTarget(expectedServer))
     }
 
     suspend fun fs(path: String): FsListing {
@@ -841,7 +830,7 @@ class Api(private val client: OkHttpClient, private val strings: AppStringResolv
 
     /** PC の認証情報を付けず、先頭 256 KB だけ読む。 */
     suspend fun webPreview(url: String): WebPreview = withContext(Dispatchers.IO) {
-        val plain = client.newBuilder().callTimeout(8, java.util.concurrent.TimeUnit.SECONDS).build()
+        val plain = client.newBuilder().callTimeout(8, TimeUnit.SECONDS).build()
         val req = Request.Builder().url(url).header("User-Agent", "Mozilla/5.0 (Linux; Android) RemoteCodeLinkPreview").header("Accept", "text/html").build()
         plain.newCall(req).execute().use { res ->
             val finalUrl = res.request.url.toString()
@@ -863,7 +852,7 @@ class Api(private val client: OkHttpClient, private val strings: AppStringResolv
     suspend fun terminals(): List<TerminalInfo> = get("/api/terminals", ListSerializer(TerminalInfo.serializer()))
 
     suspend fun terminalCreate(cwd: String, title: String? = null): TerminalInfo =
-        AppJson.decodeFromJsonElement(TerminalInfo.serializer(), call("POST", "/api/terminals", buildJsonObject { put("cwd", cwd); if (title != null) put("title", title) }))
+        call(TerminalInfo.serializer(), "POST", "/api/terminals", buildJsonObject { put("cwd", cwd); if (title != null) put("title", title) })
 
     suspend fun openClaudeSessionList(expectedServer: ServerConfig): TerminalInfo = try {
         callOnServer("/api/terminals/claude-sessions", TerminalInfo.serializer(), expectedServer, ::sessionTarget,

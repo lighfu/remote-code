@@ -250,7 +250,7 @@ private val serverMessageResources = mapOf(
     "接続" to R.string.screen_net_log_028,
     "プラグイン" to R.string.screen_agent_manage_004,
     "済みました" to R.string.core_done,
-    "追加しました" to R.string.screen_agent_manage_033,
+    "追加しました" to R.string.screen_manage_018,
     "削除しました" to R.string.screen_project_files_044,
     "セッションが見つかりません" to R.string.core_session_not_found,
     "見つかりません" to R.string.chat_chat_screen_001,

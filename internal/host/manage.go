@@ -1,6 +1,7 @@
 package host
 
 import (
+	"cmp"
 	"context"
 	_ "embed"
 	"encoding/json"
@@ -29,34 +30,16 @@ func (a *App) registerControlPaths(mux *http.ServeMux) {
 		var snapshot M
 		_ = json.Unmarshal(controlPathsJSON, &snapshot)
 		snapshot["at"] = nowMS()
-		for _, p := range maps(snapshot["providers"]) {
-			name := S(p, "id")
-			for _, mode := range maps(p["modes"]) {
-				count := 0
-				for _, s := range a.Store.List() {
-					if S(s, "provider") == name && B(s, "live") {
-						count++
-					}
-				}
-				mode["activeSessions"] = count
+		active := map[string]int{}
+		for _, session := range a.Store.List() {
+			if B(session, "live") {
+				active[S(session, "provider")]++
 			}
-			if name == "claude" {
-				for _, path := range maps(p["routes"]) {
-					for _, step := range maps(path["steps"]) {
-						if S(step, "kind") == "sdk" || S(step, "id") == "sdk" {
-							step["label"] = "Installed Claude Code"
-							step["description"] = "Communicates directly with the locally installed CLI using streamed JSON control messages."
-							step["kind"] = "cli"
-							step["protocol"] = "stdio / stream-json"
-						}
-					}
-					for _, key := range []string{"summary", "title"} {
-						path[key] = strings.ReplaceAll(S(path, key), "Agent SDK", "Installed CLI")
-					}
-					if S(path, "id") == "usage" {
-						path["notes"] = []string{"Uses PC CLI credentials. Successful responses are cached."}
-					}
-				}
+		}
+		for _, p := range maps(snapshot["providers"]) {
+			count := active[S(p, "id")]
+			for _, mode := range maps(p["modes"]) {
+				mode["activeSessions"] = count
 			}
 		}
 		return snapshot, nil
@@ -151,25 +134,7 @@ func manageBackup(path string) error {
 	} else if e != nil && !errors.Is(e, os.ErrNotExist) {
 		return e
 	}
-	f, e := os.CreateTemp(filepath.Dir(path), ".settings-backup-*.tmp")
-	if e != nil {
-		return e
-	}
-	defer os.Remove(f.Name())
-	if e = f.Chmod(0600); e == nil {
-		_, e = f.Write(raw)
-	}
-	if e == nil {
-		e = f.Sync()
-	}
-	closeErr := f.Close()
-	if e != nil {
-		return e
-	}
-	if closeErr != nil {
-		return closeErr
-	}
-	return os.Rename(f.Name(), backup)
+	return replaceFile(backup, ".settings-backup-*.tmp", raw, 0600)
 }
 func manageWrite(path, text string) error {
 	if strings.Contains(text, "••••") {
@@ -193,24 +158,7 @@ func manageWrite(path, text string) error {
 	if err := manageBackup(path); err != nil {
 		return err
 	}
-	f, err := os.CreateTemp(filepath.Dir(path), ".settings-*.tmp")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(f.Name())
-	_ = f.Chmod(0600)
-	_, err = f.WriteString(text)
-	if err == nil {
-		err = f.Sync()
-	}
-	cerr := f.Close()
-	if err != nil {
-		return err
-	}
-	if cerr != nil {
-		return cerr
-	}
-	return os.Rename(f.Name(), path)
+	return replaceFile(path, ".settings-*.tmp", []byte(text), 0600)
 }
 func manageRead(path string) (M, error) {
 	raw, err := os.ReadFile(path)
@@ -749,43 +697,40 @@ func manageSkillRoots(p string) []string {
 }
 func manageSkills(p string) []M {
 	out := []M{}
-	for _, root := range manageSkillRoots(p) {
+	readRoot := func(root, source string, personal bool) {
 		dirs, _ := os.ReadDir(root)
 		for _, dir := range dirs {
 			path := filepath.Join(root, dir.Name(), "SKILL.md")
-			if _, err := os.Stat(path); err != nil {
+			raw, err := os.ReadFile(path)
+			if personal && err != nil {
+				// Keep listing personal skills that exist but could not be read.
+				_, err = os.Stat(path)
+			}
+			if err != nil {
 				continue
 			}
-			raw, _ := os.ReadFile(path)
 			name, description := manageSkillFrontmatter(string(raw))
-			if name == "" {
-				name = dir.Name()
-			}
-			out = append(out, M{"name": name, "description": description, "source": "My Skills", "path": path, "editable": !strings.HasPrefix(dir.Name(), "."), "enabled": nil})
+			editable := personal && !strings.HasPrefix(dir.Name(), ".")
+			out = append(out, M{"name": cmp.Or(name, dir.Name()), "description": description, "source": source, "path": path, "editable": editable, "enabled": nil})
 		}
+	}
+	for _, root := range manageSkillRoots(p) {
+		readRoot(root, "My Skills", true)
 	}
 	for source, root := range manageExtraSkillRoots(p) {
-		dirs, _ := os.ReadDir(root)
-		for _, dir := range dirs {
-			path := filepath.Join(root, dir.Name(), "SKILL.md")
-			raw, e := os.ReadFile(path)
-			if e != nil {
-				continue
-			}
-			name, description := manageSkillFrontmatter(string(raw))
-			if name == "" {
-				name = dir.Name()
-			}
-			out = append(out, M{"name": name, "description": description, "source": source, "path": path, "editable": false, "enabled": nil})
-		}
+		readRoot(root, source, false)
 	}
-	sort.SliceStable(out, func(i, j int) bool {
-		if B(out[i], "editable") != B(out[j], "editable") {
-			return B(out[i], "editable")
-		}
-		return strings.ToLower(S(out[i], "name")) < strings.ToLower(S(out[j], "name"))
-	})
+	sortManagedSkills(out)
 	return out
+}
+
+func sortManagedSkills(rows []M) {
+	sort.SliceStable(rows, func(i, j int) bool {
+		if left, right := B(rows[i], "editable"), B(rows[j], "editable"); left != right {
+			return left
+		}
+		return strings.ToLower(S(rows[i], "name")) < strings.ToLower(S(rows[j], "name"))
+	})
 }
 func manageExtraSkillRoots(p string) map[string]string {
 	root := manageHome(p)
@@ -810,20 +755,16 @@ func manageExtraSkillRoots(p string) map[string]string {
 	}
 	return out
 }
-func manageReadSkillPath(p, path string) (string, error) {
-	if full, e := manageSkillPath(p, path); e == nil {
-		return full, nil
+func manageReadSkillPath(p, path string) (string, bool, error) {
+	real, err := resolveSkillPath(path)
+	if err != nil {
+		return "", false, err
 	}
-	abs, e := filepath.Abs(path)
-	if e != nil {
-		return "", e
-	}
-	real, e := filepath.EvalSymlinks(abs)
-	if e != nil {
-		return "", e
+	if manageSkillEditable(p, real) {
+		return real, true, nil
 	}
 	if !strings.EqualFold(filepath.Base(real), "SKILL.md") {
-		return "", errors.New("Cannot open this file")
+		return "", false, errors.New("Cannot open this file")
 	}
 	roots := manageSkillRoots(p)
 	for _, root := range manageExtraSkillRoots(p) {
@@ -840,10 +781,10 @@ func manageReadSkillPath(p, path string) (string, error) {
 		}
 		rel, e := filepath.Rel(rr, real)
 		if e == nil && rel != "." && !filepath.IsAbs(rel) && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			return real, nil
+			return real, false, nil
 		}
 	}
-	return "", errors.New("Cannot open this file")
+	return "", false, errors.New("Cannot open this file")
 }
 func manageSkillFrontmatter(text string) (string, string) {
 	text = strings.ReplaceAll(text, "\r\n", "\n")
@@ -915,22 +856,32 @@ func (a *App) manageSkills(ctx context.Context, p string) ([]M, error) {
 			rows = append(rows, M{"name": S(skill, "name"), "description": description, "source": source, "path": path, "editable": err == nil, "enabled": skill["enabled"] != false})
 		}
 	}
-	sort.SliceStable(rows, func(i, j int) bool {
-		if B(rows[i], "editable") != B(rows[j], "editable") {
-			return B(rows[i], "editable")
-		}
-		return strings.ToLower(S(rows[i], "name")) < strings.ToLower(S(rows[j], "name"))
-	})
+	sortManagedSkills(rows)
 	return rows, nil
 }
-func manageSkillPath(p, path string) (string, error) {
+
+func resolveSkillPath(path string) (string, error) {
 	abs, err := filepath.Abs(path)
 	if err != nil {
 		return "", err
 	}
-	real, err := filepath.EvalSymlinks(abs)
+	return filepath.EvalSymlinks(abs)
+}
+
+func manageSkillPath(p, path string) (string, error) {
+	real, err := resolveSkillPath(path)
 	if err != nil {
 		return "", err
+	}
+	if !manageSkillEditable(p, real) {
+		return "", errors.New("This skill cannot be modified")
+	}
+	return real, nil
+}
+
+func manageSkillEditable(p, real string) bool {
+	if filepath.Base(real) != "SKILL.md" {
+		return false
 	}
 	for _, root := range manageSkillRoots(p) {
 		rr, err := filepath.EvalSymlinks(root)
@@ -938,11 +889,11 @@ func manageSkillPath(p, path string) (string, error) {
 			continue
 		}
 		rel, err := filepath.Rel(rr, real)
-		if err == nil && rel != "." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && rel != ".." && !strings.HasPrefix(rel, ".system"+string(filepath.Separator)) && filepath.Base(real) == "SKILL.md" {
-			return real, nil
+		if err == nil && rel != "." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && rel != ".." && !strings.HasPrefix(rel, ".system"+string(filepath.Separator)) {
+			return true
 		}
 	}
-	return "", errors.New("This skill cannot be modified")
+	return false
 }
 func (a *App) manageSkill(ctx context.Context, p, action string, b M) (any, error) {
 	if action == "create" {
@@ -971,13 +922,12 @@ func (a *App) manageSkill(ctx context.Context, p, action string, b M) (any, erro
 		return M{"path": file}, os.WriteFile(file, []byte(text), 0600)
 	}
 	if action == "read" {
-		path, err := manageReadSkillPath(p, S(b, "path"))
+		path, editable, err := manageReadSkillPath(p, S(b, "path"))
 		if err != nil {
 			return nil, err
 		}
 		raw, err := os.ReadFile(path)
-		_, writeErr := manageSkillPath(p, path)
-		return M{"path": path, "text": string(raw), "editable": writeErr == nil}, err
+		return M{"path": path, "text": string(raw), "editable": editable}, err
 	}
 	if action == "enable" && p == "codex" {
 		rows, e := a.manageSkills(ctx, p)
@@ -1006,9 +956,6 @@ func (a *App) manageSkill(ctx context.Context, p, action string, b M) (any, erro
 		return nil, err
 	}
 	switch action {
-	case "read":
-		raw, err := os.ReadFile(path)
-		return M{"path": path, "text": string(raw), "editable": true}, err
 	case "write":
 		if !strings.HasPrefix(strings.ReplaceAll(S(b, "text"), "\r\n", "\n"), "---\n") {
 			return nil, errors.New("Do not delete the leading name and description section")
@@ -1024,10 +971,6 @@ func (a *App) manageSkill(ctx context.Context, p, action string, b M) (any, erro
 		}
 		return nil, errors.New("This skill cannot be deleted")
 	case "enable":
-		if p == "codex" {
-			_, err := a.Providers[p].Do(ctx, "manageRequest", nil, M{"method": "skills/config/write", "params": M{"path": path, "enabled": B(b, "enabled")}})
-			return nil, err
-		}
 		return nil, errors.New("This skill cannot be toggled")
 	}
 	return nil, errors.New("Invalid skill action")

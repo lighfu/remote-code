@@ -30,6 +30,7 @@ type providerWire struct {
 	claude          bool
 	shared          bool
 	done            chan struct{}
+	exitErr         error // set before done closes
 	onMessage       func(M)
 	sendFunc        func(M) error
 	sendContextFunc func(context.Context, M) error
@@ -196,20 +197,31 @@ func startProviderWireContext(ctx context.Context, path string, args []string, c
 		if scanErr != nil {
 			waitErr = scanErr
 		}
-		if waitErr == nil {
-			waitErr = io.EOF
-		}
-		w.mu.Lock()
-		for id, c := range w.waiting {
-			c <- providerReply{err: waitErr}
-			delete(w.waiting, id)
-		}
-		close(w.done)
-		w.mu.Unlock()
-		onMessage(M{"_exit": waitErr.Error()})
+		w.finish(waitErr)
 	}()
 	return w, nil
 }
+
+func (w *providerWire) finish(err error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	select {
+	case <-w.done:
+		return
+	default:
+	}
+	if err == nil {
+		err = io.EOF
+	}
+	for _, waiter := range w.waiting {
+		waiter <- providerReply{err: err}
+	}
+	clear(w.waiting)
+	w.exitErr = err
+	close(w.done)
+	go w.onMessage(M{"_exit": err.Error()})
+}
+
 func (w *providerWire) receive(msg M) {
 	key := ""
 	result := M{}

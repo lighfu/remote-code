@@ -17,7 +17,7 @@ import (
 	"time"
 )
 
-var Version = "0.19.37"
+var Version = "0.19.41"
 
 type M = map[string]any
 
@@ -140,26 +140,37 @@ func atomicJSON(path string, v any) error {
 	if err = os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return err
 	}
-	f, err := os.CreateTemp(filepath.Dir(path), ".remote-code-*.tmp")
+	return replaceFile(path, ".remote-code-*.tmp", raw, 0600)
+}
+
+func replaceFile(path, tempPattern string, data []byte, mode os.FileMode) error {
+	name, err := writeTempFile(filepath.Dir(path), tempPattern, data, mode)
 	if err != nil {
 		return err
 	}
-	name := f.Name()
 	defer os.Remove(name)
-	if err = f.Chmod(0600); err == nil {
-		_, err = f.Write(raw)
+	return os.Rename(name, path)
+}
+
+func writeTempFile(dir, pattern string, data []byte, mode os.FileMode) (string, error) {
+	f, err := os.CreateTemp(dir, pattern)
+	if err != nil {
+		return "", err
+	}
+	if err = f.Chmod(mode); err == nil {
+		_, err = f.Write(data)
 	}
 	if err == nil {
 		err = f.Sync()
 	}
-	closeErr := f.Close()
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
 	if err != nil {
-		return err
+		_ = os.Remove(f.Name())
+		return "", err
 	}
-	if closeErr != nil {
-		return closeErr
-	}
-	return os.Rename(name, path)
+	return f.Name(), nil
 }
 
 type Provider interface {

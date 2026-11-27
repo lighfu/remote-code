@@ -3,6 +3,7 @@ package host
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -58,10 +59,7 @@ func parseClaudePCAgents(raw []byte) (map[string]claudePCAgent, error) {
 		if external == "" {
 			continue
 		}
-		state := S(row, "status")
-		if state == "" {
-			state = S(row, "state")
-		}
+		state := cmp.Or(S(row, "status"), S(row, "state"))
 		state = strings.ToLower(state)
 		status := "running"
 		switch {
@@ -274,14 +272,7 @@ func (p *nativeProvider) startClaudeRemote(ctx context.Context, rec *Record, r *
 	close(activate)
 	init, err := w.request(ctx, "initialize", M{"forwardSubagentText": true, "agentProgressSummaries": true})
 	if err != nil {
-		p.mu.Lock()
-		if p.sessions[sid] == r {
-			delete(p.sessions, sid)
-			if p.byExternal[r.External()] == sid {
-				delete(p.byExternal, r.External())
-			}
-		}
-		p.mu.Unlock()
+		p.discardSession(sid, r)
 		_ = w.close()
 		return nil, err
 	}
@@ -361,19 +352,9 @@ func claudeRemoteRequest(client *http.Client, request *http.Request, readToken f
 func startRemoteProviderWire(startCtx context.Context, client *http.Client, base, bridge string, readToken func() (string, error), onMessage func(M)) (*providerWire, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	w := &providerWire{claude: true, waiting: map[string]chan providerReply{}, done: make(chan struct{}), onMessage: onMessage}
-	var once sync.Once
 	finish := func(err error) {
-		once.Do(func() {
-			cancel()
-			w.mu.Lock()
-			for id, ch := range w.waiting {
-				ch <- providerReply{err: err}
-				delete(w.waiting, id)
-			}
-			close(w.done)
-			w.mu.Unlock()
-			go onMessage(M{"_exit": err.Error()})
-		})
+		cancel()
+		w.finish(err)
 	}
 	w.closeFunc = func() error { finish(io.EOF); return nil }
 	var initializeID string // guarded by w.mu

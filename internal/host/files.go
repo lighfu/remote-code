@@ -160,11 +160,15 @@ func fileTarget(root, path string) (string, error) {
 	}
 	return p, fileChecked(root, p)
 }
-func fileExpected(root, expected string) error {
-	if !filepath.IsAbs(expected) || fileKey(filepath.Clean(expected)) != fileKey(root) {
-		return fileProblem(409, "The working folder has changed. Please reopen the file")
+func fileWriteRoot(cwd, expected string) (string, error) {
+	root, err := fileRoot(cwd)
+	if err != nil {
+		return "", err
 	}
-	return nil
+	if !filepath.IsAbs(expected) || fileKey(filepath.Clean(expected)) != fileKey(root) {
+		return "", fileProblem(409, "The working folder has changed. Please reopen the file")
+	}
+	return root, nil
 }
 func fileName(name string) error {
 	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\") {
@@ -475,11 +479,8 @@ func fileSave(cwd string, b M) (M, error) {
 			return nil, fileProblem(400, "Contains characters that cannot be saved")
 		}
 	}
-	root, err := fileRoot(cwd)
+	root, err := fileWriteRoot(cwd, S(b, "root"))
 	if err != nil {
-		return nil, err
-	}
-	if err = fileExpected(root, S(b, "root")); err != nil {
 		return nil, err
 	}
 	path, err := fileTarget(root, S(b, "path"))
@@ -507,24 +508,11 @@ func fileSave(cwd string, b M) (M, error) {
 	if err != nil {
 		return nil, err
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".remote-code-*.tmp")
+	tmp, err := writeTempFile(filepath.Dir(path), ".remote-code-*.tmp", data, st.Mode().Perm())
 	if err != nil {
 		return nil, err
 	}
-	defer os.Remove(tmp.Name())
-	if err = tmp.Chmod(st.Mode().Perm()); err == nil {
-		_, err = tmp.Write(data)
-	}
-	if err == nil {
-		err = tmp.Sync()
-	}
-	closeErr := tmp.Close()
-	if err != nil {
-		return nil, err
-	}
-	if closeErr != nil {
-		return nil, closeErr
-	}
+	defer os.Remove(tmp)
 	again, err := fileTarget(root, S(b, "path"))
 	if err != nil {
 		return nil, err
@@ -536,7 +524,7 @@ func fileSave(cwd string, b M) (M, error) {
 	if fileKey(again) != fileKey(path) || S(current, "revision") != S(original, "revision") {
 		return nil, fileProblem(409, "The file on the PC was modified while saving. Please reload")
 	}
-	if err = os.Rename(tmp.Name(), path); err != nil {
+	if err = os.Rename(tmp, path); err != nil {
 		return nil, err
 	}
 	return fileDocument(root, path)
@@ -547,11 +535,8 @@ func fileCreate(cwd string, b M) (M, error) {
 	if S(b, "kind") != "file" && S(b, "kind") != "dir" {
 		return nil, fileProblem(400, "Please specify a file or folder")
 	}
-	root, err := fileRoot(cwd)
+	root, err := fileWriteRoot(cwd, S(b, "root"))
 	if err != nil {
-		return nil, err
-	}
-	if err = fileExpected(root, S(b, "root")); err != nil {
 		return nil, err
 	}
 	path, err := fileLexical(root, S(b, "path"))
@@ -648,11 +633,8 @@ func fileAction(cwd string, b M) (M, error) {
 	if action == "delete" && !B(b, "confirm") {
 		return nil, fileProblem(400, "Please confirm the target to delete")
 	}
-	root, err := fileRoot(cwd)
+	root, err := fileWriteRoot(cwd, S(b, "root"))
 	if err != nil {
-		return nil, err
-	}
-	if err = fileExpected(root, S(b, "root")); err != nil {
 		return nil, err
 	}
 	source, err := fileLexical(root, S(b, "path"))

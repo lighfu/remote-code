@@ -227,7 +227,6 @@ func (p *nativeProvider) configureCodexFastMode(ctx context.Context, rec *Record
 		return err
 	}
 	sid := S(rec.Info, "id")
-	var tier any
 	if on {
 		if current := p.store.Get(sid); current != nil {
 			rec = current
@@ -235,11 +234,23 @@ func (p *nativeProvider) configureCodexFastMode(ctx context.Context, rec *Record
 		if err := p.requireCodexFastMode(ctx, S(rec.Info, "model")); err != nil {
 			return err
 		}
-		tier = "priority"
 	}
-	if _, err := r.Wire().request(ctx, "thread/settings/update", M{"threadId": r.External(), "serviceTier": tier}); err != nil {
+	if _, err := r.Wire().request(ctx, "thread/settings/update", M{"threadId": r.External(), "serviceTier": codexServiceTier(on)}); err != nil {
 		return err
 	}
 	p.store.Update(sid, M{"fastMode": on}, false)
 	return nil
+}
+
+func codexServiceTier(fast bool) any {
+	if fast {
+		return "priority"
+	}
+	return nil
+}
+
+func applyCodexServiceTier(patch, settings M) {
+	if tier, ok := settings["serviceTier"]; ok {
+		patch["fastMode"], patch["serviceTier"] = tier == "priority", tier
+	}
 }

@@ -2,6 +2,7 @@ package host
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -35,73 +36,55 @@ func providerHome(name string) string {
 func (p *nativeProvider) listHistory(ctx context.Context) ([]M, error) {
 	p.historyMu.Lock()
 	defer p.historyMu.Unlock()
-	if p.history != nil && time.Now().Before(p.historyUntil) {
-		rows := copyHistoryRows(p.history)
-		if p.name == "claude" {
-			p.updateClaudeHistoryActivity(ctx, rows)
-		}
-		return rows, nil
-	}
-	rows := []M{}
-	if p.name == "claude" {
-		var err error
-		rows, err = p.listClaudeHistoryFiles(ctx)
+	if p.history == nil || !time.Now().Before(p.historyUntil) {
+		rows, err := p.readHistory(ctx)
 		if err != nil {
 			return nil, err
 		}
 		if rows == nil {
 			return []M{}, nil
 		}
-	} else {
-		w, err := p.ensureRPC(ctx)
-		if err != nil {
-			return nil, err
-		}
-		method := "thread/list"
-		params := M{"limit": 200, "sortKey": "updated_at", "useStateDbOnly": true}
-		if p.name == "antigravity" {
-			method = "session/list"
-			params = M{}
-		}
-		res, err := w.request(ctx, method, params)
-		if err != nil {
-			return nil, err
-		}
-		data := providerRows(res["data"])
-		if p.name == "antigravity" {
-			data = providerRows(res["sessions"])
-		}
-		for _, s := range data {
-			id := S(s, "id")
-			if p.name == "antigravity" {
-				id = S(s, "sessionId")
-			}
-			if id == "" {
-				continue
-			}
-			title := S(s, "title")
-			if title == "" {
-				title = S(s, "name")
-			}
-			if title == "" {
-				title = S(s, "preview")
-			}
-			if title == "" {
-				title = "(Untitled)"
-			}
-			rows = append(rows, M{"externalId": id, "title": providerTruncate(title, 160), "cwd": S(s, "cwd"), "updatedAt": providerStamp(s["updatedAt"]), "preview": S(s, "preview"), "sessionId": nil, "live": false, "running": S(providerMap(s["status"]), "type") == "active"})
-		}
+		sort.Slice(rows, func(i, j int) bool { return N(rows[i], "updatedAt") > N(rows[j], "updatedAt") })
+		p.history = rows
+		p.historyUntil = time.Now().Add(10 * time.Second)
 	}
-	if p.name != "claude" {
-		p.store.applyHistoryActivity(p.name, rows)
-	}
-	sort.Slice(rows, func(i, j int) bool { return N(rows[i], "updatedAt") > N(rows[j], "updatedAt") })
-	p.history = rows
-	p.historyUntil = time.Now().Add(10 * time.Second)
-	rows = copyHistoryRows(rows)
+	rows := copyHistoryRows(p.history)
 	if p.name == "claude" {
 		p.updateClaudeHistoryActivity(ctx, rows)
 	}
+	return rows, nil
+}
+
+func (p *nativeProvider) readHistory(ctx context.Context) ([]M, error) {
+	if p.name == "claude" {
+		return p.listClaudeHistoryFiles(ctx)
+	}
+	w, err := p.ensureRPC(ctx)
+	if err != nil {
+		return nil, err
+	}
+	method, listKey, idKey := "thread/list", "data", "id"
+	params := M{"limit": 200, "sortKey": "updated_at", "useStateDbOnly": true}
+	if p.name == "antigravity" {
+		method, listKey, idKey = "session/list", "sessions", "sessionId"
+		params = M{}
+	}
+	res, err := w.request(ctx, method, params)
+	if err != nil {
+		return nil, err
+	}
+	data := providerRows(res[listKey])
+	rows := make([]M, 0, len(data))
+	for _, session := range data {
+		id := S(session, idKey)
+		if id == "" {
+			continue
+		}
+		preview := S(session, "preview")
+		title := cmp.Or(S(session, "title"), S(session, "name"), preview, "(Untitled)")
+		rows = append(rows, M{"externalId": id, "title": providerTruncate(title, 160), "cwd": S(session, "cwd"), "updatedAt": providerStamp(session["updatedAt"]), "preview": preview, "sessionId": nil, "live": false, "running": S(providerMap(session["status"]), "type") == "active"})
+	}
+	p.store.applyHistoryActivity(p.name, rows)
 	return rows, nil
 }
 

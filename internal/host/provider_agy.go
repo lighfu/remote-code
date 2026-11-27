@@ -235,10 +235,6 @@ func (p *nativeProvider) respondAgyQuestion(q nativePending, cancelled bool, ans
 }
 
 func (p *nativeProvider) agyMessage(msg M) {
-	if msg["_exit"] != nil {
-		p.rpcExit(msg)
-		return
-	}
 	params := providerMap(msg["params"])
 	sid := p.providerSID(S(params, "sessionId"))
 	method := S(msg, "method")

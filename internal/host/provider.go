@@ -1,6 +1,7 @@
 package host
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -324,13 +325,14 @@ func (p *nativeProvider) send(ctx context.Context, rec *Record, body M) error {
 	if err != nil {
 		return err
 	}
+	now := B(body, "now")
 	if p.name == "codex" {
 		r.codexPromptMu.Lock()
 		defer r.codexPromptMu.Unlock()
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if B(body, "now") {
+		if now {
 			if err := waitCodexIdle(ctx, func() (bool, error) { return r.Turn() == "", nil }); err != nil {
 				return err
 			}
@@ -338,23 +340,15 @@ func (p *nativeProvider) send(ctx context.Context, rec *Record, body M) error {
 	}
 	text := S(body, "text")
 	images := providerRows(body["images"])
-	imageIDs := make([]string, len(images))
-	var media []string
-	for n, image := range images {
-		id := MediaFromBase64(p.data, S(image, "data"), S(image, "mime"))
-		if id == "" && p.name == "codex" {
-			return errors.New("Failed to save image attachment")
-		}
-		imageIDs[n] = id
-		if id != "" && !slices.Contains(media, id) {
-			media = append(media, id)
-		}
+	content, media, err := p.promptContent(text, images)
+	if err != nil {
+		return err
 	}
 	var turn string
 	var turnRevision uint64
 	if p.name == "codex" {
 		turn, turnRevision = r.codexTurn()
-		if turn != "" && B(body, "now") {
+		if turn != "" && now {
 			return errors.New("A new Codex turn started before the message could be sent")
 		}
 	}
@@ -374,44 +368,55 @@ func (p *nativeProvider) send(ctx context.Context, rec *Record, body M) error {
 		p.store.Add(sid, entry)
 		p.store.Update(sid, M{"status": "running"}, true)
 	}
-	if p.name == "claude" {
-		content := []any{}
-		if text != "" {
-			content = append(content, M{"type": "text", "text": text})
-		}
-		for _, i := range images {
-			content = append(content, M{"type": "image", "source": M{"type": "base64", "media_type": S(i, "mime"), "data": S(i, "data")}})
-		}
+	switch p.name {
+	case "claude":
 		message := M{"type": "user", "session_id": r.External(), "origin": M{"kind": "human"}, "parent_tool_use_id": nil, "uuid": userID, "message": M{"role": "user", "content": content}}
-		if B(body, "now") {
+		if now {
 			message["priority"] = "now"
 		}
 		if remoteClaude {
 			return p.sendClaudeRemoteUser(ctx, sid, r.Wire(), entry, message, S(body, "clientMessageId"))
 		}
 		return r.Wire().write(message)
-	}
-	input := []any{}
-	if text != "" {
-		input = append(input, M{"type": "text", "text": text, "text_elements": []any{}})
-	}
-	for n, i := range images {
-		if p.name == "antigravity" {
-			input = append(input, M{"type": "image", "mimeType": S(i, "mime"), "data": S(i, "data")})
-			continue
-		}
-		path, e := attachmentPath(imageIDs[n])
-		if e != nil {
-			return e
-		}
-		input = append(input, M{"type": "localImage", "path": path})
-	}
-	if p.name == "antigravity" {
-		p.sendAgyPrompt(sid, r, input)
+	case "antigravity":
+		p.sendAgyPrompt(sid, r, content)
 		return nil
+	default:
+		params := M{"threadId": r.External(), "input": content, "clientUserMessageId": userID}
+		return p.sendCodexPrompt(ctx, rec, r, params, turn, turnRevision)
 	}
-	params := M{"threadId": r.External(), "input": input, "clientUserMessageId": userID}
-	return p.sendCodexPrompt(ctx, rec, r, params, turn, turnRevision)
+}
+
+func (p *nativeProvider) promptContent(text string, images []M) ([]any, []string, error) {
+	content := make([]any, 0, 1+len(images))
+	if text != "" {
+		part := M{"type": "text", "text": text}
+		if p.name != "claude" {
+			part["text_elements"] = []any{}
+		}
+		content = append(content, part)
+	}
+	var media []string
+	for _, image := range images {
+		data, mime := S(image, "data"), S(image, "mime")
+		id := MediaFromBase64(p.data, data, mime)
+		if id != "" && !slices.Contains(media, id) {
+			media = append(media, id)
+		}
+		switch p.name {
+		case "claude":
+			content = append(content, M{"type": "image", "source": M{"type": "base64", "media_type": mime, "data": data}})
+		case "antigravity":
+			content = append(content, M{"type": "image", "mimeType": mime, "data": data})
+		default:
+			path, err := attachmentPath(id)
+			if err != nil {
+				return nil, nil, err
+			}
+			content = append(content, M{"type": "localImage", "path": path})
+		}
+	}
+	return content, media, nil
 }
 func (p *nativeProvider) sendCodexPrompt(ctx context.Context, rec *Record, r *nativeSession, params M, turn string, turnRevision uint64) error {
 	sid := S(rec.Info, "id")
@@ -516,36 +521,34 @@ func (p *nativeProvider) detach(ctx context.Context, rec *Record) error {
 	p.stopTranscriptFollower(sid)
 	p.cancelPending(sid)
 	p.mu.Lock()
-	r := p.sessions[sid]
-	delete(p.sessions, sid)
-	if r != nil {
-		for external, owner := range p.byExternal {
-			if owner == sid {
-				delete(p.byExternal, external)
-			}
-		}
-	}
+	r := p.removeSessionLocked(sid)
 	p.clearDisconnectedLocked(sid, true, "")
 	p.mu.Unlock()
-	if r != nil {
-		p.clearClaudeIdle(r)
+	if r == nil {
+		return nil
 	}
-	if r != nil && r.Wire() != nil {
+	p.clearClaudeIdle(r)
+	if w := r.Wire(); w != nil {
 		switch p.name {
 		case "claude":
-			_ = r.Wire().close()
+			_ = w.close()
 		case "codex":
-			_, _ = r.Wire().request(ctx, "thread/unsubscribe", M{"threadId": r.External()})
+			_, _ = w.request(ctx, "thread/unsubscribe", M{"threadId": r.External()})
 		case "antigravity":
-			_, _ = r.Wire().request(ctx, "session/close", M{"sessionId": r.External()})
+			_, _ = w.request(ctx, "session/close", M{"sessionId": r.External()})
 		}
 	}
 	return nil
 }
 func (p *nativeProvider) configure(ctx context.Context, rec *Record, action string, body M) error {
 	sid := S(rec.Info, "id")
-	if p.name == "antigravity" && action == "setMode" {
-		return p.configureAgyMode(ctx, sid, S(body, "mode"))
+	if p.name == "antigravity" {
+		switch action {
+		case "setMode":
+			return p.configureAgyMode(ctx, sid, S(body, "mode"))
+		case "setFastMode", "setUltra", "setCompactWindow":
+			return errors.New("This setting is not supported by Antigravity")
+		}
 	}
 	if p.name == "codex" && action == "setFastMode" {
 		return p.configureCodexFastMode(ctx, rec, B(body, "on") || B(body, "fastMode"))
@@ -609,29 +612,15 @@ func (p *nativeProvider) configure(ctx context.Context, rec *Record, action stri
 					return err
 				}
 			}
-		} else if p.name == "antigravity" {
-			switch action {
-			case "setModel":
-				for _, key := range []string{"model", "effort"} {
-					if val := S(body, key); val != "" {
-						configID := key
-						if key == "effort" {
-							configID = "thought_level"
-						}
-						_, err := r.Wire().request(ctx, "session/set_config_option", M{"sessionId": r.External(), "configId": configID, "value": val})
-						if err != nil {
-							return err
-						}
+		} else if p.name == "antigravity" && action == "setModel" {
+			for _, option := range []struct{ key, configID string }{{"model", "model"}, {"effort", "thought_level"}} {
+				if val := S(body, option.key); val != "" {
+					if _, err := r.Wire().request(ctx, "session/set_config_option", M{"sessionId": r.External(), "configId": option.configID, "value": val}); err != nil {
+						return err
 					}
 				}
-			case "setThinking":
-			default:
-				return errors.New("This setting is not supported by Antigravity")
 			}
 		}
-	}
-	if p.name == "antigravity" && (action == "setFastMode" || action == "setUltra" || action == "setCompactWindow") {
-		return errors.New("This setting is not supported by Antigravity")
 	}
 	p.store.Update(sid, patch, false)
 	if p.name == "codex" && action == "setMode" && r != nil {
@@ -737,11 +726,7 @@ func (p *nativeProvider) rewind(ctx context.Context, rec *Record, body M) (any, 
 		if applyErr != nil {
 			result["filesError"] = applyErr.Error()
 		} else if allowed, ok := applied["canRewind"].(bool); ok && !allowed {
-			message := S(applied, "error")
-			if message == "" {
-				message = "Failed to revert files"
-			}
-			result["filesError"] = message
+			result["filesError"] = cmp.Or(S(applied, "error"), "Failed to revert files")
 		} else {
 			files := applied["filesChanged"]
 			if len(providerAnswerList(files)) == 0 && previewErr == nil {

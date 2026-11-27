@@ -43,7 +43,8 @@ func TestDisconnectionFinalizesTimeline(t *testing.T) {
 			a.Store.Add(sid, M{"id": "tool", "kind": "tool", "status": "running"})
 			a.Store.Add(sid, M{"id": "approval", "kind": "approval", "status": "pending"})
 			if name == "codex" {
-				p.rpcExit(M{"_exit": "test connection closed"})
+				p.rpc = &providerWire{}
+				p.rpcExit(p.rpc, errors.New("test connection closed"))
 			} else if err := p.detach(t.Context(), rec); err != nil {
 				t.Fatal(err)
 			}

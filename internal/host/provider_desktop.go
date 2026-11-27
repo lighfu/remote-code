@@ -1,6 +1,7 @@
 package host
 
 import (
+	"cmp"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -736,10 +737,7 @@ func (d *providerDesktop) project(thread string, b *desktopBinding, state M) {
 	questionItems := map[string]bool{}
 	var order []string
 	for i, turn := range turns {
-		turnID := S(turn, "turnId")
-		if turnID == "" {
-			turnID = S(turn, "id")
-		}
+		turnID := cmp.Or(S(turn, "turnId"), S(turn, "id"))
 		if turnID != "" {
 			presentTurns[turnID] = true
 		}
@@ -764,10 +762,7 @@ func (d *providerDesktop) project(thread string, b *desktopBinding, state M) {
 			if prev, ok := b.items[id]; ok && prev.completed == completed && reflect.DeepEqual(prev.item, item) {
 				continue
 			}
-			entryID := b.aliases[id]
-			if entryID == "" {
-				entryID = id
-			}
+			entryID := cmp.Or(b.aliases[id], id)
 			if S(item, "type") == "userMessage" && entryID == id && !d.p.hasEntry(b.sid, id) {
 				if clientID := codexClientMessageID(item); clientID != "" && !present[clientID] && d.p.hasEntry(b.sid, clientID) {
 					entryID = clientID
@@ -824,13 +819,7 @@ func (d *providerDesktop) project(thread string, b *desktopBinding, state M) {
 				b.aliases[id] = card
 				name := strings.TrimRight(strings.ReplaceAll(S(item, "agentPath"), "\\", "/"), "/")
 				parts := strings.Split(name, "/")
-				name = parts[len(parts)-1]
-				if name == "" {
-					name = S(item, "agentNickname")
-				}
-				if name == "" {
-					name = "Subagent"
-				}
+				name = cmp.Or(parts[len(parts)-1], S(item, "agentNickname"), "Subagent")
 				entry := M{"id": card, "kind": "tool", "tool": "Agent", "title": name, "codexAgentThreadIds": []string{child}}
 				if b.parent != "" {
 					entry["parent"] = b.parent
@@ -884,10 +873,7 @@ func (d *providerDesktop) project(thread string, b *desktopBinding, state M) {
 		currentEntries := map[string]bool{}
 		var entryOrder []string
 		for _, id := range order {
-			entryID := id
-			if alias := b.aliases[id]; alias != "" {
-				entryID = alias
-			}
+			entryID := cmp.Or(b.aliases[id], id)
 			entryOrder = append(entryOrder, entryID)
 			currentEntries[entryID] = true
 			if questionItems[id] {
@@ -902,10 +888,7 @@ func (d *providerDesktop) project(thread string, b *desktopBinding, state M) {
 			if present[id] || !presentTurns[turnID] {
 				continue
 			}
-			entryID := id
-			if alias := b.aliases[id]; alias != "" {
-				entryID = alias
-			}
+			entryID := cmp.Or(b.aliases[id], id)
 			if !currentEntries[entryID] {
 				removed[entryID] = true
 				removed["ask-"+entryID] = true
@@ -963,10 +946,7 @@ func (d *providerDesktop) project(thread string, b *desktopBinding, state M) {
 	if effort, ok := settings["effort"]; ok {
 		patch["effort"] = effort
 	}
-	if tier, ok := settings["serviceTier"]; ok {
-		patch["fastMode"] = tier == "priority"
-		patch["serviceTier"] = tier
-	}
+	applyCodexServiceTier(patch, settings)
 	permissions := providerMap(state["currentPermissions"])
 	if len(permissions) > 0 {
 		patch["mode"] = codexModeFromSettings(permissions["approvalPolicy"], permissions["sandboxPolicy"])
@@ -1197,17 +1177,9 @@ func (p *nativeProvider) desktopDo(ctx context.Context, action string, rec *Reco
 	}
 	switch action {
 	case "send":
-		input := []any{}
-		if text := S(body, "text"); text != "" {
-			input = append(input, M{"type": "text", "text": text, "text_elements": []any{}})
-		}
-		for _, img := range providerRows(body["images"]) {
-			id := MediaFromBase64(p.data, S(img, "data"), S(img, "mime"))
-			path, err := attachmentPath(id)
-			if err != nil {
-				return nil, err
-			}
-			input = append(input, M{"type": "localImage", "path": path})
+		input, _, err := p.promptContent(S(body, "text"), providerRows(body["images"]))
+		if err != nil {
+			return nil, err
 		}
 		if B(body, "now") {
 			if err := waitCodexIdle(ctx, func() (bool, error) {
@@ -1258,19 +1230,12 @@ func (p *nativeProvider) desktopDo(ctx context.Context, action string, rec *Reco
 		}
 		if includesFastMode {
 			on := B(body, "on") || B(body, "fastMode")
-			settings["serviceTier"] = nil
+			settings["serviceTier"] = codexServiceTier(on)
 			if on {
-				model := S(settings, "model")
-				if model == "" {
-					model = S(state, "latestModel")
-				}
-				if model == "" {
-					model = S(rec.Info, "model")
-				}
+				model := cmp.Or(S(settings, "model"), S(state, "latestModel"), S(rec.Info, "model"))
 				if err := p.requireCodexFastMode(ctx, model); err != nil {
 					return nil, err
 				}
-				settings["serviceTier"] = "priority"
 			}
 			patch["fastMode"] = on
 		}
@@ -1321,10 +1286,7 @@ func (d *providerDesktop) respond(ctx context.Context, rec *Record, body M) erro
 	if ask == nil || S(ask, "sid") != S(rec.Info, "id") {
 		return errors.New("This confirmation is already resolved or belongs to another conversation")
 	}
-	choice := S(body, "choice")
-	if choice == "" {
-		choice = "decline"
-	}
+	choice := cmp.Or(S(body, "choice"), "decline")
 	params := M{"requestId": ask["id"]}
 	method := ""
 	switch S(ask, "method") {

@@ -152,8 +152,8 @@ func TestManageInstalledPluginSkillsRemainReadonly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if full, e := manageReadSkillPath("claude", skill); e != nil || full != want {
-		t.Fatalf("readonly skill path = %q, error = %v, want %q", full, e, want)
+	if full, editable, e := manageReadSkillPath("claude", skill); e != nil || full != want || editable {
+		t.Fatalf("readonly skill path = %q, editable = %t, error = %v, want %q", full, editable, e, want)
 	}
 	if _, e := manageSkillPath("claude", skill); e == nil {
 		t.Fatal("readonly plugin skill accepted for modification")
