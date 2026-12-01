@@ -80,11 +80,26 @@ func TestTerminalScrollbackSurvivesBurstAndAlternateScreen(t *testing.T) {
 	requireTerminalScrollback(t, frame, wanted)
 }
 
+func TestExternalTerminalScrollbackIgnoresRedrawnLastRowAndBlankOverlap(t *testing.T) {
+	lines := func(texts ...string) []any {
+		result := make([]any, len(texts))
+		for i, text := range texts {
+			result[i] = []any{[]any{text}}
+		}
+		return result
+	}
+	var history []any
+	terminalRemember(&history, lines("command", "one", "two", "old prompt"), lines("one", "two", "new line", "new prompt"))
+	terminalRemember(&history, lines("do not keep", "", "", "old prompt"), lines("", "", "new line", "new prompt"))
+	if len(history) != 1 || terminalPlain(history[0]) != "command" {
+		t.Fatalf("unexpected terminal history: %v", history)
+	}
+}
+
 func TestTerminalScrollbackReconnectAndIdleResize(t *testing.T) {
 	a := testApp(t)
 	term, wanted := terminalScrollbackFixture(t)
-	set := terminalsFor(a)
-	set.terms["scrollback"] = term
+	a.terminals.terms = map[string]*nativeTerminal{"scrollback": term}
 	srv := httptest.NewServer(a.Handler())
 	defer srv.Close()
 	h := http.Header{"Authorization": []string{"Bearer " + a.Config.Token}}

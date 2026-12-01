@@ -1,7 +1,7 @@
 package host
 
 import (
-	"encoding/json"
+	"cmp"
 	"errors"
 	"io"
 	"net/http"
@@ -20,14 +20,21 @@ const (
 	partialUploadTTL     = 6 * time.Hour
 )
 
-type pendingUpload struct {
+var (
+	errUploadStorage         = fileProblem(http.StatusForbidden, "Attachment storage is unavailable")
+	errUploadDiskFull        = fileProblem(http.StatusInsufficientStorage, "Not enough free space on the PC to attach this file")
+	errUploadInterrupted     = fileProblem(http.StatusBadRequest, "File transfer interrupted")
+	errUploadMediaType       = fileProblem(http.StatusUnsupportedMediaType, "Please send files in binary format")
+	errPendingUploadNotFound = fileProblem(http.StatusNotFound, "Attachment upload not found")
+)
+
+type uploadMetadata struct {
 	Name string `json:"name"`
 	MIME string `json:"mime"`
 	Size int64  `json:"size"` // -1 when the sender does not know the size yet.
 }
 
 type chunkedUploads struct {
-	data        string
 	staging     string
 	attachments string
 	locks       [64]sync.Mutex
@@ -38,11 +45,11 @@ type chunkedUploads struct {
 }
 
 func registerChunkedUploads(dataDir string, mux *http.ServeMux) {
-	u := &chunkedUploads{data: dataDir, staging: filepath.Join(dataDir, "upload-parts"), attachments: filepath.Join(dataDir, "attachments")}
+	u := &chunkedUploads{staging: filepath.Join(dataDir, "upload-parts"), attachments: filepath.Join(dataDir, "attachments")}
 	u.pruneStale()
-	mux.HandleFunc("POST /api/uploads/chunked", u.start)
-	mux.HandleFunc("PUT /api/uploads/chunked/{uploadID}", u.put)
-	mux.HandleFunc("DELETE /api/uploads/chunked/{uploadID}", u.abort)
+	rawFileRoute(mux, "POST /api/uploads/chunked", http.StatusOK, u.start)
+	rawFileRoute(mux, "PUT /api/uploads/chunked/{uploadID}", http.StatusOK, u.change)
+	rawFileRoute(mux, "DELETE /api/uploads/chunked/{uploadID}", http.StatusNoContent, u.change)
 }
 
 // Give uploads their own lock stripe so one incoming body does not hold the application lock.
@@ -51,28 +58,31 @@ func (u *chunkedUploads) lock(id string) *sync.Mutex {
 	return &u.locks[b%uint64(len(u.locks))]
 }
 
-func checkUploadDirectory(path string) error {
+func checkUploadDirectory(path string, allowMissing bool) error {
 	info, err := os.Lstat(path)
 	if err == nil && !info.IsDir() {
-		return fileProblem(http.StatusForbidden, "Attachment storage is unavailable")
+		return errUploadStorage
+	}
+	if allowMissing && os.IsNotExist(err) {
+		return nil
 	}
 	return err
 }
 
-func (u *chunkedUploads) marker(id string) string {
-	return filepath.Join(u.staging, id+".json")
+func (u *chunkedUploads) paths(id string) (dir, marker string) {
+	return filepath.Join(u.attachments, id), filepath.Join(u.staging, id+".json")
 }
 
 func uploadWriteError(err error) error {
 	if errors.Is(err, syscall.ENOSPC) || uploadPlatformDiskFull(err) {
-		return fileProblem(http.StatusInsufficientStorage, "Not enough free space on the PC to attach this file")
+		return errUploadDiskFull
 	}
 	return err
 }
 
 func (u *chunkedUploads) checkSpaceLocked(size uint64) error {
 	if free, ok := uploadFreeBytes(u.attachments); ok && free < u.reserved+size+uploadStorageReserve {
-		return fileProblem(http.StatusInsufficientStorage, "Not enough free space on the PC to attach this file")
+		return errUploadDiskFull
 	}
 	return nil
 }
@@ -104,48 +114,42 @@ func requireEmptyUploadBody(r *http.Request, message string) error {
 	if n, err := io.ReadFull(r.Body, probe[:]); n != 0 {
 		return fileProblem(http.StatusBadRequest, message)
 	} else if err != io.EOF {
-		return fileProblem(http.StatusBadRequest, "File transfer interrupted")
+		return errUploadInterrupted
 	}
 	return nil
 }
 
-func (u *chunkedUploads) start(w http.ResponseWriter, r *http.Request) {
-	name, mime, err := uploadRequestInfo(r)
+func (u *chunkedUploads) start(r *http.Request) (any, error) {
+	meta, err := uploadRequestInfo(r)
 	if err != nil {
-		fileError(w, err)
-		return
+		return nil, err
 	}
 	if err := requireEmptyUploadBody(r, "Expected attachment metadata without a request body"); err != nil {
-		fileError(w, err)
-		return
+		return nil, err
 	}
-	size := int64(-1)
-	if r.URL.Query().Has("size") {
-		size, err = strconv.ParseInt(r.URL.Query().Get("size"), 10, 64)
-		if err != nil || size < 0 {
-			fileError(w, fileProblem(http.StatusBadRequest, "Invalid attachment size"))
-			return
+	if query := r.URL.Query(); query.Has("size") {
+		meta.Size, err = strconv.ParseInt(query.Get("size"), 10, 64)
+		if err != nil || meta.Size < 0 {
+			return nil, fileProblem(http.StatusBadRequest, "Invalid attachment size")
 		}
-		if size > uploadLimit {
-			fileError(w, fileProblem(http.StatusRequestEntityTooLarge, "File is too large (up to 512 MiB)"))
-			return
+		if meta.Size > uploadLimit {
+			return nil, fileProblem(http.StatusRequestEntityTooLarge, "File is too large (up to 512 MiB)")
 		}
 	}
 	u.pruneStale()
-	id, err := u.newUpload(pendingUpload{Name: name, MIME: mime, Size: size})
+	id, err := u.newUpload(meta)
 	if err != nil {
-		fileError(w, uploadWriteError(err))
-		return
+		return nil, uploadWriteError(err)
 	}
-	writeJSON(w, http.StatusOK, M{"id": id})
+	return M{"id": id}, nil
 }
 
-func (u *chunkedUploads) newUpload(meta pendingUpload) (string, error) {
+func (u *chunkedUploads) newUpload(meta uploadMetadata) (string, error) {
 	for _, path := range []string{u.staging, u.attachments} {
 		if err := os.MkdirAll(path, 0700); err != nil {
 			return "", err
 		}
-		if err := checkUploadDirectory(path); err != nil {
+		if err := checkUploadDirectory(path, false); err != nil {
 			return "", err
 		}
 	}
@@ -156,134 +160,111 @@ func (u *chunkedUploads) newUpload(meta pendingUpload) (string, error) {
 		return "", err
 	}
 	id := NewID()
-	marker := u.marker(id)
+	dir, marker := u.paths(id)
 	if err = atomicJSON(marker, meta); err != nil {
 		return "", err
 	}
-	dir := filepath.Join(u.attachments, id)
 	if err = os.Mkdir(dir, 0700); err != nil {
 		_ = os.Remove(marker)
 		return "", err
 	}
-	success := false
-	defer func() {
-		if !success {
-			_ = os.RemoveAll(dir)
-			_ = os.Remove(marker)
-		}
-	}()
-	if err = os.Mkdir(filepath.Join(dir, "file"), 0700); err != nil {
+	if err = os.Mkdir(filepath.Join(dir, "file"), 0700); err == nil {
+		err = os.WriteFile(uploadPayloadPath(dir, meta.Name), nil, 0600)
+	}
+	if err != nil {
+		_ = os.RemoveAll(dir)
+		_ = os.Remove(marker)
 		return "", err
 	}
-	if err = os.WriteFile(filepath.Join(dir, "file", uploadStoredName(meta.Name)), nil, 0600); err != nil {
-		return "", err
-	}
-	success = true
 	return id, nil
 }
 
-func readPendingUpload(dir, marker string) (pendingUpload, string, os.FileInfo, error) {
-	var meta pendingUpload
-	if info, err := os.Lstat(dir); err != nil {
-		return meta, "", nil, err
-	} else if !info.IsDir() {
-		return meta, "", nil, fileProblem(http.StatusNotFound, "Attachment upload not found")
+func readPendingUpload(dir, marker string) (uploadMetadata, string, os.FileInfo, error) {
+	var meta uploadMetadata
+	if info, err := os.Lstat(dir); err != nil || !info.IsDir() {
+		return meta, "", nil, cmp.Or(err, errPendingUploadNotFound)
 	}
-	body, err := os.ReadFile(marker)
-	if err != nil {
+	meta, err := readJSONFile[uploadMetadata](marker)
+	if _, ok := errors.AsType[*os.PathError](err); ok {
 		return meta, "", nil, err
 	}
-	if json.Unmarshal(body, &meta) != nil || meta.Size < -1 || meta.Size > uploadLimit {
-		return meta, "", nil, fileProblem(http.StatusNotFound, "Attachment upload not found")
+	if err != nil || meta.Size < -1 || meta.Size > uploadLimit {
+		return meta, "", nil, errPendingUploadNotFound
 	}
 	if _, err = uploadName(meta.Name); err != nil {
 		return meta, "", nil, err
 	}
-	path := filepath.Join(dir, "file", uploadStoredName(meta.Name))
+	path := uploadPayloadPath(dir, meta.Name)
 	info, err := os.Lstat(path)
-	if err != nil {
-		return meta, "", nil, err
-	}
-	if !info.Mode().IsRegular() {
-		return meta, "", nil, fileProblem(http.StatusNotFound, "Attachment upload not found")
+	if err != nil || !info.Mode().IsRegular() {
+		return meta, "", nil, cmp.Or(err, errPendingUploadNotFound)
 	}
 	return meta, path, info, nil
 }
 
-func (u *chunkedUploads) put(w http.ResponseWriter, r *http.Request) {
+func (u *chunkedUploads) change(r *http.Request) (any, error) {
 	id := r.PathValue("uploadID")
 	if !uploadIDPattern.MatchString(id) {
-		fileError(w, fileProblem(http.StatusBadRequest, "Invalid attachment ID"))
-		return
+		return nil, fileProblem(http.StatusBadRequest, "Invalid attachment ID")
+	}
+	if r.Method == http.MethodDelete {
+		return nil, u.abort(id)
 	}
 	if !uploadBinary(r) {
-		fileError(w, fileProblem(http.StatusUnsupportedMediaType, "Please send files in binary format"))
-		return
+		return nil, errUploadMediaType
 	}
-	offset, err := strconv.ParseInt(r.URL.Query().Get("offset"), 10, 64)
+	query := r.URL.Query()
+	offset, err := strconv.ParseInt(query.Get("offset"), 10, 64)
 	if err != nil || offset < 0 || offset > uploadLimit {
-		fileError(w, fileProblem(http.StatusBadRequest, "Invalid attachment upload offset"))
-		return
+		return nil, fileProblem(http.StatusBadRequest, "Invalid attachment upload offset")
 	}
 	final := false
-	if r.URL.Query().Has("final") {
-		final, err = strconv.ParseBool(r.URL.Query().Get("final"))
+	if query.Has("final") {
+		final, err = strconv.ParseBool(query.Get("final"))
 		if err != nil {
-			fileError(w, fileProblem(http.StatusBadRequest, "Invalid attachment upload completion marker"))
-			return
+			return nil, fileProblem(http.StatusBadRequest, "Invalid attachment upload completion marker")
 		}
 	}
 	if final {
 		if err := requireEmptyUploadBody(r, "Finishing an attachment must not include any file bytes"); err != nil {
-			fileError(w, err)
-			return
+			return nil, err
 		}
-	}
-	if !final && r.ContentLength <= 0 {
-		fileError(w, fileProblem(http.StatusLengthRequired, "Attachment chunk length is required"))
-		return
+	} else if r.ContentLength <= 0 {
+		return nil, fileProblem(http.StatusLengthRequired, "Attachment chunk length is required")
 	}
 	if r.ContentLength > uploadChunkLimit {
-		fileError(w, fileProblem(http.StatusRequestEntityTooLarge, "Attachment chunk is too large (up to 4 MiB)"))
-		return
+		return nil, fileProblem(http.StatusRequestEntityTooLarge, "Attachment chunk is too large (up to 4 MiB)")
 	}
 	lock := u.lock(id)
 	lock.Lock()
 	defer lock.Unlock()
 	result, err := u.write(id, offset, final, r)
-	if err != nil {
-		fileError(w, uploadWriteError(err))
-		return
-	}
-	writeJSON(w, http.StatusOK, result)
+	return result, uploadWriteError(err)
 }
 
 func (u *chunkedUploads) write(id string, offset int64, final bool, r *http.Request) (M, error) {
-	for _, root := range []string{u.staging, u.attachments} {
-		if err := checkUploadDirectory(root); err != nil && !os.IsNotExist(err) {
+	dir, marker := u.paths(id)
+	for _, path := range []string{u.staging, u.attachments, dir} {
+		if err := checkUploadDirectory(path, true); err != nil {
 			return nil, err
 		}
 	}
-	dir := filepath.Join(u.attachments, id)
-	if err := checkUploadDirectory(dir); err != nil && !os.IsNotExist(err) {
-		return nil, err
-	}
-	if _, err := os.Lstat(filepath.Join(dir, "metadata.json")); err == nil {
+	if _, err := os.Lstat(uploadMetadataPath(dir)); err == nil {
 		// A lost final response can be retried using the existing immutable attachment.
 		if final {
-			published, matchErr := findUpload(u.data, id)
+			published, matchErr := readPublishedUpload(dir, id)
 			if matchErr == nil && int64(N(published, "size")) == offset {
 				delete(published, "path")
 				return published, nil
 			}
 		}
-		return nil, fileProblem(http.StatusNotFound, "Attachment upload not found")
+		return nil, errPendingUploadNotFound
 	} else if !os.IsNotExist(err) {
 		return nil, err
 	}
-	meta, path, info, err := readPendingUpload(dir, u.marker(id))
+	meta, path, info, err := readPendingUpload(dir, marker)
 	if os.IsNotExist(err) {
-		return nil, fileProblem(http.StatusNotFound, "Attachment upload not found")
+		return nil, errPendingUploadNotFound
 	}
 	if err != nil {
 		return nil, err
@@ -292,13 +273,18 @@ func (u *chunkedUploads) write(id string, offset int64, final bool, r *http.Requ
 		return nil, fileProblem(http.StatusConflict, "Attachment upload offset does not match the stored length")
 	}
 	if err = r.Context().Err(); err != nil {
-		return nil, fileProblem(http.StatusBadRequest, "File transfer interrupted")
+		return nil, errUploadInterrupted
 	}
 	if final {
 		if meta.Size >= 0 && offset != meta.Size {
 			return nil, fileProblem(http.StatusConflict, "Attachment upload is incomplete")
 		}
-		return u.publish(id, dir, meta, offset)
+		// Publish metadata atomically without moving the payload directory. On Windows an open payload can prevent a directory rename.
+		result, err := publishUploadMetadata(dir, id, meta, offset)
+		if err == nil {
+			_ = os.Remove(marker)
+		}
+		return result, err
 	}
 	next := offset + r.ContentLength
 	if next > uploadLimit {
@@ -325,68 +311,43 @@ func (u *chunkedUploads) write(id string, offset int64, final bool, r *http.Requ
 		if closeErr != nil {
 			return nil, closeErr
 		}
-		var writeFailure *os.PathError
-		if errors.As(copyErr, &writeFailure) {
+		if _, ok := errors.AsType[*os.PathError](copyErr); ok {
 			return nil, copyErr
 		}
-		return nil, fileProblem(http.StatusBadRequest, "File transfer interrupted")
+		return nil, errUploadInterrupted
 	}
 	return M{"offset": next}, nil
 }
 
-func (u *chunkedUploads) publish(id, dir string, meta pendingUpload, size int64) (M, error) {
-	result := M{"id": id, "name": meta.Name, "mime": meta.MIME, "size": size}
-	// ResolveUploads requires metadata.json. Publish only that file atomically;
-	// Windows can refuse to move a directory while another process is scanning the payload.
-	if err := atomicJSON(filepath.Join(dir, "metadata.json"), result); err != nil {
-		return nil, err
-	}
-	_ = os.Remove(u.marker(id))
-	return result, nil
-}
-
-func (u *chunkedUploads) abort(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("uploadID")
-	if !uploadIDPattern.MatchString(id) {
-		fileError(w, fileProblem(http.StatusBadRequest, "Invalid attachment ID"))
-		return
-	}
+func (u *chunkedUploads) abort(id string) error {
 	lock := u.lock(id)
 	lock.Lock()
 	defer lock.Unlock()
-	if err := checkUploadDirectory(u.staging); err != nil && !os.IsNotExist(err) {
-		fileError(w, err)
-		return
+	if err := checkUploadDirectory(u.staging, true); err != nil {
+		return err
 	}
 	if err := u.discardPending(id); err != nil {
-		fileError(w, err)
-		return
+		return err
 	}
 	// Older versions kept unfinished payloads in this separate directory.
-	if err := os.RemoveAll(filepath.Join(u.staging, id)); err != nil {
-		fileError(w, err)
-		return
-	}
-	w.WriteHeader(http.StatusNoContent)
+	return os.RemoveAll(filepath.Join(u.staging, id))
 }
 
 func (u *chunkedUploads) discardPending(id string) error {
-	marker := u.marker(id)
+	dir, marker := u.paths(id)
 	info, err := os.Lstat(marker)
-	if os.IsNotExist(err) {
+	switch {
+	case os.IsNotExist(err):
 		return nil
+	case err != nil:
+		return err
+	case !info.Mode().IsRegular():
+		return errUploadStorage
 	}
-	if err != nil {
+	if err = checkUploadDirectory(u.attachments, true); err != nil {
 		return err
 	}
-	if !info.Mode().IsRegular() {
-		return fileProblem(http.StatusForbidden, "Attachment storage is unavailable")
-	}
-	if err = checkUploadDirectory(u.attachments); err != nil && !os.IsNotExist(err) {
-		return err
-	}
-	dir := filepath.Join(u.attachments, id)
-	if _, err = os.Lstat(filepath.Join(dir, "metadata.json")); os.IsNotExist(err) {
+	if _, err = os.Lstat(uploadMetadataPath(dir)); os.IsNotExist(err) {
 		if err = os.RemoveAll(dir); err != nil {
 			return err
 		}
@@ -405,7 +366,7 @@ func (u *chunkedUploads) pruneStale() {
 	}
 	u.nextCleanup = now.Add(30 * time.Minute)
 	u.mu.Unlock()
-	if checkUploadDirectory(u.staging) != nil {
+	if checkUploadDirectory(u.staging, false) != nil {
 		return
 	}
 	entries, err := os.ReadDir(u.staging)
@@ -422,7 +383,7 @@ func (u *chunkedUploads) pruneStale() {
 		if !lock.TryLock() {
 			continue
 		}
-		dir, markerPath := filepath.Join(u.attachments, id), u.marker(id)
+		dir, markerPath := u.paths(id)
 		if legacy {
 			dir = filepath.Join(u.staging, id)
 			markerPath = filepath.Join(dir, "pending.json")

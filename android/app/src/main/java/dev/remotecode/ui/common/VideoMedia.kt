@@ -2,14 +2,12 @@ package dev.remotecode.ui.common
 
 import dev.remotecode.R
 
-import dev.remotecode.i18n.appString
 import androidx.compose.ui.res.stringResource
 
 import android.net.Uri
 import android.os.Environment
 import android.provider.MediaStore
 import android.widget.MediaController
-import android.widget.Toast
 import android.widget.VideoView
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
@@ -26,8 +24,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -35,21 +31,35 @@ import dev.remotecode.RemoteCodeApp
 import dev.remotecode.data.ApiException
 import dev.remotecode.data.ConnectionIdentity
 import dev.remotecode.data.MediaPlaybackSource
-import dev.remotecode.data.connectionIdentity
 import dev.remotecode.data.videoFileName
 import dev.remotecode.data.videoMime
 import java.io.File
 import java.io.IOException
 import java.io.OutputStream
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 private const val StreamPrepareTimeoutMs = 12_000L
+private data class VideoPlayback(val view: VideoView, val controls: MediaController)
+
+@Composable
+internal fun FileViewerMenu(
+    onViewHex: () -> Unit, menuKey: String? = null, onDownload: (() -> Unit)? = null,
+) {
+    val menu = remember(menuKey) { mutableStateOf(false) }
+    Box {
+        IconButton(onClick = { menu.value = true }) { Icon(Icons.Rounded.MoreVert, stringResource(R.string.chat_more)) }
+        menu.ActionMenu {
+            if (onDownload != null) {
+                menu.ActionMenuItem(stringResource(R.string.chat_code_viewer_013), Icons.Rounded.Download, onClick = onDownload)
+            }
+            menu.ActionMenuItem(stringResource(R.string.file_view_as_hex), onClick = onViewHex)
+        }
+    }
+}
 
 /** 本文やツールの折りたたみに関係なく表示する。 */
 @Composable
@@ -76,7 +86,7 @@ fun EntryMedia(images: List<String>?, videos: List<String>?, modifier: Modifier 
 
 @Composable
 fun VideoViewer(id: String, onClose: () -> Unit) {
-    Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
+    FullWidthDialog(onClose, decorFitsSystemWindows = false) {
         VideoPlayerContent(id, onClose = onClose)
     }
 }
@@ -86,9 +96,7 @@ fun VideoViewer(id: String, onClose: () -> Unit) {
 fun VideoPlayerContent(id: String, name: String = videoFileName(id), writeOriginal: (suspend (java.io.OutputStream) -> Unit)? = null,
                        onViewHex: (() -> Unit)? = null, onClose: () -> Unit) {
     val repo = RemoteCodeApp.instance.repository
-    val settings by repo.settings.collectAsState()
-    val route by repo.route.collectAsState()
-    val identity = remember(settings?.server, route) { repo.api.server?.connectionIdentity() }
+    val identity by repo.activeServerIdentity.collectAsState()
     val source = remember(id, identity) { runCatching { repo.api.mediaPlayback(id) }.getOrNull() }
     VideoPlaybackContent(
         source, id, name, identity, writeOriginal, onViewHex, onClose,
@@ -118,10 +126,16 @@ private fun VideoPlaybackContent(
     var previewFile by remember(source, attempt) { mutableStateOf<File?>(null) }
     var position by rememberSaveable(id, identity) { mutableIntStateOf(0) }
     var resumePlaying by rememberSaveable(id, identity) { mutableStateOf(true) }
-    var player by remember(id, identity, attempt, playFromFile) { mutableStateOf<VideoView?>(null) }
-    val scope = rememberCoroutineScope()
+    var player by remember(id, identity, attempt, playFromFile) { mutableStateOf<VideoPlayback?>(null) }
     val context = LocalContext.current
-    var saving by remember(id) { mutableStateOf(false) }
+    val (saving, download) = rememberDownloadToast(
+        R.string.screen_video_media_004, R.string.screen_video_media_005, key = id, propagateCancellation = true,
+    ) {
+        // 原本をストリーム保存し、全体をメモリに載せない。
+        writeDeviceMedia(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, Environment.DIRECTORY_MOVIES, name, videoMime(name)) { output ->
+            if (writeOriginal != null) writeOriginal(output) else RemoteCodeApp.instance.repository.api.copyMediaTo(id, output)
+        }
+    }
 
     val playbackError = stringResource(if (onClose == null) R.string.chat_attachment_video_error else R.string.screen_video_media_007)
     val missingError = stringResource(R.string.screen_video_source_missing)
@@ -136,7 +150,12 @@ private fun VideoPlaybackContent(
     LaunchedEffect(source, attempt, playFromFile) {
         if (source == null || copyForPlayback == null || !playFromFile) return@LaunchedEffect
         var temporary: File? = null
-        try {
+        runUiRequest<Unit>(onError = { e ->
+            loading = false
+            error = if (e is ApiException && e.code == 404) missingError else playbackError
+        }, onComplete = {
+            withContext(Dispatchers.IO + NonCancellable) { temporary?.delete() }
+        }) {
             previewFile = withContext(Dispatchers.IO) {
                 val file = File.createTempFile("video-preview-", ".tmp", context.cacheDir)
                 temporary = file
@@ -145,13 +164,6 @@ private fun VideoPlaybackContent(
                 file
             }
             awaitCancellation()
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            loading = false
-            error = if (e is ApiException && e.code == 404) missingError else playbackError
-        } finally {
-            withContext(Dispatchers.IO + NonCancellable) { temporary?.delete() }
         }
     }
     val playbackUri = if (playFromFile) previewFile?.let(Uri::fromFile) else source?.url?.let(Uri::parse)
@@ -161,43 +173,21 @@ private fun VideoPlaybackContent(
             if (onClose != null) Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                 IconButton(onClick = onClose) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, stringResource(R.string.screen_video_media_003)) }
                 Text(name, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                IconButton(enabled = !saving, onClick = {
-                    saving = true
-                    scope.launch {
-                        try {
-                            saveVideoToDevice(id, name, writeOriginal)
-                            Toast.makeText(context, appString(R.string.screen_video_media_004, name), Toast.LENGTH_LONG).show()
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (e: Exception) {
-                            Toast.makeText(context, appString(R.string.screen_video_media_005, e.message), Toast.LENGTH_LONG).show()
-                        } finally { saving = false }
-                    }
-                }) {
+                IconButton(enabled = !saving, onClick = download) {
                     if (saving) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp) else Icon(Icons.Rounded.Download, stringResource(R.string.screen_video_media_006))
                 }
-                if (onViewHex != null) {
-                    var menu by remember { mutableStateOf(false) }
-                    Box {
-                        IconButton(onClick = { menu = true }) { Icon(Icons.Rounded.MoreVert, stringResource(R.string.chat_more)) }
-                        AppDropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                            DropdownMenuItem(text = { Text(stringResource(R.string.file_view_as_hex)) }, onClick = {
-                                menu = false
-                                if (!loading) player?.let { position = it.currentPosition; resumePlaying = it.isPlaying }
-                                onViewHex()
-                            })
-                        }
-                    }
-                }
+                if (onViewHex != null) FileViewerMenu(onViewHex = {
+                    if (!loading) player?.view?.let { position = it.currentPosition; resumePlaying = it.isPlaying }
+                    onViewHex()
+                })
             }
             Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
                 if (playbackUri != null && error == null && active) {
                     key(id, identity, attempt, playbackUri) {
                         val usingFile = playFromFile
-                        var controller by remember { mutableStateOf<MediaController?>(null) }
                         DisposableEffect(owner, player) {
-                            val view = player
-                            val controls = controller
+                            val view = player?.view
+                            val controls = player?.controls
                             val observer = LifecycleEventObserver { _, event ->
                                 if (event == Lifecycle.Event.ON_PAUSE && view != null) {
                                     position = view.currentPosition
@@ -223,8 +213,7 @@ private fun VideoPlaybackContent(
                                     val controls = MediaController(ctx)
                                     controls.setAnchorView(this)
                                     setMediaController(controls)
-                                    controller = controls
-                                    player = this
+                                    player = VideoPlayback(this, controls)
                                     loading = true
                                     setOnPreparedListener {
                                         if (usingFile != playFromFile) return@setOnPreparedListener
@@ -270,12 +259,5 @@ private fun VideoPlaybackContent(
                 }
             }
         }
-    }
-}
-
-/** 原本をストリーム保存し、全体をメモリに載せない。 */
-private suspend fun saveVideoToDevice(id: String, name: String, writeOriginal: (suspend (java.io.OutputStream) -> Unit)?) {
-    writeDeviceMedia(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, Environment.DIRECTORY_MOVIES, name, videoMime(name)) { output ->
-        if (writeOriginal != null) writeOriginal(output) else RemoteCodeApp.instance.repository.api.copyMediaTo(id, output)
     }
 }

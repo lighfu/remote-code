@@ -18,6 +18,17 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class DesktopMotionStreamTest {
+    @Test fun callbacksBeforeTheFactoryReturnsPreserveTheHandshakeState() {
+        val opened = TestSocket { open() }
+        val ready = opened.stream()
+        assertTrue(ready.ready)
+        ready.close()
+
+        val closed = TestSocket { disconnect() }
+        assertFalse(closed.stream().ready)
+        assertTrue(closed.cancelled)
+    }
+
     private val move = DesktopInput("moveBy", DesktopPoint(0.125, -0.25))
 
     @Test fun motionWritesAreOrderedWhileEarlierRepliesArePending() = runBlocking {
@@ -94,7 +105,7 @@ class DesktopMotionStreamTest {
         assertTrue(socket.cancelled)
     }
 
-    private class TestSocket : WebSocket, WebSocket.Factory {
+    private class TestSocket(private val beforeReturn: TestSocket.() -> Unit = {}) : WebSocket, WebSocket.Factory {
         private lateinit var handshake: Request
         private lateinit var listener: WebSocketListener
         val writes = mutableListOf<String>()
@@ -110,9 +121,12 @@ class DesktopMotionStreamTest {
 
         fun reply(text: String) = listener.onMessage(this, text)
 
+        fun disconnect() = listener.onClosed(this, 1000, "")
+
         override fun newWebSocket(request: Request, listener: WebSocketListener): WebSocket {
             handshake = request
             this.listener = listener
+            beforeReturn()
             return this
         }
 

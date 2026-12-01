@@ -278,7 +278,7 @@ func TestConsoleSetupRendersAllDependenciesAtCommonDashboardSizes(t *testing.T) 
 
 func TestConsoleBusyInstallAllowsViewingTabsAndLogsWithoutAnotherMutation(t *testing.T) {
 	s := consoleTestScreen(t, 100, 35)
-	m := consoleModel{busy: true, message: "Working..."}
+	m := consoleModel{cancelAction: func() {}, message: "Working..."}
 	m.activate(9)
 	m.draw(s, consoleSetupSnapshot())
 	if m.activate(13) != "" || m.activate(7) != "" || m.confirm != "" {

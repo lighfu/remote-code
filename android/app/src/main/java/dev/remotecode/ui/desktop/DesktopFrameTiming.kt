@@ -3,9 +3,26 @@ package dev.remotecode.ui.desktop
 import dev.remotecode.data.ApiException
 import dev.remotecode.data.DesktopPausedStatus
 import dev.remotecode.data.DesktopStreamHttpError
+import dev.remotecode.ui.common.runUiRequest
 import java.io.IOException
 import javax.net.ssl.SSLHandshakeException
 import javax.net.ssl.SSLPeerUnverifiedException
+
+internal val UnavailableDesktopFeatureStatuses = setOf(401, 403, 404, 501)
+internal const val InitialDesktopRetryMs = 1_000L
+
+internal class DesktopBackoff(private val limitMs: Long = 30_000L) {
+    private var delayMs = InitialDesktopRetryMs
+    fun reset() { delayMs = InitialDesktopRetryMs }
+    fun nextDelay(): Long = delayMs.also { delayMs = (it * 2).coerceAtMost(limitMs) }
+}
+
+/** Retry after normal completion or a recoverable error. The caller selects the pacing. */
+internal suspend inline fun repeatDesktopRequest(
+    onError: (Exception) -> Boolean, waitForNext: () -> Unit, request: () -> Unit,
+) {
+    while (runUiRequest(onError = onError) { request(); true }) waitForNext()
+}
 
 internal fun desktopFailureStatus(error: Exception): Int = when (error) {
     is ApiException -> error.code
@@ -13,13 +30,12 @@ internal fun desktopFailureStatus(error: Exception): Int = when (error) {
     else -> 0
 }
 
-internal fun temporaryDesktopFailure(error: Exception): Boolean {
-    val status = desktopFailureStatus(error)
-    if (status != 0) {
-        return status in listOf(408, DesktopPausedStatus, 425, 429, 530) || status in 500..504 && status != 501 || status in 520..524
+internal fun temporaryDesktopFailure(error: Exception): Boolean = when (desktopFailureStatus(error)) {
+    0 -> (error.cause ?: error).let {
+        it is IOException && it !is SSLHandshakeException && it !is SSLPeerUnverifiedException
     }
-    val cause = error.cause ?: error
-    return cause is IOException && cause !is SSLHandshakeException && cause !is SSLPeerUnverifiedException
+    408, DesktopPausedStatus, 425, 429, 500, in 502..504, in 520..524, 530 -> true
+    else -> false
 }
 
 internal data class RejectedDesktopFrame(val layout: String?, val receivedAt: Long, val frameAt: Long?) {
@@ -32,8 +48,9 @@ internal data class RejectedDesktopFrame(val layout: String?, val receivedAt: Lo
 /** Poll single frames until another stream attempt is due. */
 internal class DesktopStreamRetry(supported: Boolean) {
     private var nextAt = if (supported) 0L else Long.MAX_VALUE
-    private var backoffMs = 1000L
+    private val backoff = DesktopBackoff()
     private var firstFrameAt: Long? = null
+    val streamReady: Boolean get() = firstFrameAt != null
 
     fun due(now: Long) = now >= nextAt
     fun waitSeconds(now: Long) = ((nextAt - now).coerceAtLeast(0) + 999L) / 1000L
@@ -41,13 +58,12 @@ internal class DesktopStreamRetry(supported: Boolean) {
     fun pollBudgetMs(now: Long): Long? = if (nextAt == Long.MAX_VALUE) null else (nextAt - now).coerceAtLeast(3_000L)
     fun received(now: Long) {
         val first = firstFrameAt ?: now.also { firstFrameAt = it }
-        if (now - first >= 10_000L) backoffMs = 1000L
+        if (now - first >= 10_000L) backoff.reset()
     }
     fun unsupported() { nextAt = Long.MAX_VALUE }
     fun interrupted(now: Long) {
         firstFrameAt = null
-        nextAt = now + backoffMs
-        backoffMs = (backoffMs * 2).coerceAtMost(30_000L)
+        nextAt = now + backoff.nextDelay()
     }
 }
 

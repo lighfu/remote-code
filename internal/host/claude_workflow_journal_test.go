@@ -1,6 +1,8 @@
 package host
 
 import (
+	"bufio"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -74,6 +76,33 @@ func TestClaudeWorkflowJournalContinuesPastOversizedRows(t *testing.T) {
 	runs := readClaudeWorkflowRuns(root)
 	if len(runs) != 1 || len(runs[0].Workers) != 1 || runs[0].Workers[0] != (claudeWorkflowWorker{ID: "resolved", Label: "Run checks", Status: "done", Output: "done"}) {
 		t.Fatalf("rows following an oversized event were lost: %#v", runs)
+	}
+}
+
+func TestLogLineReadersKeepRawOffsetsAndWorkflowText(t *testing.T) {
+	// The CR lands at the end of the buffer and the LF in the next fragment.
+	text := strings.Repeat("x", 15)
+	input := text + "\r\nlast"
+	raw := bufio.NewReaderSize(strings.NewReader(input), 16)
+	if line, size, err := readSmallLogLine(raw); line != nil || size != int64(len(text)+2) || err != nil {
+		t.Fatalf("fragmented raw line = %q, %d, %v", line, size, err)
+	}
+	if line, size, err := readSmallLogLine(raw); string(line) != "last" || size != 4 || err != io.EOF {
+		t.Fatalf("unfinished raw line = %q, %d, %v", line, size, err)
+	}
+	bounded := bufio.NewReaderSize(strings.NewReader(input), 16)
+	if line, _, err := readLogLine(bounded, len(text)); string(line) != text || err != nil {
+		t.Fatalf("bounded CRLF line = %q, %v", line, err)
+	}
+	if line, _, err := readLogLine(bounded, len(text)); string(line) != "last" || err != nil {
+		t.Fatalf("unterminated workflow line = %q, %v", line, err)
+	}
+	full := bufio.NewReaderSize(strings.NewReader(input), 16)
+	offset := int64(7)
+	var rows []string
+	err := readCompleteLogLines(full, &offset, -1, func(line []byte) { rows = append(rows, string(line)) })
+	if err != nil || offset != 7+int64(len(text)+2) || len(rows) != 1 || rows[0] != text+"\r\n" {
+		t.Fatalf("complete log rows = %q, offset %d, %v", rows, offset, err)
 	}
 }
 

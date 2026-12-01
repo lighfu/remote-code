@@ -1,10 +1,40 @@
 package host
 
 import (
+	"cmp"
 	"context"
+	stdmaps "maps"
+	"path"
 	"slices"
 	"strings"
 )
+
+type codexObservedItem struct {
+	item      M
+	turn      string
+	completed bool
+}
+
+func isCodexAgentCard(entry M) bool {
+	return S(entry, "kind") == "tool" && S(entry, "tool") == "Agent"
+}
+
+func codexAgentCard(entries []M, id string) M {
+	for _, entry := range entries {
+		if S(entry, "id") == id && isCodexAgentCard(entry) {
+			return entry
+		}
+	}
+	return nil
+}
+
+func codexAgentCardThreads(entry M) []string {
+	ids := providerAnswerList(entry["codexAgentThreadIds"])
+	if thread, ok := strings.CutPrefix(S(entry, "id"), "agent:"); len(ids) == 0 && ok && thread != "" {
+		return []string{thread}
+	}
+	return ids
+}
 
 func codexAgentItemThreads(item M) []string {
 	switch S(item, "type") {
@@ -12,18 +42,13 @@ func codexAgentItemThreads(item M) []string {
 		if S(item, "tool") == "spawnAgent" {
 			threads := providerAnswerList(item["receiverThreadIds"])
 			if len(threads) == 0 {
-				for id := range providerMap(item["agentsStates"]) {
-					threads = append(threads, id)
-				}
-				slices.Sort(threads)
+				threads = slices.Sorted(stdmaps.Keys(providerMap(item["agentsStates"])))
 			}
 			return codexAgentThreads(threads, S(item, "senderThreadId"))
 		}
 	case "subAgentActivity":
-		for _, key := range []string{"threadId", "agentThreadId", "agentId"} {
-			if thread := S(item, key); thread != "" {
-				return []string{thread}
-			}
+		if thread := cmp.Or(S(item, "threadId"), S(item, "agentThreadId"), S(item, "agentId")); thread != "" {
+			return []string{thread}
 		}
 	}
 	return nil
@@ -39,57 +64,103 @@ func codexAgentThreads(threads []string, parent string) []string {
 	return distinct
 }
 
+func codexAgentPath(raw string) string {
+	cleaned := path.Clean(strings.ReplaceAll(raw, "\\", "/"))
+	if path.IsAbs(cleaned) {
+		return cleaned
+	}
+	return ""
+}
+
+func codexAgentActivityStatus(kind string) string {
+	switch kind {
+	case "started":
+		return "running"
+	case "completed":
+		return "done"
+	case "interrupted":
+		return "declined"
+	case "failed", "errored":
+		return "error"
+	}
+	return ""
+}
+
+func (p *nativeProvider) codexAgentActivityEntry(sid, card, child string, item M, at int64, desktop bool) M {
+	entry := M{"id": card, "kind": "tool", "tool": "Agent", "codexAgentThreadIds": []string{child}}
+	rawPath, title := S(item, "agentPath"), S(item, "agentNickname")
+	status := codexAgentActivityStatus(S(item, "kind"))
+	if desktop {
+		name := strings.TrimRight(strings.ReplaceAll(rawPath, `\`, "/"), "/")
+		title = cmp.Or(name[strings.LastIndexByte(name, '/')+1:], title)
+		if title == "Subagent" {
+			title = ""
+		}
+		if info := strings.Trim(S(item, "model")+" · "+S(item, "reasoningEffort"), " ·"); info != "" {
+			entry["text"] = info
+		}
+	} else if state := S(item, "status"); state != "" {
+		status = providerStatus(state)
+	}
+	if title != "" || !p.hasEntry(sid, card) {
+		entry["title"] = cmp.Or(title, "Subagent")
+	}
+	if agentPath := codexAgentPath(rawPath); agentPath != "" {
+		entry["codexAgentPath"] = agentPath
+	}
+	if status != "" {
+		entry["status"] = status
+		if at > 0 {
+			entry["codexAgentStatusAt"] = at
+		}
+	}
+	return entry
+}
+
+func codexAgentActivityChild(item M, thread, root, ownerPath string, direct bool) string {
+	ids := codexAgentItemThreads(item)
+	if len(ids) == 0 || ids[0] == thread || ids[0] == root {
+		return ""
+	}
+	childPath := codexAgentPath(S(item, "agentPath"))
+	if ownerPath != "" && childPath != "" {
+		if path.Dir(childPath) != ownerPath {
+			return ""
+		}
+	} else if thread != root && !direct && S(item, "kind") != "started" {
+		return ""
+	}
+	return ids[0]
+}
+
 func (p *nativeProvider) resolveCodexAgentThread(ctx context.Context, parent *Record, entryID string) (string, error) {
 	if entryID == "" || len(entryID) > 512 {
 		return "", &HTTPError{400, "A valid agent entry ID is required"}
 	}
-	var card M
-	for _, entry := range parent.Entries {
-		if S(entry, "id") == entryID && S(entry, "kind") == "tool" && S(entry, "tool") == "Agent" {
-			card = entry
-			break
-		}
-	}
+	card := codexAgentCard(parent.Entries, entryID)
 	if card == nil {
 		return "", &HTTPError{404, "Codex subagent not found"}
 	}
 	parentSID := S(parent.Info, "id")
-	parentThread := S(parent.Info, "externalId")
-	if parentThread == "" {
-		parentThread = S(parent.Info, "codexAgentThread")
-	}
-	start := providerAnswerList(card["codexAgentThreadIds"])
-	if len(start) == 0 {
-		if child, ok := strings.CutPrefix(entryID, "agent:"); ok && child != "" {
-			start = []string{child}
-		}
-	}
-	ids := codexAgentThreads(start, parentThread)
+	parentThread := cmp.Or(S(parent.Info, "externalId"), S(parent.Info, "codexAgentThread"))
+	ids := codexAgentThreads(codexAgentCardThreads(card), parentThread)
 	if len(ids) == 0 {
 		ids = p.activeCodexAgentThreads(parentSID, entryID, parentThread)
 	}
 	if len(ids) == 0 && parentThread != "" {
-		p.mu.Lock()
-		desktop := p.desktop
-		p.mu.Unlock()
-		if desktop != nil {
+		if desktop := p.existingDesktop(); desktop != nil {
 			if state, err := desktop.currentState(parentThread); err == nil {
 				ids = codexAgentThreads(codexAgentThreadsInTurns(desktopTurns(state), entryID, true), parentThread)
 			}
 		}
-	}
-	if len(ids) == 0 && parentThread != "" {
-		w, err := p.ensureRPC(ctx)
-		if err == nil {
-			_, turns, err := p.readCodexHistory(ctx, w, parentThread)
-			if err == nil {
-				ids = codexAgentThreadsInTurns(turns, entryID, false)
+		if len(ids) == 0 {
+			if _, turns, err := p.readCodexHistory(ctx, parentThread); err == nil {
+				ids = codexAgentThreads(codexAgentThreadsInTurns(turns, entryID, false), parentThread)
+			}
+			if err := ctx.Err(); err != nil {
+				return "", err
 			}
 		}
-		if err := ctx.Err(); err != nil {
-			return "", err
-		}
-		ids = codexAgentThreads(ids, parentThread)
 	}
 	switch len(ids) {
 	case 0:
@@ -107,11 +178,7 @@ func (p *nativeProvider) resolveCodexAgentThread(ctx context.Context, parent *Re
 func codexAgentThreadsInTurns(turns []M, entryID string, desktop bool) []string {
 	var threads []string
 	for _, turn := range turns {
-		items := providerRows(turn["items"])
-		if desktop {
-			items = desktopMessages(items)
-		}
-		for _, item := range items {
+		for _, item := range codexTurnItems(turn, desktop) {
 			if S(item, "id") == entryID {
 				threads = append(threads, codexAgentItemThreads(item)...)
 			}
@@ -131,10 +198,7 @@ func (p *nativeProvider) activeCodexAgentThreads(sid, card, parent string) []str
 		}
 		runtime.mu.Unlock()
 	}
-	p.mu.Lock()
-	desktop := p.desktop
-	p.mu.Unlock()
-	if desktop != nil {
+	if desktop := p.existingDesktop(); desktop != nil {
 		desktop.mu.Lock()
 		for child, binding := range desktop.follows {
 			if binding.sid == sid && binding.parent == card {

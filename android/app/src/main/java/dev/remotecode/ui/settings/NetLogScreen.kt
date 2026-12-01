@@ -1,6 +1,8 @@
 package dev.remotecode.ui.settings
 
+import dev.remotecode.ui.common.BackScaffold
 import dev.remotecode.R
+import dev.remotecode.ui.common.copyPlainText
 
 import dev.remotecode.i18n.appString
 import androidx.compose.ui.res.stringResource
@@ -26,15 +28,11 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.ui.unit.sp
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.automirrored.rounded.Chat
 import androidx.compose.material.icons.rounded.AddComment
@@ -71,14 +69,11 @@ import androidx.compose.material.icons.rounded.Update
 import androidx.compose.material.icons.rounded.QuestionAnswer
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -101,6 +96,7 @@ import dev.remotecode.data.NetKind
 import dev.remotecode.data.NetLog
 import dev.remotecode.data.NetLogEntry
 import dev.remotecode.data.Meta
+import dev.remotecode.data.projectFileSize as sizeText
 import dev.remotecode.data.routeLabel
 import dev.remotecode.ui.theme.Mono
 import java.text.SimpleDateFormat
@@ -172,16 +168,13 @@ private fun entryLabel(kind: String?): String = when (kind) {
     else -> appString(R.string.screen_net_log_045)
 }
 
-private enum class Filter(private val labelResource: Int) {
-    ALL(R.string.screen_net_log_046), API(R.string.screen_net_log_api), LIVE(R.string.screen_net_log_047), ERROR(R.string.screen_net_log_048);
+private enum class Filter(private val labelResource: Int, val matches: (NetLogEntry) -> Boolean) {
+    ALL(R.string.screen_net_log_046, { true }),
+    API(R.string.screen_net_log_api, { it.kind == NetKind.API }),
+    LIVE(R.string.screen_net_log_047, { it.kind != NetKind.API }),
+    ERROR(R.string.screen_net_log_048, { !it.ok });
 
     val label: String get() = appString(labelResource)
-}
-
-private fun sizeText(n: Long): String = when {
-    n >= 1_048_576 -> "%.1f MB".format(n / 1_048_576.0)
-    n >= 1024 -> "%.1f KB".format(n / 1024.0)
-    else -> "$n B"
 }
 
 @Composable
@@ -194,47 +187,26 @@ fun NetLogScreen(onBack: () -> Unit) {
     var filter by rememberSaveable { mutableStateOf(Filter.ALL) }
     var paused by remember { mutableStateOf(NetLog.paused) }
     val haptics = dev.remotecode.ui.common.rememberHaptics()
-    val shown = entries.asReversed().filter {
-        when (filter) {
-            Filter.ALL -> true
-            Filter.API -> it.kind == NetKind.API
-            Filter.LIVE -> it.kind != NetKind.API
-            Filter.ERROR -> !it.ok
-        }
-    }
+    val shown = entries.asReversed().filter(filter.matches)
     val list = rememberLazyListState()
     LaunchedEffect(entries.size) { if (!list.isScrollInProgress && list.firstVisibleItemIndex == 0 && list.firstVisibleItemScrollOffset == 0) list.scrollToItem(0) }
 
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = { Text(stringResource(R.string.screen_net_log_049)) },
-                navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, stringResource(R.string.screen_net_log_050)) } },
-                actions = {
-                    IconButton(onClick = { haptics.toggle(!paused); paused = !paused; NetLog.paused = paused }) {
-                        Icon(if (paused) Icons.Rounded.PlayArrow else Icons.Rounded.Pause, if (paused) appString(R.string.screen_net_log_051) else appString(R.string.screen_net_log_052))
-                    }
-                    IconButton(onClick = { haptics.reject(); NetLog.clear() }) { Icon(Icons.Rounded.DeleteSweep, stringResource(R.string.screen_net_log_053)) }
-                    IconButton(onClick = { haptics.tick(); repo.reconnectNow() }) { Icon(Icons.Rounded.Refresh, stringResource(R.string.screen_net_log_054)) }
-                },
-            )
-        },
-    ) { pad ->
+    BackScaffold(R.string.screen_net_log_049, onBack, R.string.screen_net_log_050, actions = {
+        IconButton(onClick = { haptics.toggle(!paused); paused = !paused; NetLog.paused = paused }) {
+            Icon(if (paused) Icons.Rounded.PlayArrow else Icons.Rounded.Pause, if (paused) appString(R.string.screen_net_log_051) else appString(R.string.screen_net_log_052))
+        }
+        IconButton(onClick = { haptics.reject(); NetLog.clear() }) { Icon(Icons.Rounded.DeleteSweep, stringResource(R.string.screen_net_log_053)) }
+        IconButton(onClick = { haptics.tick(); repo.reconnectNow() }) { Icon(Icons.Rounded.Refresh, stringResource(R.string.screen_net_log_054)) }
+    }) { pad ->
         Box(Modifier.padding(pad).fillMaxSize()) {
             LazyColumn(state = list, contentPadding = PaddingValues(start = 12.dp, end = 24.dp, top = 4.dp, bottom = 32.dp), modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 item { Summary(entries, conn, route, paused, meta) }
                 item {
-                    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Filter.entries.forEach { f ->
-                            val n = when (f) {
-                                Filter.ALL -> entries.size
-                                Filter.API -> entries.count { it.kind == NetKind.API }
-                                Filter.LIVE -> entries.count { it.kind != NetKind.API }
-                                Filter.ERROR -> entries.count { !it.ok }
-                            }
-                            FilterChip(selected = filter == f, onClick = { haptics.tick(); filter = f }, label = { Text("${f.label} $n") })
-                        }
-                    }
+                    ChoiceChips(Filter.entries, { filter == it }, { f ->
+                        val count = if (f == Filter.ALL) entries.size else entries.count(f.matches)
+                        "${f.label} $count"
+                    }, modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(vertical = 4.dp),
+                        wrap = false) { haptics.tick(); filter = it }
                 }
                 if (shown.isEmpty()) {
                     item { Text(stringResource(R.string.screen_net_log_055), color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(24.dp)) }
@@ -274,7 +246,7 @@ private fun Summary(entries: List<NetLogEntry>, conn: ConnState, route: String?,
             }
             meta?.let { server ->
                 Text(
-                    listOfNotNull(appString(R.string.screen_net_log_062, server.version), server.startedAt?.let { appString(R.string.screen_net_log_063, startedText(it)) }).joinToString(" · "),
+                    listOfNotNull(appString(R.string.screen_net_log_062, server.version), server.startedAt?.let { appString(R.string.screen_net_log_063, serverStartedText(it)) }).joinToString(" · "),
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -307,9 +279,9 @@ private fun LogRow(e: NetLogEntry) {
     ) {
         Column(Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Box(Modifier.size(34.dp).clip(CircleShape).background(color.copy(alpha = 0.16f)), contentAlignment = Alignment.Center) {
-                    Icon(look.icon, null, Modifier.size(18.dp), tint = color)
-                }
+                dev.remotecode.ui.common.ShapedDecorativeIcon(
+                    look.icon, CircleShape, 34.dp, color.copy(alpha = 0.16f), color, iconModifier = Modifier.size(18.dp),
+                )
                 Spacer(Modifier.width(12.dp))
                 Column(Modifier.weight(1f)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -342,39 +314,36 @@ private fun LogRow(e: NetLogEntry) {
             }
             if (open) {
                 Column(Modifier.padding(start = 46.dp, top = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    SelectionContainer {
-                        Text(
-                            listOfNotNull(
-                                e.method?.let { "${it} ${e.path.orEmpty()}" },
-                                e.status?.let { appString(R.string.screen_net_log_065, it) },
-                                e.bytes?.let { appString(R.string.screen_net_log_066, sizeText(it)) },
-                                e.note?.let { (if (e.ok) "" else appString(R.string.screen_net_log_067)) + it },
-                                e.timing?.let { timing ->
-                                    listOfNotNull(
-                                        if (timing.cacheHit) appString(R.string.screen_net_log_068) else null,
-                                        appString(R.string.screen_net_log_069, timing.headersMs),
-                                        timing.queueMs?.let { appString(R.string.screen_net_log_070, it) },
-                                        timing.dnsMs?.let { "DNS: $it ms" },
-                                        timing.connectMs?.let { appString(R.string.screen_net_log_071, it) },
-                                        timing.tlsMs?.let { appString(R.string.screen_net_log_072, it) },
-                                        timing.connectionWaitMs?.let { appString(R.string.screen_net_log_073, it) },
-                                        timing.reusedConnection?.let { if (it) appString(R.string.screen_net_log_074) else appString(R.string.screen_net_log_075) },
-                                        timing.serverMs?.let { appString(R.string.screen_net_log_076, durationText(it)) },
-                                        timing.serverHandlerMs?.takeIf { it > 0 }?.let { appString(R.string.screen_net_log_077, durationText(it)) },
-                                        timing.serverJsonMs?.takeIf { it > 0 }?.let { appString(R.string.screen_net_log_078, durationText(it)) },
-                                        timing.serverGzipMs?.takeIf { it > 0 }?.let { appString(R.string.screen_net_log_079, durationText(it)) },
-                                        appString(R.string.screen_net_log_080, timing.bodyMs),
-                                        e.ms?.let { (it - timing.headersMs - timing.bodyMs).coerceAtLeast(0) }?.takeIf { it > 0 }?.let { appString(R.string.screen_net_log_081, it) },
-                                        timing.wireBytes?.let { appString(R.string.screen_net_log_082, sizeText(it)) },
-                                        timing.serverVersion?.let { appString(R.string.screen_net_log_083, it) },
-                                        timing.serverStartedAt?.let { appString(R.string.screen_net_log_084, startedText(it)) },
-                                        timing.serverInstance?.let { appString(R.string.screen_net_log_085, it.take(8)) },
-                                    ).joinToString("\n")
-                                },
-                            ).joinToString("\n"),
-                            style = MaterialTheme.typography.bodySmall.copy(fontFamily = Mono),
-                        )
-                    }
+                    ManagedCodePreview(
+                        listOfNotNull(
+                            e.method?.let { "${it} ${e.path.orEmpty()}" },
+                            e.status?.let { appString(R.string.screen_net_log_065, it) },
+                            e.bytes?.let { appString(R.string.screen_net_log_066, sizeText(it)) },
+                            e.note?.let { (if (e.ok) "" else appString(R.string.screen_net_log_067)) + it },
+                            e.timing?.let { timing ->
+                                listOfNotNull(
+                                    if (timing.cacheHit) appString(R.string.screen_net_log_068) else null,
+                                    appString(R.string.screen_net_log_069, timing.headersMs),
+                                    timing.queueMs?.let { appString(R.string.screen_net_log_070, it) },
+                                    timing.dnsMs?.let { "DNS: $it ms" },
+                                    timing.connectMs?.let { appString(R.string.screen_net_log_071, it) },
+                                    timing.tlsMs?.let { appString(R.string.screen_net_log_072, it) },
+                                    timing.connectionWaitMs?.let { appString(R.string.screen_net_log_073, it) },
+                                    timing.reusedConnection?.let { if (it) appString(R.string.screen_net_log_074) else appString(R.string.screen_net_log_075) },
+                                    timing.serverMs?.let { appString(R.string.screen_net_log_076, durationText(it)) },
+                                    timing.serverHandlerMs?.takeIf { it > 0 }?.let { appString(R.string.screen_net_log_077, durationText(it)) },
+                                    timing.serverJsonMs?.takeIf { it > 0 }?.let { appString(R.string.screen_net_log_078, durationText(it)) },
+                                    timing.serverGzipMs?.takeIf { it > 0 }?.let { appString(R.string.screen_net_log_079, durationText(it)) },
+                                    appString(R.string.screen_net_log_080, timing.bodyMs),
+                                    e.ms?.let { (it - timing.headersMs - timing.bodyMs).coerceAtLeast(0) }?.takeIf { it > 0 }?.let { appString(R.string.screen_net_log_081, it) },
+                                    timing.wireBytes?.let { appString(R.string.screen_net_log_082, sizeText(it)) },
+                                    timing.serverVersion?.let { appString(R.string.screen_net_log_083, it) },
+                                    timing.serverStartedAt?.let { appString(R.string.screen_net_log_084, serverStartedText(it)) },
+                                    timing.serverInstance?.let { appString(R.string.screen_net_log_085, it.take(8)) },
+                                ).joinToString("\n")
+                            },
+                        ).joinToString("\n"),
+                    )
                     e.request?.let { BodyBlock(appString(R.string.screen_net_log_086), it) }
                     e.response?.let { BodyBlock(if (e.kind == NetKind.API) appString(R.string.screen_net_log_087) else appString(R.string.screen_net_log_088), it) }
                     if (e.kind == NetKind.API && e.request == null && e.response == null && e.path?.let { it.startsWith("/api/media") || it.startsWith("/api/app/apk") } == true) {
@@ -388,7 +357,7 @@ private fun LogRow(e: NetLogEntry) {
 
 private fun durationText(ms: Double): String = if (ms < 10) "%.1f".format(Locale.JAPAN, ms) else "%.0f".format(Locale.JAPAN, ms)
 
-private fun startedText(at: Long): String = SimpleDateFormat("M/d H:mm:ss", Locale.JAPAN).format(Date(at))
+internal fun serverStartedText(at: Long): String = SimpleDateFormat("M/d H:mm:ss", Locale.JAPAN).format(Date(at))
 
 private val PrettyJson = kotlinx.serialization.json.Json { prettyPrint = true }
 
@@ -406,24 +375,17 @@ private fun BodyBlock(title: String, body: String) {
             Text(title, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary, modifier = Modifier.weight(1f))
             IconButton(
                 onClick = {
-                    val cm = context.getSystemService(android.content.ClipboardManager::class.java)
-                    cm?.setPrimaryClip(android.content.ClipData.newPlainText(title, text))
+                    context.copyPlainText(title, text)
                     haptics.tick()
                 },
                 modifier = Modifier.size(32.dp),
             ) { Icon(Icons.Rounded.ContentCopy, stringResource(R.string.screen_net_log_090), Modifier.size(16.dp)) }
         }
         Surface(color = MaterialTheme.colorScheme.surfaceContainerHighest, shape = RoundedCornerShape(10.dp), modifier = Modifier.fillMaxWidth()) {
-            SelectionContainer {
-                Text(
-                    text,
-                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = Mono, fontSize = 11.sp, lineHeight = 15.sp),
-                    modifier = Modifier
-                        .heightIn(max = 360.dp)
-                        .verticalScroll(rememberScrollState())
-                        .padding(10.dp),
-                )
-            }
+            ManagedCodePreview(
+                text, 360.dp, contentModifier = Modifier.padding(10.dp),
+                style = MaterialTheme.typography.bodySmall.copy(fontFamily = Mono, fontSize = 11.sp, lineHeight = 15.sp),
+            )
         }
     }
 }

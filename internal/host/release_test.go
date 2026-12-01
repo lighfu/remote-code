@@ -7,7 +7,9 @@ import (
 	"crypto/hmac"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -38,13 +40,14 @@ func TestReleaseTargetsAndManifestValidation(t *testing.T) {
 	if releaseValidateAPK(manifest) == nil {
 		t.Fatal("accepted wrong package")
 	}
-	if releaseCompare("0.18.0", "0.17.99") <= 0 || releaseCompare("1.0.0", "1.0.0") != 0 {
+	if releaseCompare("0.18.0", "0.17.99") <= 0 || releaseCompare("0.18.100", "0.18.99") <= 0 ||
+		releaseCompare("1.0.0", "1.0.0") != 0 || releaseCompare("1.0.0", "1.0") != 0 {
 		t.Fatal("version ordering")
 	}
 }
 
 func TestReleaseCandidatePreventsRollbackAndRetryLoops(t *testing.T) {
-	pointer := M{"highestVersion": "2.0.0", "failedVersions": []any{"2.0.1"}}
+	pointer := M{"highestVersion": "2.0.0", "failedVersions": []any{M{"version": "2.0.2"}, "2.0.1"}}
 	if releaseCandidateAllowed(pointer, "1.0.0", "1.5.0") {
 		t.Fatal("accepted downgrade below previous high water mark")
 	}
@@ -56,14 +59,34 @@ func TestReleaseCandidatePreventsRollbackAndRetryLoops(t *testing.T) {
 	}
 }
 
-func releaseTestZIP(t *testing.T, entries map[string]string) string {
-	t.Helper()
-	path := filepath.Join(t.TempDir(), "test.zip")
-	f, e := os.Create(path)
-	if e != nil {
-		t.Fatal(e)
+func TestReleaseDownloadChecksMetadataBeforeRequest(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	const name = "remote-code-v1.2.3.apk"
+	asset := M{
+		"name": name, "state": "uploaded", "size": 1, "digest": "sha256:" + fileDigest([]byte("x")),
+		"browser_download_url": "https://github.com/" + releaseRepository + "/releases/download/v1.2.3/" + name,
 	}
-	z := zip.NewWriter(f)
+	release := M{"tag_name": "v1.2.3", "assets": []any{asset}}
+	expected := &releaseAssetExpectation{M{"bytes": 2, "sha256": fileDigest([]byte("x"))}, "manifest mismatch"}
+	if _, err := releaseDownloadAsset(ctx, release, name, 10, expected); err == nil || err.Error() != expected.mismatch {
+		t.Fatalf("manifest check did not stop the request: %v", err)
+	}
+	expected.descriptor["bytes"] = 1
+	if _, err := releaseDownloadAsset(ctx, release, name, 10, expected); !errors.Is(err, context.Canceled) {
+		t.Fatalf("matching descriptor did not reach the canceled download: %v", err)
+	}
+	expected.descriptor["bytes"] = 2
+	release["assets"] = []any{asset, asset}
+	if _, err := releaseDownloadAsset(ctx, release, name, 10, expected); err == nil || err.Error() != "duplicate release asset" {
+		t.Fatalf("unexpected duplicate error: %v", err)
+	}
+}
+
+func releaseTestZIP(t *testing.T, entries map[string]string) []byte {
+	t.Helper()
+	var buffer bytes.Buffer
+	z := zip.NewWriter(&buffer)
 	for name, text := range entries {
 		w, e := z.Create(name)
 		if e != nil {
@@ -71,11 +94,10 @@ func releaseTestZIP(t *testing.T, entries map[string]string) string {
 		}
 		w.Write([]byte(text))
 	}
-	if e = z.Close(); e != nil {
+	if e := z.Close(); e != nil {
 		t.Fatal(e)
 	}
-	f.Close()
-	return path
+	return buffer.Bytes()
 }
 func TestNativeReleaseExtractionStaysWithinVersion(t *testing.T) {
 	root := t.TempDir()
@@ -111,14 +133,14 @@ func TestNativeReleaseExtractionRejectsUnsafeZIP(t *testing.T) {
 func TestAPKSnapshotChecksDigest(t *testing.T) {
 	dir := t.TempDir()
 	content := []byte("test APK bytes")
-	manifest := M{"schemaVersion": 1, "repository": releaseRepository, "platform": "android", "applicationId": releaseApplicationID, "versionName": "1.0.0", "versionCode": 1, "apk": M{"name": "remote-code-v1.0.0.apk", "bytes": len(content), "sha256": releaseHash(content)}}
+	manifest := M{"schemaVersion": 1, "repository": releaseRepository, "platform": "android", "applicationId": releaseApplicationID, "versionName": "1.0.0", "versionCode": 1, "apk": M{"name": "remote-code-v1.0.0.apk", "bytes": len(content), "sha256": fileDigest(content)}}
 	path := filepath.Join(dir, "remote-code-v1.0.0.apk")
 	os.WriteFile(path, content, 0600)
-	if _, e := releaseSnapshot(dir, manifest); e != nil {
+	if _, e := readReleaseAPK(path, nil, manifest); e != nil {
 		t.Fatal(e)
 	}
 	os.WriteFile(path, bytes.Repeat([]byte{'x'}, len(content)), 0600)
-	if _, e := releaseSnapshot(dir, manifest); e == nil {
+	if _, e := readReleaseAPK(path, nil, manifest); e == nil {
 		t.Fatal("accepted modified APK")
 	}
 }
@@ -135,7 +157,7 @@ func TestAPKDownloadUsesSourceReleaseBuild(t *testing.T) {
 	readAPK := func(content string) {
 		t.Helper()
 		response := testRequest(a, http.MethodGet, path, "")
-		if response.Code != http.StatusOK || response.Body.String() != content || response.Header().Get("X-APK-SHA256") != releaseHash([]byte(content)) {
+		if response.Code != http.StatusOK || response.Body.String() != content || response.Header().Get("X-APK-SHA256") != fileDigest([]byte(content)) {
 			t.Fatalf("wrong APK download response: status=%d size=%d", response.Code, response.Body.Len())
 		}
 	}
@@ -165,6 +187,8 @@ func TestAPKDownloadUsesSourceReleaseBuild(t *testing.T) {
 	}
 	writeMetadata()
 	writeAPK("first release")
+	// The same path is an invalid release manifest and a valid development build record.
+	t.Setenv("REMOTE_CODE_APK_MANIFEST", filepath.Join(dir, "output-metadata.json"))
 	readAPK("first release")
 	writeAPK("rebuilt release with the same version")
 	readAPK("rebuilt release with the same version")
@@ -192,7 +216,7 @@ func TestAPKDownloadRevalidatesNativeAndLegacyCache(t *testing.T) {
 	makeAPK := func(version string, code int, content string, legacy bool) string {
 		t.Helper()
 		name := "remote-code-v" + version + ".apk"
-		hash := releaseHash([]byte(content))
+		hash := fileDigest([]byte(content))
 		manifest := M{"schemaVersion": 1, "repository": releaseRepository, "platform": "android", "applicationId": releaseApplicationID, "versionName": version, "versionCode": code, "apk": M{"name": name, "bytes": len(content), "sha256": hash}}
 		pointer := "remote-code-android.json"
 		if legacy {
@@ -221,7 +245,7 @@ func TestAPKDownloadRevalidatesNativeAndLegacyCache(t *testing.T) {
 			}
 			return
 		}
-		if !B(meta, "available") || S(meta, "sha256") != releaseHash([]byte(content)) || apk.Code != http.StatusOK || apk.Body.String() != content {
+		if !B(meta, "available") || S(meta, "sha256") != fileDigest([]byte(content)) || apk.Code != http.StatusOK || apk.Body.String() != content {
 			t.Fatalf("wrong APK fallback: metadata %s, HTTP %d, APK %q", status.Body, apk.Code, apk.Body.String())
 		}
 	}
@@ -296,6 +320,69 @@ func TestPortableSupervisorRetriesCrashAndHonorsStop(t *testing.T) {
 	requested := portableChildExit{err: ErrPortableRestart, started: true}
 	if err := supervisePortableChild(t.Context(), args, requested, 0, launch); !errors.Is(err, ErrPortableRestart) || attempts != 0 {
 		t.Fatalf("restart did not return control to the launcher: %d retries, %v", attempts, err)
+	}
+}
+
+func TestPortableStartupDistinguishesExitAndRestart(t *testing.T) {
+	unexpected := errors.New("child crashed")
+	for _, tc := range []struct {
+		name     string
+		child    error
+		canceled bool
+		want     string
+	}{
+		{name: "clean exit"},
+		{name: "crash", child: unexpected, want: "updated server exited before healthy startup"},
+		{name: "restart", child: ErrPortableRestart, want: ErrPortableRestart.Error()},
+		{name: "cancel", child: ErrPortableRestart, canceled: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if tc.canceled {
+				cancel()
+			}
+			finished := make(chan error, 1)
+			finished <- tc.child
+			ready, err := awaitPortableStartup(ctx, finished, func() error { t.Fatal("unexpected kill"); return nil }, func() bool { return false })
+			var message string
+			if err != nil {
+				message = err.Error()
+			}
+			if ready || message != tc.want {
+				t.Fatalf("ready = %v, error = %v, want %q", ready, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestPortableStartupVerifiesInstanceAndVersion(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/meta" || r.Header.Get("Authorization") != "Bearer test-token" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(M{"instanceId": "staged-instance", "version": "1.2.3"})
+	}))
+	defer server.Close()
+	t.Setenv("PORT", "")
+	data := t.TempDir()
+	if err := atomicJSON(filepath.Join(data, "config.json"), M{"port": server.Listener.Addr().(*net.TCPAddr).Port, "token": "test-token"}); err != nil {
+		t.Fatal(err)
+	}
+	if probePortableIdentity(t.Context(), data, "previous-instance", "1.2.3") || probePortableIdentity(t.Context(), data, "staged-instance", "1.2.2") {
+		t.Fatal("accepted the wrong instance or version")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	finished := make(chan error, 1)
+	stop := context.AfterFunc(ctx, func() { finished <- ctx.Err() })
+	defer stop()
+	ready, err := awaitPortableStartup(ctx, finished, func() error { t.Fatal("unexpected kill"); return nil }, func() bool {
+		return probePortableIdentity(ctx, data, "staged-instance", "1.2.3")
+	})
+	if !ready || err != nil {
+		t.Fatalf("matching child = %v, %v", ready, err)
 	}
 }
 

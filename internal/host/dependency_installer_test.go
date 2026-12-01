@@ -20,21 +20,26 @@ func TestDependencyInstallerSerializesAndDetectsWithoutRestart(t *testing.T) {
 		<-release
 		return nil
 	}
-	go func() { result <- installer.install(context.Background(), "codex", run, resolve) }()
+	if err := installer.begin(t.Context(), "codex"); err != nil {
+		t.Fatal(err)
+	}
+	go func() { result <- installer.run(t.Context(), "codex", run, resolve) }()
 	<-started
-	state := installer.snapshot(resolve)[1]
-	if state.Status != "Installing..." || !strings.Contains(state.Detail, "WinGet") {
+	states, running := installer.snapshotState(resolve)
+	state := states[1]
+	if !running || state.Status != "Installing..." || !strings.Contains(state.Detail, "WinGet") {
 		t.Fatal(state)
 	}
-	if err := installer.install(context.Background(), "claude", run, resolve); err == nil {
+	if err := installer.begin(t.Context(), "claude"); err == nil {
 		t.Fatal("Concurrent installer was started")
 	}
 	close(release)
 	if err := <-result; err != nil {
 		t.Fatal(err)
 	}
-	state = installer.snapshot(resolve)[1]
-	if state.Status != "Installed" || !state.Installed || state.Path != "/installed/codex.exe" {
+	states, running = installer.snapshotState(resolve)
+	state = states[1]
+	if running || state.Status != "Installed" || !state.Installed || state.Path != "/installed/codex.exe" {
 		t.Fatal(state)
 	}
 }
@@ -46,32 +51,38 @@ func TestDependencyInstallerFailureRetryAndVerification(t *testing.T) {
 		progress("Download failed: test server unreachable")
 		return errors.New("exit status 1")
 	}
-	if installer.install(context.Background(), "claude", run, missing) == nil {
+	installClaude := func(run func(context.Context, string, func(string)) error, resolve func(string) (string, error)) error {
+		if err := installer.begin(t.Context(), "claude"); err != nil {
+			t.Fatal(err)
+		}
+		return installer.run(t.Context(), "claude", run, resolve)
+	}
+	if installClaude(run, missing) == nil {
 		t.Fatal("Failure was accepted")
 	}
-	state := installer.snapshot(missing)[0]
+	states, _ := installer.snapshotState(missing)
+	state := states[0]
 	if state.Status != "Failed" || state.Installed || !strings.Contains(state.Detail, "unreachable") {
 		t.Fatal(state)
 	}
 	success := func(context.Context, string, func(string)) error { return nil }
-	if installer.install(context.Background(), "claude", success, missing) == nil {
+	if installClaude(success, missing) == nil {
 		t.Fatal("Exit 0 with missing executable was accepted")
 	}
 	found := func(string) (string, error) { return "/installed/claude.exe", nil }
-	if err := installer.install(context.Background(), "claude", success, found); err != nil {
+	if err := installClaude(success, found); err != nil {
 		t.Fatal("Retry failed", err)
 	}
-	if state := installer.snapshot(found)[0]; !state.Installed || state.Status != "Installed" {
+	states, _ = installer.snapshotState(found)
+	if state := states[0]; !state.Installed || state.Status != "Installed" {
 		t.Fatal(state)
 	}
-	called := false
-	runInvalid := func(context.Context, string, func(string)) error { called = true; return nil }
-	if installer.install(context.Background(), "bad; command", runInvalid, found) == nil || called {
+	if installer.begin(t.Context(), "bad; command") == nil {
 		t.Fatal("Invalid dependency reached the process runner")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if installer.install(ctx, "codex", runInvalid, found) == nil || called {
+	if installer.begin(ctx, "codex") == nil {
 		t.Fatal("Canceled request reached process runner")
 	}
 }

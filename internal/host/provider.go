@@ -3,10 +3,9 @@ package host
 import (
 	"cmp"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
+	"iter"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -32,7 +31,6 @@ type nativeSession struct {
 	codexTurnRevision             uint64
 	codexInactiveTurn             string
 	codexModeDirty                bool
-	blocks                        map[int]string
 	parents                       map[string]string
 	remote                        bool
 }
@@ -57,7 +55,7 @@ type nativeProvider struct {
 	modelsUntil         time.Time
 	modelsRefreshing    bool
 	commands            []M
-	claudeCommands      map[string]claudeCommandSnapshot
+	claudeCommands      map[string]*claudeCommandSnapshot
 	claudePC            claudePCState
 	claudeWatchAttempts map[string]time.Time
 	claudeRemoteConnect func(context.Context, string, func(M)) (*providerWire, error)
@@ -72,9 +70,9 @@ type nativeProvider struct {
 	historyUntil        time.Time
 	claudeHistory       map[string]claudeHistoryEntry
 	claudeWorkflow      claudeWorkflowActivityCache
+	codexAgents         codexAgentRolloutCache
 	transcriptMu        sync.Mutex
-	transcriptSeen      map[string]map[string]bool
-	transcriptSizes     map[string]int64
+	transcripts         map[string]*transcriptReadState
 	agyLogs             *agyLogHub
 	followers           map[string]context.CancelFunc
 	sides               map[string]*providerSide
@@ -85,8 +83,7 @@ func NewProvider(name string, store *Store, dataDir string) Provider {
 	if name == "claude" {
 		store.repairLegacyClaudeTaskNotifications()
 		store.repairClaudeWrapUpCards("")
-		p.repairLoadedClaudeSkillHistory()
-		p.repairLoadedClaudeTaskHistory()
+		p.repairLoadedClaudeHistory()
 	}
 	return p
 }
@@ -105,8 +102,8 @@ func (p *nativeProvider) Close() error {
 	}
 	for _, r := range p.sessions {
 		p.clearClaudeIdle(r)
-		if r.Wire() != nil {
-			wires[r.Wire()] = true
+		if wire := r.Wire(); wire != nil {
+			wires[wire] = true
 		}
 	}
 	for _, stop := range p.followers {
@@ -130,11 +127,7 @@ func (p *nativeProvider) Do(ctx context.Context, action string, rec *Record, bod
 	case "modes":
 		return providerModes(p.name), nil
 	case "manageRequest":
-		w, err := p.ensureRPC(ctx)
-		if err != nil {
-			return nil, err
-		}
-		return w.request(ctx, S(body, "method"), providerMap(body["params"]))
+		return p.requestRPC(ctx, S(body, "method"), providerMap(body["params"]))
 	case "listModels":
 		return p.listModels(ctx)
 	case "listCommands":
@@ -161,17 +154,12 @@ func (p *nativeProvider) Do(ctx context.Context, action string, rec *Record, bod
 		}
 	}
 	switch action {
-	case "send":
-		return nil, p.send(ctx, rec, body)
-	case "initialize":
-		_, err := p.ensure(ctx, rec)
-		return nil, err
+	case "send", "runCommand":
+		return nil, p.submitTurn(ctx, rec, action, body)
 	case "respond":
 		return nil, p.respond(rec, body)
-	case "importHistory":
-		return p.importHistory(ctx, rec)
-	case "rejoin":
-		if p.name == "codex" {
+	case "importHistory", "rejoin":
+		if p.name == "codex" && action == "rejoin" {
 			return p.rejoinCodex(ctx, rec)
 		}
 		return p.importHistory(ctx, rec)
@@ -183,17 +171,18 @@ func (p *nativeProvider) Do(ctx context.Context, action string, rec *Record, bod
 			if err := p.stopClaudePCBackground(ctx, rec); err != nil {
 				return nil, err
 			}
-			if err := p.detach(ctx, rec); err != nil {
-				return nil, err
-			}
+			p.detach(ctx, rec)
 			rec.Info["_takeover"] = true
 			p.store.Update(sid, M{"watching": false}, false)
 			p.store.Add(sid, M{"kind": "system", "level": "info", "text": "Took over this conversation. Please do not send from the PC session at the same time."})
 		}
+		fallthrough
+	case "initialize":
 		_, err := p.ensure(ctx, rec)
 		return nil, err
 	case "detach":
-		return nil, p.detach(ctx, rec)
+		p.detach(ctx, rec)
+		return nil, nil
 	case "interrupt":
 		if p.name == "claude" {
 			r, err := p.claudeWatchRuntime(ctx, rec)
@@ -212,15 +201,6 @@ func (p *nativeProvider) Do(ctx context.Context, action string, rec *Record, bod
 			return nil, r.Wire().write(M{"jsonrpc": "2.0", "method": "session/cancel", "params": M{"sessionId": r.External()}})
 		}
 		return nil, p.interruptCodex(ctx, sid, r)
-	case "runCommand":
-		if p.name == "codex" {
-			return nil, p.runCodexCommand(ctx, rec, S(body, "name"), S(body, "args"))
-		}
-		body["text"] = "/" + S(body, "name")
-		if a := S(body, "args"); a != "" {
-			body["text"] = S(body, "text") + " " + a
-		}
-		return nil, p.send(ctx, rec, body)
 	case "compact":
 		body["name"] = "compact"
 		body["args"] = S(body, "instructions")
@@ -263,20 +243,15 @@ func (p *nativeProvider) cacheFile(kind string) string {
 	return filepath.Join(p.data, kind+"-"+p.name+".json")
 }
 func (p *nativeProvider) saveCache(kind string, rows []M) {
-	record := M{"at": providerNow(), "list": rows}
+	record := M{"at": nowMS(), "list": rows}
 	if p.name == "codex" && kind == "models" {
 		record["schema"] = codexModelsCacheSchema
 	}
-	b, _ := json.Marshal(record)
-	_ = os.WriteFile(p.cacheFile(kind), b, 0600)
+	_ = atomicJSON(p.cacheFile(kind), record)
 }
 func (p *nativeProvider) loadCache(kind string) []M {
-	b, e := os.ReadFile(p.cacheFile(kind))
-	if e != nil {
-		return nil
-	}
-	var v M
-	if json.Unmarshal(b, &v) != nil {
+	v, err := readJSONFile[M](p.cacheFile(kind))
+	if err != nil {
 		return nil
 	}
 	if p.name == "codex" && kind == "models" && N(v, "schema") != codexModelsCacheSchema {
@@ -293,24 +268,22 @@ func (p *nativeProvider) settle(sid string, ok bool, text string) {
 	if rec == nil {
 		return
 	}
+	toolStatus := "done"
+	if !ok {
+		toolStatus = "error"
+	}
 	for _, e := range rec.Entries {
+		id, tool := S(e, "id"), S(e, "tool")
 		if B(e, "streaming") {
-			p.store.Patch(sid, S(e, "id"), M{"streaming": false})
+			p.store.Patch(sid, id, M{"streaming": false})
 		}
-		if S(e, "kind") == "tool" && S(e, "status") == "running" && S(e, "tool") != "Agent" {
-			if p.name == "claude" && S(e, "tool") == "Workflow" && B(e, "claudeTaskLaunched") {
-				continue
-			}
-			if p.name == "antigravity" && p.agyBackgroundEntry(sid, S(e, "id")) {
-				continue
-			}
-			status := "done"
-			if !ok {
-				status = "error"
-			}
-			// A background tool can report its own result after the snapshot was taken.
-			p.store.patchEntry(sid, S(e, "id"), M{"status": status}, "running")
+		if S(e, "kind") != "tool" || S(e, "status") != "running" || tool == "Agent" ||
+			p.name == "claude" && tool == "Workflow" && B(e, "claudeTaskLaunched") ||
+			p.name == "antigravity" && p.agyBackgroundEntry(sid, id) {
+			continue
 		}
+		// A background tool can report its own result after the snapshot was taken.
+		p.store.patchEntry(sid, id, M{"status": toolStatus}, "running")
 	}
 	p.store.Add(sid, M{"kind": "result", "ok": ok, "text": text})
 	status := "idle"
@@ -319,7 +292,19 @@ func (p *nativeProvider) settle(sid string, ok bool, text string) {
 	}
 	p.store.Update(sid, M{"status": status}, true)
 }
-func (p *nativeProvider) send(ctx context.Context, rec *Record, body M) error {
+func (p *nativeProvider) submitTurn(ctx context.Context, rec *Record, action string, body M) error {
+	var command, arguments string
+	if action == "runCommand" {
+		name, args := S(body, "name"), S(body, "args")
+		switch {
+		case p.name != "codex":
+			body["text"] = providerCommandText("/", name, args)
+		case name == "review" || name == "compact":
+			command, arguments, body = name, args, nil
+		default:
+			body = M{"text": providerCommandText("$", name, args)}
+		}
+	}
 	sid := S(rec.Info, "id")
 	r, err := p.ensure(ctx, rec)
 	if err != nil {
@@ -337,6 +322,10 @@ func (p *nativeProvider) send(ctx context.Context, rec *Record, body M) error {
 				return err
 			}
 		}
+	}
+	if command != "" {
+		p.recordLocalPrompt(sid, M{"kind": "user", "text": providerCommandText("/", command, arguments)})
+		return p.sendCodexTurnCommand(ctx, sid, r, command, arguments)
 	}
 	text := S(body, "text")
 	images := providerRows(body["images"])
@@ -365,12 +354,11 @@ func (p *nativeProvider) send(ctx context.Context, rec *Record, body M) error {
 	}
 	remoteClaude := p.name == "claude" && r.Remote()
 	if !remoteClaude {
-		p.store.Add(sid, entry)
-		p.store.Update(sid, M{"status": "running"}, true)
+		p.recordLocalPrompt(sid, entry)
 	}
 	switch p.name {
 	case "claude":
-		message := M{"type": "user", "session_id": r.External(), "origin": M{"kind": "human"}, "parent_tool_use_id": nil, "uuid": userID, "message": M{"role": "user", "content": content}}
+		message := claudeUserInput(r.External(), userID, content)
 		if now {
 			message["priority"] = "now"
 		}
@@ -387,6 +375,11 @@ func (p *nativeProvider) send(ctx context.Context, rec *Record, body M) error {
 	}
 }
 
+func (p *nativeProvider) recordLocalPrompt(sid string, entry M) {
+	p.store.Add(sid, entry)
+	p.store.Update(sid, M{"status": "running"}, true)
+}
+
 func (p *nativeProvider) promptContent(text string, images []M) ([]any, []string, error) {
 	content := make([]any, 0, 1+len(images))
 	if text != "" {
@@ -399,19 +392,16 @@ func (p *nativeProvider) promptContent(text string, images []M) ([]any, []string
 	var media []string
 	for _, image := range images {
 		data, mime := S(image, "data"), S(image, "mime")
-		id := MediaFromBase64(p.data, data, mime)
-		if id != "" && !slices.Contains(media, id) {
-			media = append(media, id)
-		}
+		path := storeBase64Image(p.data, data, mime)
+		media = appendUniqueMedia(media, MediaID(path))
 		switch p.name {
 		case "claude":
 			content = append(content, M{"type": "image", "source": M{"type": "base64", "media_type": mime, "data": data}})
 		case "antigravity":
 			content = append(content, M{"type": "image", "mimeType": mime, "data": data})
 		default:
-			path, err := attachmentPath(id)
-			if err != nil {
-				return nil, nil, err
+			if path == "" {
+				return nil, nil, errors.New("Failed to save image attachment")
 			}
 			content = append(content, M{"type": "localImage", "path": path})
 		}
@@ -421,25 +411,24 @@ func (p *nativeProvider) promptContent(text string, images []M) ([]any, []string
 func (p *nativeProvider) sendCodexPrompt(ctx context.Context, rec *Record, r *nativeSession, params M, turn string, turnRevision uint64) error {
 	sid := S(rec.Info, "id")
 	w := r.Wire()
+	requestID := codexPromptRequestPrefix + S(params, "clientUserMessageId")
 	wasSteering := turn != ""
 	for attempts := 0; turn != ""; attempts++ {
 		params["expectedTurnId"] = turn
-		_, err := w.request(ctx, "turn/steer", params)
+		_, err := w.requestWithID(ctx, requestID, "turn/steer", params)
 		if err == nil {
 			return nil
 		}
 		// Only retry when Codex confirms that it did not accept the input.
 		if !codexNoActiveTurn(err, "steer") {
-			p.failed(sid, err)
-			return err
+			return p.codexPromptError(sid, r, turnRevision, err)
 		}
 		if r.clearInactiveCodexTurn(turn) {
 			p.cancelTurnPending(sid, turn)
 		}
 		turn, turnRevision = r.codexTurn()
 		if turn != "" && attempts > 0 {
-			p.failed(sid, err)
-			return err
+			return p.codexPromptError(sid, r, turnRevision, err)
 		}
 	}
 	delete(params, "expectedTurnId")
@@ -462,24 +451,47 @@ func (p *nativeProvider) sendCodexPrompt(ctx context.Context, rec *Record, r *na
 	if effort := S(rec.Info, "effort"); effort != "" {
 		params["effort"] = effort
 	}
-	res, err := w.request(ctx, "turn/start", params)
+	res, err := w.requestWithID(ctx, requestID, "turn/start", params)
 	if err != nil {
 		if modeOverride {
 			r.mu.Lock()
 			r.codexModeDirty = true
 			r.mu.Unlock()
 		}
-		p.failed(sid, err)
-		return err
+		return p.codexPromptError(sid, r, turnRevision, err)
 	}
 	r.setCodexTurnFromReply(turnRevision, S(providerMap(res["turn"]), "id"))
 	return nil
 }
+
+func (p *nativeProvider) codexPromptError(sid string, r *nativeSession, revision uint64, err error) error {
+	if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+		p.failed(sid, err)
+		return err
+	}
+	// Losing the HTTP caller does not tell us whether Codex accepted the prompt.
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.turn == "" && r.codexTurnRevision == revision && p.store.codexPending(sid) == 0 {
+		p.store.Update(sid, M{"status": "idle"}, false)
+	}
+	return err
+}
+
 func providerMerge(a, b M) {
 	for k, v := range b {
 		a[k] = v
 	}
 }
+
+func appendDiffLines(out *strings.Builder, prefix string, lines iter.Seq[string]) {
+	for line := range lines {
+		out.WriteByte('\n')
+		out.WriteString(prefix)
+		out.WriteString(line)
+	}
+}
+
 func providerSummary(mode string) string {
 	if mode == "off" {
 		return "none"
@@ -489,43 +501,16 @@ func providerSummary(mode string) string {
 	}
 	return "detailed"
 }
-func providerThreadMode(mode string) M {
-	switch mode {
-	case "read-only":
-		return M{"approvalPolicy": "on-request", "sandbox": "read-only"}
-	case "auto":
-		return M{"approvalPolicy": "on-request", "sandbox": "workspace-write"}
-	case "untrusted":
-		return M{"approvalPolicy": "untrusted", "sandbox": "workspace-write"}
-	case "full":
-		return M{"approvalPolicy": "never", "sandbox": "danger-full-access"}
-	}
-	return M{}
-}
-func providerTurnMode(mode string) M {
-	m := providerThreadMode(mode)
-	sandbox := S(m, "sandbox")
-	delete(m, "sandbox")
-	switch sandbox {
-	case "read-only":
-		m["sandboxPolicy"] = M{"type": "readOnly", "networkAccess": false}
-	case "workspace-write":
-		m["sandboxPolicy"] = M{"type": "workspaceWrite", "writableRoots": []string{}, "networkAccess": false, "excludeTmpdirEnvVar": false, "excludeSlashTmp": false}
-	case "danger-full-access":
-		m["sandboxPolicy"] = M{"type": "dangerFullAccess"}
-	}
-	return m
-}
-func (p *nativeProvider) detach(ctx context.Context, rec *Record) error {
+func (p *nativeProvider) detach(ctx context.Context, rec *Record) {
 	sid := S(rec.Info, "id")
 	p.stopTranscriptFollower(sid)
 	p.cancelPending(sid)
 	p.mu.Lock()
-	r := p.removeSessionLocked(sid)
+	r := p.removeSessionLocked(sid, nil)
 	p.clearDisconnectedLocked(sid, true, "")
 	p.mu.Unlock()
 	if r == nil {
-		return nil
+		return
 	}
 	p.clearClaudeIdle(r)
 	if w := r.Wire(); w != nil {
@@ -538,8 +523,37 @@ func (p *nativeProvider) detach(ctx context.Context, rec *Record) error {
 			_, _ = w.request(ctx, "session/close", M{"sessionId": r.External()})
 		}
 	}
-	return nil
 }
+func sessionSetting(action string, body M) (patch M, claudeMethod string, claudeRequest M) {
+	switch action {
+	case "setMode":
+		mode := M{"mode": S(body, "mode")}
+		return mode, "set_permission_mode", mode
+	case "setThinking":
+		display := "summarized"
+		if S(body, "thinking") == "off" {
+			display = "omitted"
+		}
+		return M{"thinking": body["thinking"]}, "set_max_thinking_tokens", M{"max_thinking_tokens": nil, "thinking_display": display}
+	case "setModel", "setModelAndFastMode":
+		patch := M{"model": body["model"], "effort": body["effort"]}
+		if action == "setModelAndFastMode" {
+			patch["fastMode"] = B(body, "on") || B(body, "fastMode")
+		}
+		return patch, "set_model", M{"model": patch["model"]}
+	case "setFastMode":
+		fastMode := M{"fastMode": B(body, "on") || B(body, "fastMode")}
+		return fastMode, "apply_flag_settings", M{"settings": fastMode}
+	case "setCompactWindow":
+		tokens := body["tokens"]
+		return M{"compactWindow": tokens}, "apply_flag_settings", M{"settings": M{"autoCompactWindow": tokens}}
+	case "setUltra":
+		on := B(body, "on") || B(body, "ultra")
+		return M{"ultra": on}, "apply_flag_settings", M{"settings": M{"ultracode": on}}
+	}
+	return M{}, "", M{}
+}
+
 func (p *nativeProvider) configure(ctx context.Context, rec *Record, action string, body M) error {
 	sid := S(rec.Info, "id")
 	if p.name == "antigravity" {
@@ -550,43 +564,12 @@ func (p *nativeProvider) configure(ctx context.Context, rec *Record, action stri
 			return errors.New("This setting is not supported by Antigravity")
 		}
 	}
+	patch, method, request := sessionSetting(action, body)
 	if p.name == "codex" && action == "setFastMode" {
-		return p.configureCodexFastMode(ctx, rec, B(body, "on") || B(body, "fastMode"))
+		return p.configureCodexFastMode(ctx, rec, B(patch, "fastMode"))
 	}
-	patch := M{}
-	request := M{}
-	method := ""
-	switch action {
-	case "setMode":
-		patch["mode"] = S(body, "mode")
-		method = "set_permission_mode"
-		request["mode"] = patch["mode"]
-	case "setThinking":
-		patch["thinking"] = S(body, "thinking")
-		method = "set_max_thinking_tokens"
-		request["max_thinking_tokens"] = nil
-		request["thinking_display"] = "summarized"
-		if S(body, "thinking") == "off" {
-			request["thinking_display"] = "omitted"
-		}
-	case "setModel":
-		patch["model"] = body["model"]
-		patch["effort"] = body["effort"]
-		method = "set_model"
-		request["model"] = body["model"]
-	case "setFastMode":
-		on := B(body, "on") || B(body, "fastMode")
-		patch["fastMode"] = on
-		method = "apply_flag_settings"
-		request["settings"] = M{"fastMode": on}
-	case "setCompactWindow":
-		patch["compactWindow"] = body["tokens"]
-		method = "apply_flag_settings"
-		request["settings"] = M{"autoCompactWindow": body["tokens"]}
-	case "setUltra":
-		patch["ultra"] = B(body, "on") || B(body, "ultra")
-		method = "apply_flag_settings"
-		request["settings"] = M{"ultracode": patch["ultra"]}
+	if action == "setThinking" {
+		patch["thinking"] = S(patch, "thinking")
 	}
 	r := p.session(sid)
 	if p.name == "claude" && r == nil && B(rec.Info, "watching") && action != "setThinking" {
@@ -596,30 +579,24 @@ func (p *nativeProvider) configure(ctx context.Context, rec *Record, action stri
 			return err
 		}
 	}
-	if r != nil {
-		if p.name == "claude" {
-			if action == "setCompactWindow" && r.Remote() {
-				if err := p.sendClaudeAutoCompact(r, body["tokens"]); err != nil {
-					return err
-				}
-			} else {
-				if _, err := r.Wire().request(ctx, method, request); err != nil {
-					return err
-				}
+	if r != nil && p.name == "claude" {
+		var err error
+		if action == "setCompactWindow" && r.Remote() {
+			err = p.sendClaudeAutoCompact(r, patch["compactWindow"])
+		} else {
+			_, err = r.Wire().request(ctx, method, request)
+		}
+		if err != nil {
+			return err
+		}
+		if action == "setModel" && S(body, "effort") != "" {
+			if _, err := r.Wire().request(ctx, "apply_flag_settings", M{"settings": M{"effortLevel": body["effort"]}}); err != nil {
+				return err
 			}
-			if action == "setModel" && S(body, "effort") != "" {
-				if _, err := r.Wire().request(ctx, "apply_flag_settings", M{"settings": M{"effortLevel": body["effort"]}}); err != nil {
-					return err
-				}
-			}
-		} else if p.name == "antigravity" && action == "setModel" {
-			for _, option := range []struct{ key, configID string }{{"model", "model"}, {"effort", "thought_level"}} {
-				if val := S(body, option.key); val != "" {
-					if _, err := r.Wire().request(ctx, "session/set_config_option", M{"sessionId": r.External(), "configId": option.configID, "value": val}); err != nil {
-						return err
-					}
-				}
-			}
+		}
+	} else if r != nil && p.name == "antigravity" && action == "setModel" {
+		if err := r.applyAgyModelSettings(ctx, body, nil); err != nil {
+			return err
 		}
 	}
 	p.store.Update(sid, patch, false)
@@ -635,16 +612,12 @@ func (p *nativeProvider) contextDetail(ctx context.Context, rec *Record) (any, e
 		return p.claudeContextDetail(ctx, rec)
 	}
 	c := providerMap(rec.Info["context"])
-	max := N(c, "max")
+	window := N(c, "max")
 	used := N(c, "used")
-	if max <= 0 {
+	if window <= 0 {
 		return nil, errors.New("Context size is not known yet")
 	}
-	return M{"model": rec.Info["model"], "totalTokens": used, "maxTokens": max, "percentage": 100 * used / max, "isAutoCompactEnabled": false, "estimated": true, "categories": []M{{"id": "messages", "name": "Conversation", "tokens": used, "kind": "estimated", "color": ""}, {"id": "free_space", "name": "Available", "tokens": max - used, "kind": "free", "color": ""}}, "mcpServers": []M{}, "memoryFiles": []M{}, "skills": []M{}, "agents": []M{}, "messages": nil}, nil
-}
-
-func (r *nativeSession) claudeContextUsage(ctx context.Context) (any, error) {
-	return r.Wire().claudeContextUsage(ctx)
+	return estimatedContextDetails(estimatedContext(rec.Info["model"], used, window, window-used, nil)), nil
 }
 
 func (w *providerWire) claudeContextUsage(ctx context.Context) (M, error) {
@@ -701,13 +674,7 @@ func (p *nativeProvider) rewind(ctx context.Context, rec *Record, body M) (any, 
 		return nil, errors.New("Conversation has not started yet")
 	}
 	entryID := S(body, "entryId")
-	index := -1
-	for i, e := range rec.Entries {
-		if S(e, "id") == entryID && S(e, "kind") == "user" {
-			index = i
-			break
-		}
-	}
+	index := slices.IndexFunc(rec.Entries, func(e M) bool { return S(e, "id") == entryID && S(e, "kind") == "user" })
 	if index < 0 {
 		return nil, errors.New("Message to rewind was not found")
 	}
@@ -738,7 +705,7 @@ func (p *nativeProvider) rewind(ctx context.Context, rec *Record, body M) (any, 
 			result["filesChanged"] = files
 		}
 	}
-	_ = p.detach(ctx, rec)
+	p.detach(ctx, rec)
 	patch := M{"resumeAt": prompt.Parent}
 	if prompt.Parent == "" {
 		patch = M{"externalId": nil, "resumeAt": nil, "context": nil}

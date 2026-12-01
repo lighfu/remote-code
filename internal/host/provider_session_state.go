@@ -1,23 +1,32 @@
 package host
 
-func (p *nativeProvider) refreshPendingState(sid string) {
-	p.mu.Lock()
+func (p *nativeProvider) pendingCountLocked(sid string) int {
 	count := 0
 	for _, q := range p.pending {
 		if q.sid == sid {
 			count++
 		}
 	}
-	p.mu.Unlock()
-	patch := M{"pending": count}
-	if rec := p.store.Get(sid); rec != nil {
-		if count > 0 {
-			patch["status"] = "waiting"
-		} else if S(rec.Info, "status") == "waiting" {
-			patch["status"] = "running"
-		}
-	}
-	p.store.Update(sid, patch, false)
+	return count
+}
+
+func (p *nativeProvider) addPending(id string, q nativePending, entry M) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	q.entry = S(p.store.Add(q.sid, entry), "id")
+	p.pending[id] = q
+	p.publishPendingLocked(q.sid, M{})
+}
+
+func (p *nativeProvider) publishPendingLocked(sid string, patch M) {
+	p.store.updatePending(sid, p.pendingCountLocked(sid), true, patch)
+}
+
+func (p *nativeProvider) applyPendingAnswer(q nativePending, entry, session M) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.store.Patch(q.sid, q.entry, entry)
+	p.publishPendingLocked(q.sid, session)
 }
 
 func (r *nativeSession) External() string     { r.mu.Lock(); defer r.mu.Unlock(); return r.external }
@@ -33,10 +42,6 @@ func (r *nativeSession) Wire() *providerWire     { r.mu.Lock(); defer r.mu.Unloc
 func (r *nativeSession) SetWire(v *providerWire) { r.mu.Lock(); r.wire = v; r.mu.Unlock() }
 func (r *nativeSession) Remote() bool            { r.mu.Lock(); defer r.mu.Unlock(); return r.remote }
 func (r *nativeSession) SetRemote(v bool)        { r.mu.Lock(); r.remote = v; r.mu.Unlock() }
-func (r *nativeSession) TextID() string          { r.mu.Lock(); defer r.mu.Unlock(); return r.text }
-func (r *nativeSession) SetTextID(v string)      { r.mu.Lock(); r.text = v; r.mu.Unlock() }
-func (r *nativeSession) ThoughtID() string       { r.mu.Lock(); defer r.mu.Unlock(); return r.thought }
-func (r *nativeSession) SetThoughtID(v string)   { r.mu.Lock(); r.thought = v; r.mu.Unlock() }
 func (r *nativeSession) Parent(key string) string {
 	r.mu.Lock()
 	defer r.mu.Unlock()

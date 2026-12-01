@@ -2,11 +2,12 @@ package host
 
 import (
 	"context"
+	stdmaps "maps"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
-	"sync"
 	"time"
 )
 
@@ -25,18 +26,14 @@ func (a *App) startFolderHistoryRefresh() {
 }
 
 func (a *App) refreshFolderHistory() {
-	var requests sync.WaitGroup
-	for name, provider := range a.Providers {
-		requests.Go(func() {
-			ctx, cancel := context.WithTimeout(a.taskCtx, 20*time.Second)
-			defer cancel()
-			value, err := provider.Do(ctx, "listHistory", nil, M{})
-			if err == nil {
-				a.rememberFolderHistory(name, maps(value))
-			}
-		})
-	}
-	requests.Wait()
+	names := slices.Collect(stdmaps.Keys(a.Providers))
+	runBounded(context.Background(), names, len(names), func(name string) {
+		ctx, cancel := context.WithTimeout(a.taskCtx, 20*time.Second)
+		defer cancel()
+		if value, err := a.Providers[name].Do(ctx, "listHistory", nil, M{}); err == nil {
+			a.rememberFolderHistory(name, maps(value))
+		}
+	})
 	a.mu.Lock()
 	a.folderReading = false
 	a.folderReadAt = time.Now()
@@ -90,18 +87,12 @@ func (a *App) recentFolders() []M {
 		add(folderUse{path: S(session, "cwd"), provider: S(session, "provider"), at: N(session, "updatedAt")})
 	}
 	a.mu.Lock()
-	pcFolders := []folderUse{}
-	for _, folders := range a.folderHistory {
-		pcFolders = append(pcFolders, folders...)
-	}
+	pcFolders := slices.Concat(slices.Collect(stdmaps.Values(a.folderHistory))...)
 	a.mu.Unlock()
 	for _, use := range pcFolders {
 		add(use)
 	}
-	rows := make([]*recent, 0, len(byPath))
-	for _, row := range byPath {
-		rows = append(rows, row)
-	}
+	rows := slices.Collect(stdmaps.Values(byPath))
 	sort.Slice(rows, func(i, j int) bool {
 		if rows[i].lastUsed == rows[j].lastUsed {
 			return rows[i].path < rows[j].path
@@ -110,17 +101,15 @@ func (a *App) recentFolders() []M {
 	})
 	result := []M{}
 	for _, row := range rows {
-		if !isDirectory(row.path) {
-			continue
-		}
-		providers := make([]string, 0, len(row.providers))
-		for name := range row.providers {
-			providers = append(providers, name)
-		}
-		sort.Strings(providers)
-		result = append(result, M{"path": row.path, "name": filepath.Base(row.path), "lastUsed": row.lastUsed, "count": row.count, "providers": providers, "git": hasGitFolder(row.path)})
-		if len(result) == 30 {
-			break
+		if isDirectory(row.path) {
+			folder := describeFolder(row.path)
+			providers := slices.AppendSeq([]string{}, stdmaps.Keys(row.providers))
+			slices.Sort(providers)
+			folder["lastUsed"], folder["count"], folder["providers"] = row.lastUsed, row.count, providers
+			result = append(result, folder)
+			if len(result) == 30 {
+				break
+			}
 		}
 	}
 	return result
@@ -143,7 +132,7 @@ func quickFolderRoots(home string) []M {
 	return roots
 }
 
-func hasGitFolder(path string) bool {
+func describeFolder(path string) M {
 	_, err := os.Stat(filepath.Join(path, ".git"))
-	return err == nil
+	return M{"path": path, "name": filepath.Base(path), "git": err == nil}
 }

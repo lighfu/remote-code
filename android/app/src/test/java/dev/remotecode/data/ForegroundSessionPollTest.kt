@@ -22,7 +22,7 @@ class ForegroundSessionPollTest {
         var calls = 0
         var cancellations = 0
         val poll = launch {
-            targets.pollForegroundSession(60_000) {
+            targets.pollForegroundSession({ 60_000 }) { _, _ ->
                 calls++
                 started.complete(Unit)
                 try { release.await() }
@@ -43,7 +43,7 @@ class ForegroundSessionPollTest {
         val started = Channel<String>(Channel.UNLIMITED)
         val stopped = CompletableDeferred<Unit>()
         val poll = launch {
-            targets.pollForegroundSession(60_000) { target ->
+            targets.pollForegroundSession({ 60_000 }) { target, _ ->
                 started.send(target)
                 try { awaitCancellation() }
                 finally { stopped.complete(Unit) }
@@ -61,7 +61,7 @@ class ForegroundSessionPollTest {
     @Test fun switchingSessionOrServerInterruptsTheInterval() = runBlocking {
         val targets = MutableStateFlow<String?>("pc-a/session-a")
         val reads = Channel<String>(Channel.UNLIMITED)
-        val poll = launch { targets.pollForegroundSession(60_000) { reads.send(it) } }
+        val poll = launch { targets.pollForegroundSession({ 60_000 }) { target, _ -> reads.send(target) } }
         try {
             assertEquals("pc-a/session-a", withTimeout(2_000) { reads.receive() })
             targets.value = "pc-a/session-b"
@@ -71,12 +71,33 @@ class ForegroundSessionPollTest {
         } finally { poll.cancel(); poll.join() }
     }
 
+    @Test fun switchingServerCancelsTheInitialWait() = runBlocking {
+        val targets = MutableStateFlow<String?>("pc-a")
+        val waiting = CompletableDeferred<Unit>()
+        val reads = Channel<String>(Channel.UNLIMITED)
+        val poll = launch {
+            targets.pollForegroundSession({ 60_000 }, initialDelayMs = { target ->
+                if (target == "pc-a") {
+                    waiting.complete(Unit)
+                    60_000L
+                } else 0L
+            }) { target, _ -> reads.send(target) }
+        }
+        try {
+            withTimeout(2_000) {
+                waiting.await()
+                targets.value = "pc-b"
+                assertEquals("pc-b", reads.receive())
+            }
+        } finally { poll.cancel(); poll.join() }
+    }
+
     @Test fun aFailedReadRetriesWithoutEndingTheWatcher() = runBlocking {
         val targets = MutableStateFlow<String?>("pc/session")
         val recovered = CompletableDeferred<Unit>()
         var calls = 0
         val poll = launch {
-            targets.pollForegroundSession(1) {
+            targets.pollForegroundSession({ 1 }) { _, _ ->
                 calls++
                 if (calls == 1) throw IllegalStateException("offline")
                 recovered.complete(Unit)
@@ -85,6 +106,24 @@ class ForegroundSessionPollTest {
         try {
             withTimeout(2_000) { recovered.await() }
             assertEquals(2, calls)
+        } finally { poll.cancel(); poll.join() }
+    }
+
+    @Test fun activeTargetsDistinguishEventDrivenReadsFromTimerReads() = runBlocking {
+        val targets = MutableStateFlow<String?>("pc/session")
+        val events = MutableSharedFlow<Unit>()
+        val reads = Channel<Pair<String, Boolean>>(Channel.UNLIMITED)
+        val poll = launch {
+            targets.pollForegroundSession({ 60_000 }, changes = { events }) { target, changed ->
+                reads.send(target to changed)
+            }
+        }
+        try {
+            withTimeout(2_000) {
+                assertEquals("pc/session" to false, reads.receive())
+                events.emit(Unit)
+                assertEquals("pc/session" to true, reads.receive())
+            }
         } finally { poll.cancel(); poll.join() }
     }
 }

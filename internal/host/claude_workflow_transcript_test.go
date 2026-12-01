@@ -23,7 +23,7 @@ func TestClaudeWorkflowAgentTranscriptEndpointScopesAgentAndSession(t *testing.T
 {"type":"started","agentId":"second","label":"Second"}
 `)
 	writeClaudeWorkflowFixture(t, dir, "subagents/workflows/"+run+"/agent-reviewer.jsonl", `{"type":"user","uuid":"prompt","agentId":"reviewer","timestamp":"2026-11-20T09:00:00Z","message":{"content":"Review the tree."}}
-{"type":"assistant","uuid":"tools","agentId":"reviewer","message":{"content":[{"type":"thinking","text":"Hidden reasoning"},{"type":"tool_use","name":"Read","id":"tool","input":{"description":"Read the branch model","command":"raw input"}}]}}
+{"type":"assistant","uuid":"tools","agentId":"reviewer","message":{"content":[{"type":"thinking","text":"Hidden reasoning"},{"type":"tool_use","name":"Read","id":"tool","input":{"description":"Read the branch model","command":["raw input"]}}]}}
 {"type":"user","uuid":"result","message":{"content":[{"type":"tool_result","tool_use_id":"tool","is_error":false,"content":"raw output"}]}}
 {"type":"api-request","agentId":"reviewer","body":"Internal request"}
 {"type":"assistant","uuid":"different-agent","agentId":"second","message":{"content":"Not this agent"}}
@@ -87,5 +87,8 @@ func TestClaudeWorkflowAgentTranscriptKeepsInstructionAndRecentRows(t *testing.T
 	if len(messages) != claudeAgentTranscriptRows+1 || S(messages[0], "text") != "Read this instruction" ||
 		S(messages[1], "text") != "reply 3" || S(messages[len(messages)-1], "text") != fmt.Sprintf("reply %d", claudeAgentTranscriptRows+2) {
 		t.Fatalf("unexpected retained transcript length or messages: %d", len(messages))
+	}
+	if S(messages[0], "id") != "agent-message:head-line-1:0" || S(messages[1], "id") != "agent-message:line-4:0" {
+		t.Fatalf("unexpected fallback message IDs: %v / %v", messages[0], messages[1])
 	}
 }

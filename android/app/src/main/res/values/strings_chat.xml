@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<resources>
+<resources xmlns:tools="http://schemas.android.com/tools">
     <string name="chat_apply">適用</string>
     <string name="chat_artifact_card_001">この内容で進める</string>
     <string name="chat_artifact_card_002">進めるよう伝えました</string>
@@ -51,11 +51,11 @@
     <string name="chat_cache_sheet_023">キャッシュ –</string>
     <string name="chat_cancel">キャンセル</string>
     <string name="chat_cancel_short">やめる</string>
-    <string name="chat_chat_screen_001">見つかりません</string>
+    <string name="chat_chat_screen_001" tools:serverMessage="both">見つかりません</string>
     <string name="chat_chat_screen_002">操作</string>
-    <string name="chat_chat_screen_003">スキル</string>
+    <string name="chat_chat_screen_003" tools:serverMessage="both">スキル</string>
     <string name="chat_chat_screen_004">探す</string>
-    <string name="chat_chat_screen_005">コマンド</string>
+    <string name="chat_chat_screen_005" tools:serverMessage="label">コマンド</string>
     <string name="chat_chat_screen_006">記録 %1$s</string>
     <string name="chat_chat_screen_009">止める</string>
     <string name="chat_chat_screen_010">音声で入力</string>
@@ -133,7 +133,7 @@
     <string name="chat_chat_screen_079">接続先が設定されていません</string>
     <string name="chat_chat_screen_080">ファイルを読み取れませんでした</string>
     <string name="chat_chat_screen_081">ファイルは %1$s 個まで添付できます</string>
-    <string name="chat_chat_screen_082">失敗しました</string>
+    <string name="chat_chat_screen_082" tools:serverMessage="both">失敗しました</string>
     <string name="chat_chat_screen_083">コマンドの一覧を取れませんでした: %1$s</string>
     <string name="chat_chat_screen_084">ターミナルが見つかりませんでした</string>
     <string name="chat_chat_screen_085">ターミナルを探しています…</string>
@@ -205,13 +205,13 @@
     <string name="chat_context_sheet_025">長さ（自動で要約するまで）</string>
     <string name="chat_context_sheet_026">%1$s万</string>
     <string name="chat_context_sheet_027">100万</string>
-    <string name="chat_context_sheet_028">自動</string>
+    <string name="chat_context_sheet_028" tools:serverMessage="label">自動</string>
     <string name="chat_context_sheet_029">再取得中…（いま出ているのは少し前の内訳）</string>
     <string name="chat_context_sheet_030">読み込めませんでした</string>
-    <string name="chat_context_sheet_031">空き</string>
+    <string name="chat_context_sheet_031" tools:serverMessage="both">空き</string>
     <string name="chat_context_sheet_032">要約のための予備</string>
     <string name="chat_context_sheet_033">自動要約のための予備</string>
-    <string name="chat_context_sheet_034">会話</string>
+    <string name="chat_context_sheet_034" tools:serverMessage="both">会話</string>
     <string name="chat_context_sheet_035">メモリファイル（CLAUDE.md など）</string>
     <string name="chat_context_sheet_036">MCP サーバーの説明</string>
     <string name="chat_context_sheet_037">MCP ツール（必要なときに読み込み）</string>
@@ -239,7 +239,7 @@
     <string name="chat_entry_extras_013">詳細はありません</string>
     <string name="chat_entry_views_001">その他（自由に書く）</string>
     <string name="chat_entry_views_002">（未回答）</string>
-    <string name="chat_entry_views_003">取り消されました</string>
+    <string name="chat_entry_views_003" tools:serverMessage="both">取り消されました</string>
     <string name="chat_entry_views_004">回答する</string>
     <string name="chat_entry_views_005">質問</string>
     <string name="chat_entry_views_006">質問に答えてください</string>
@@ -263,9 +263,9 @@
     <string name="chat_entry_views_024">コミット</string>
     <string name="chat_entry_views_025">済み</string>
     <string name="chat_entry_views_026">回答: %1$s</string>
-    <string name="chat_entry_views_027">許可しますか？</string>
+    <string name="chat_entry_views_027" tools:serverMessage="both">許可しますか？</string>
     <string name="chat_entry_views_028">出力</string>
-    <string name="chat_entry_views_029">拒否</string>
+    <string name="chat_entry_views_029" tools:serverMessage="label">拒否</string>
     <string name="chat_entry_views_030">作業を止めて今すぐ届ける</string>
     <string name="chat_entry_views_031">ここまで巻き戻す</string>
     <string name="chat_entry_views_032">画像 %1$s 枚</string>
@@ -387,8 +387,8 @@
     <string name="chat_rename_short">名前を変更</string>
     <string name="chat_save">保存</string>
     <string name="chat_send">送信</string>
-    <string name="chat_subagent">サブエージェント</string>
-    <string name="chat_terminal">ターミナル</string>
+    <string name="chat_subagent" tools:serverMessage="both">サブエージェント</string>
+    <string name="chat_terminal" tools:serverMessage="both">ターミナル</string>
     <string name="chat_thinking">思考中…</string>
     <string name="chat_thoughts">考えたこと</string>
     <string name="chat_tool_files_001">コードビューアーで開く</string>
@@ -407,24 +407,24 @@
     <string name="chat_usage_sheet_014">%1$s の使用量</string>
     <string name="chat_usage_sheet_015">使用量</string>
     <string name="chat_usage_sheet_016">週</string>
-    <string name="chat_waiting">待機中</string>
-    <string name="chat_widget_card_001">図</string>
-    <string name="chat_working">作業中</string>
+    <string name="chat_waiting" tools:serverMessage="label">待機中</string>
+    <string name="chat_widget_card_001" tools:serverMessage="label">図</string>
+    <string name="chat_working" tools:serverMessage="both">作業中</string>
     <string name="chat_fast_mode_on">Fast mode ON</string>
     <string name="chat_fast_mode_state">Fast mode: %1$s</string>
     <string name="chat_on">ON</string>
     <string name="chat_off">OFF</string>
     <string name="chat_language_config">設定</string>
     <string name="chat_language_text">テキスト</string>
-    <string name="chat_context_category_user">会話（あなたの発言）</string>
-    <string name="chat_context_category_antigravity">会話（Antigravity の返答）</string>
-    <string name="chat_context_category_tool_execution">ツールの実行（呼び出しと結果）</string>
-    <string name="chat_context_category_system_notification">システムからの知らせ</string>
-    <string name="chat_context_category_system_tools">システムプロンプトとツールの定義</string>
-    <string name="chat_context_category_codex_system">システムプロンプト（Codex の基本の指示）</string>
-    <string name="chat_context_category_tool_definitions">ツールの定義</string>
-    <string name="chat_context_category_environment">環境の情報（AGENTS.md など）</string>
-    <string name="chat_context_category_developer">開発者向けの指示（権限・モードなど）</string>
-    <string name="chat_context_category_summary">前の会話の要約</string>
-    <string name="chat_context_category_reasoning">推論</string>
+    <string name="chat_context_category_user" tools:serverMessage="label">会話（あなたの発言）</string>
+    <string name="chat_context_category_antigravity" tools:serverMessage="label">会話（Antigravity の返答）</string>
+    <string name="chat_context_category_tool_execution" tools:serverMessage="label">ツールの実行（呼び出しと結果）</string>
+    <string name="chat_context_category_system_notification" tools:serverMessage="label">システムからの知らせ</string>
+    <string name="chat_context_category_system_tools" tools:serverMessage="both">システムプロンプトとツールの定義</string>
+    <string name="chat_context_category_codex_system" tools:serverMessage="label">システムプロンプト（Codex の基本の指示）</string>
+    <string name="chat_context_category_tool_definitions" tools:serverMessage="both">ツールの定義</string>
+    <string name="chat_context_category_environment" tools:serverMessage="both">環境の情報（AGENTS.md など）</string>
+    <string name="chat_context_category_developer" tools:serverMessage="label">開発者向けの指示（権限・モードなど）</string>
+    <string name="chat_context_category_summary" tools:serverMessage="both">前の会話の要約</string>
+    <string name="chat_context_category_reasoning" tools:serverMessage="label">推論</string>
 </resources>

@@ -25,9 +25,10 @@ class ControlPathsTest {
             ControlProvider(id = "first", modes = listOf(ControlMode(id = "app"))),
             ControlProvider(id = "second", modes = listOf(ControlMode(id = "app"), ControlMode(id = "desktop"))),
         ))
-        assertEquals(ControlPathsSelection("second", "desktop"), snapshot.resolveSelection("second", "desktop"))
-        assertEquals(ControlPathsSelection("second", "app"), snapshot.resolveSelection("second", "removed"))
-        assertEquals(ControlPathsSelection("first", "app"), snapshot.resolveSelection("removed", "desktop"))
+        val (first, second) = snapshot.providers
+        assertEquals(ControlPathsSelection(second, second.modes[1]), snapshot.resolveSelection("second", "desktop"))
+        assertEquals(ControlPathsSelection(second, second.modes[0]), snapshot.resolveSelection("second", "removed"))
+        assertEquals(ControlPathsSelection(first, first.modes[0]), snapshot.resolveSelection("removed", "desktop"))
         assertNull(ControlPathsSnapshot().resolveSelection(null, null))
     }
 

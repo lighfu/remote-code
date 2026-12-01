@@ -21,9 +21,8 @@ internal data class GitDraftTarget(val scope: DraftScope, val files: List<GitFil
 internal fun gitDraftTarget(files: List<GitFile>, selected: Set<String>): GitDraftTarget {
     val staged = files.filter { it.staged }
     if (staged.isNotEmpty()) return GitDraftTarget(DraftScope.Staged, staged)
-    val changes = files.filter { it.unstaged || it.untracked || it.conflict }
-    return if (selected.isEmpty()) GitDraftTarget(DraftScope.WorkingTree, changes)
-    else GitDraftTarget(DraftScope.Selected, changes.filter { it.path in selected })
+    val scope = if (selected.isEmpty()) DraftScope.WorkingTree else DraftScope.Selected
+    return GitDraftTarget(scope, files.filter { it.hasWorkingTreeChanges && (selected.isEmpty() || it.path in selected) })
 }
 
 private val declaration = Regex("""\b(?:class|interface|struct|enum(?:\s+class)?|object|type(?:alias)?|fun|function|func(?:\s*\([^)]*\))?|fn|def|val|const(?:\s+val)?|var|let)\s+([\p{L}_$][\w$]*)""")
@@ -39,19 +38,18 @@ private fun draftNames(diff: String, path: String): List<String> {
     val addedCalls = linkedSetOf<String>()
     val removedCalls = linkedSetOf<String>()
     val markdown = path.endsWith(".md", ignoreCase = true)
+    fun declarationName(line: String) = (if (markdown) heading.matchEntire(line) else declaration.find(line))?.groupValues?.get(1)
     var inHunk = false
     for (line in diff.lineSequence()) {
         if (line.startsWith("@@")) {
             inHunk = true
             val context = line.substringAfter("@@", "").substringAfter("@@", "")
-            val name = if (markdown) heading.matchEntire(context.trim())?.groupValues?.get(1)
-                else declaration.find(context)?.groupValues?.get(1)
+            val name = declarationName(context.trim())
             if (name != null && contexts.size < 3) contexts.add(name.take(64))
         } else if (inHunk && (line.startsWith('+') || line.startsWith('-'))) {
             val code = line.substring(1)
-            val name = if (markdown) heading.matchEntire(code)?.groupValues?.get(1)
-            else declaration.find(code)?.groupValues?.get(1)
-                ?: setting.find(code)?.groupValues?.drop(1)?.firstOrNull { it.isNotEmpty() }
+            val name = declarationName(code) ?: if (markdown) null else
+                setting.find(code)?.groupValues?.drop(1)?.firstOrNull { it.isNotEmpty() }
             if (name != null) names.add(name.take(64))
             else if (!markdown) {
                 val calls = if (line.startsWith('+')) addedCalls else removedCalls
@@ -73,11 +71,10 @@ internal suspend fun generateGitDraft(
     fetch: suspend (String, Boolean) -> GitDiff,
     strings: AppStringResolver = applicationStrings,
 ): String = withContext(Dispatchers.Default) {
-    val summaries = mutableListOf<String>()
     val staged = target.scope == DraftScope.Staged
     // Release large patches after extracting the short description for each file.
-    for (batch in target.files.chunked(3)) coroutineScope {
-        summaries += batch.map { file -> async {
+    val summaries = target.files.chunked(3).flatMap { batch -> coroutineScope {
+        batch.map { file -> async {
             val diff = fetch(file.path, staged)
             check(diff.path == file.path && diff.staged == staged && (diff.binary || diff.text.isNotBlank())) {
                 strings.text(R.string.git_draft_changed)
@@ -92,7 +89,7 @@ internal suspend fun generateGitDraft(
             val names = if (diff.binary) emptyList() else draftNames(diff.text, file.path)
             if (names.isEmpty()) operation else "$operation (" + names.joinToString(", ") + ")"
         } }.awaitAll()
-    }
+    } }
     require(summaries.isNotEmpty()) { strings.text(R.string.git_draft_changed) }
     val message = if (summaries.size == 1) summaries.first()
     else buildString {

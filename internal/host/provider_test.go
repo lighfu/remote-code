@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sync"
 	"testing"
 	"time"
@@ -49,6 +50,7 @@ func TestProviderWireHelper(t *testing.T) {
 	if os.Getenv("REMOTE_CODE_WIRE_HELPER") != "1" {
 		return
 	}
+	_, _ = fmt.Fprintln(os.Stdout, "{malformed stdout line")
 	scanner := bufio.NewScanner(os.Stdin)
 	for scanner.Scan() {
 		var msg M
@@ -79,7 +81,7 @@ func TestProviderWireRequestsAndExit(t *testing.T) {
 	}
 	for _, claude := range []bool{false, true} {
 		t.Run(fmt.Sprint(claude), func(t *testing.T) {
-			w, e := startProviderWire(exe, []string{"-test.run=^TestProviderWireHelper$"}, t.TempDir(), claude, func(M) {})
+			w, e := startProviderWire(context.Background(), exe, []string{"-test.run=^TestProviderWireHelper$"}, t.TempDir(), claude, func(M) {})
 			if e != nil {
 				t.Fatal(e)
 			}
@@ -145,7 +147,7 @@ func TestProviderClaudeStreamingAndSubagents(t *testing.T) {
 	rec := store.Create(M{"provider": "claude"})
 	sid := S(rec.Info, "id")
 	p := NewProvider("claude", store, t.TempDir()).(*nativeProvider)
-	r := &nativeSession{parents: map[string]string{}, blocks: map[int]string{}}
+	r := &nativeSession{}
 	p.sessions[sid] = r
 	send := func(event M) { p.claudeMessage(sid, r, M{"type": "stream_event", "event": event}) }
 	send(M{"type": "message_start", "message": M{"id": "message"}})
@@ -203,7 +205,7 @@ func TestProviderInstalledClaudeInitialization(t *testing.T) {
 	p := NewProvider("claude", store, t.TempDir()).(*nativeProvider)
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
-	result, err := p.probeClaude(ctx, t.TempDir())
+	result, err := p.probeClaude(ctx, t.TempDir(), false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -212,6 +214,29 @@ func TestProviderInstalledClaudeInitialization(t *testing.T) {
 	}
 	t.Logf("Installed Claude initialized; models=%d commands=%d", len(providerRows(result["models"])), len(providerRows(result["commands"])))
 }
+
+func TestProviderModelRowsPreserveCatalogSchemas(t *testing.T) {
+	claude := providerModelRows([]M{{
+		"value": "default", "id": "legacy", "displayName": "Default", "description": "Use PC settings",
+		"supportedEffortLevels": []any{"low", "high"}, "supportsFastMode": true, "resolvedModel": "opus",
+	}, {"description": "missing ID"}}, "value")
+	if want := []M{{
+		"id": "default", "label": "Default", "description": "Use PC settings", "efforts": []any{"low", "high"},
+		"isDefault": true, "supportsFastMode": true, "resolvedModel": "opus",
+	}}; !reflect.DeepEqual(claude, want) {
+		t.Errorf("Claude catalog = %#v, want %#v", claude, want)
+	}
+	codex := providerModelRows([]M{{
+		"id": "legacy", "model": "gpt", "isDefault": true, "resolvedModel": "ignored",
+		"supportedReasoningEfforts": []M{{"reasoningEffort": "high"}}, "serviceTiers": []M{{"id": "standard"}, {"id": "priority"}},
+	}}, "model")
+	if want := []M{{
+		"id": "gpt", "label": "gpt", "description": "", "efforts": []string{"high"}, "isDefault": true, "supportsFastMode": true,
+	}}; !reflect.DeepEqual(codex, want) {
+		t.Errorf("Codex catalog = %#v, want %#v", codex, want)
+	}
+}
+
 func TestProviderFindsNativeNpmExecutableWithoutNode(t *testing.T) {
 	if os.PathSeparator != '\\' {
 		t.Skip("Windows package layout")

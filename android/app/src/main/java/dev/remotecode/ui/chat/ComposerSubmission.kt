@@ -41,3 +41,6 @@ internal class DraftMediaGallery<T : Any> private constructor(val items: List<T>
         }
     }
 }
+
+internal fun hasComposerInput(text: String, hasAttachments: Boolean, hasQuotes: Boolean): Boolean =
+    text.isNotBlank() || hasAttachments || hasQuotes

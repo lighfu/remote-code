@@ -1,8 +1,6 @@
 package host
 
 import (
-	"bufio"
-	"encoding/json"
 	"errors"
 	"os"
 	"regexp"
@@ -24,78 +22,51 @@ func (p *nativeProvider) resolveClaudeRewind(rec *Record, index int) (claudeRewi
 		return claudeRewindPrompt{}, err
 	}
 	defer file.Close()
-	scanner := bufio.NewScanner(file)
-	scanner.Buffer(make([]byte, 64*1024), 32*1024*1024)
 	byID := map[string]M{}
 	last := ""
-	for scanner.Scan() {
-		var row M
-		if json.Unmarshal(scanner.Bytes(), &row) != nil {
-			continue
-		}
+	rows, scanErr := transcriptRows(file, false, nil)
+	for _, row := range rows {
 		id := S(row, "uuid")
 		if id == "" {
 			continue
 		}
-		kind := S(row, "type")
-		valid := kind == "user" && !B(row, "isMeta") && !B(row, "isSidechain")
+		kind, sidechain := S(row, "type"), B(row, "isSidechain")
 		content := providerMap(row["message"])["content"]
-		for _, block := range providerRows(content) {
-			if S(block, "type") == "tool_result" {
-				valid = false
-			}
-		}
 		origin := providerMap(row["origin"])
-		if len(origin) > 0 && S(origin, "kind") != "human" {
-			valid = false
+		valid := kind == "user" && !B(row, "isMeta") && !sidechain && (len(origin) == 0 || S(origin, "kind") == "human") &&
+			!hasClaudeToolResult(content)
+		summary := M{"parentUuid": row["parentUuid"], "logicalParentUuid": row["logicalParentUuid"], "valid": valid}
+		if valid {
+			summary["text"] = rewindText(providerText(content))
 		}
-		byID[id] = M{"parent": row["parentUuid"], "logicalParent": row["logicalParentUuid"], "valid": valid, "text": rewindText(providerText(content))}
-		if (kind == "user" || kind == "assistant" || kind == "system") && !B(row, "isSidechain") {
+		byID[id] = summary
+		if !sidechain && (kind == "user" || kind == "assistant" || kind == "system") {
 			last = id
 		}
 	}
-	if err = scanner.Err(); err != nil {
+	if err := scanErr(); err != nil {
 		return claudeRewindPrompt{}, err
 	}
-	chain := []string{}
-	seen := map[string]bool{}
-	for id := last; id != "" && !seen[id]; {
-		seen[id] = true
-		row := byID[id]
-		if row == nil {
-			break
-		}
-		chain = append(chain, id)
-		id = S(row, "parent")
-		if id == "" {
-			id = S(row, "logicalParent")
-		}
-	}
 	target := rec.Entries[index]
-	direct := ""
-	if match := claudeMessageID.FindStringSubmatch(S(target, "id")); match != nil {
-		direct = match[1]
-	}
-	if direct != "" && seen[direct] && B(byID[direct], "valid") {
-		return claudeRewindPrompt{direct, S(byID[direct], "parent")}, nil
-	}
 	want := rewindText(S(target, "text"))
+	var matches []string
+	seen := claudeTranscriptChain(last, byID, func(id string) {
+		if row := byID[id]; B(row, "valid") && S(row, "text") == want {
+			matches = append(matches, id)
+		}
+	})
+	if match := claudeMessageID.FindStringSubmatch(S(target, "id")); match != nil && seen[match[1]] && B(byID[match[1]], "valid") {
+		return claudeRewindPrompt{match[1], S(byID[match[1]], "parentUuid")}, nil
+	}
 	occurrence := 0
 	for _, entry := range rec.Entries[:index] {
 		if S(entry, "kind") == "user" && rewindText(S(entry, "text")) == want {
 			occurrence++
 		}
 	}
-	matched := 0
-	for i := len(chain) - 1; i >= 0; i-- {
-		id := chain[i]
-		row := byID[id]
-		if B(row, "valid") && S(row, "text") == want {
-			if matched == occurrence {
-				return claudeRewindPrompt{id, S(row, "parent")}, nil
-			}
-			matched++
-		}
+	if occurrence < len(matches) {
+		id := matches[len(matches)-1-occurrence]
+		return claudeRewindPrompt{id, S(byID[id], "parentUuid")}, nil
 	}
 	return claudeRewindPrompt{}, errors.New("This message was not found in the current PC conversation history")
 }

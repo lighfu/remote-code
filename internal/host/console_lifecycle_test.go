@@ -125,18 +125,6 @@ func TestConsoleGenerationDrainsUploadBeforeReleasingLeases(t *testing.T) {
 	if !healthy {
 		t.Fatal("Isolated server did not become healthy")
 	}
-	var generation *App
-	platformShutdown.Range(func(key, value any) bool {
-		a, ok := key.(*App)
-		if ok && a.DataDir == data {
-			generation = a
-			return false
-		}
-		return true
-	})
-	if generation == nil {
-		t.Fatal("Missing generation registration")
-	}
 	reader, writer := io.Pipe()
 	defer reader.Close()
 	defer writer.Close()
@@ -178,14 +166,18 @@ func TestConsoleGenerationDrainsUploadBeforeReleasingLeases(t *testing.T) {
 	}
 	cancel(errConsoleRestart)
 	deadline = time.Now().Add(2 * time.Second)
+	listenerClosed := false
 	for time.Now().Before(deadline) {
-		generation.requestMu.Lock()
-		draining := generation.draining
-		generation.requestMu.Unlock()
-		if draining {
+		conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), 100*time.Millisecond)
+		if err != nil {
+			listenerClosed = true
 			break
 		}
+		conn.Close()
 		time.Sleep(10 * time.Millisecond)
+	}
+	if !listenerClosed {
+		t.Fatal("Generation did not close its listener for the restart")
 	}
 	select {
 	case result := <-finished:

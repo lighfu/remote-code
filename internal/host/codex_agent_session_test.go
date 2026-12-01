@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 	"testing"
 )
 
@@ -101,5 +102,63 @@ func TestCodexAgentOpensRegularTimelineAndForksOnlyOnSend(t *testing.T) {
 	if len(entries) != 3 || S(entries[1], "text") != "Latest work" || B(entries[1], "streaming") ||
 		S(entries[2], "text") != "Continue here" {
 		t.Fatalf("Forked history was not detached from the source: %v", entries)
+	}
+}
+
+func TestCodexAgentTimelineMergeKeepsStableTimeOrder(t *testing.T) {
+	store := providerTestStore(t)
+	scope := codexAgentScope{thread: NewID(), parent: NewID(), path: "/root/worker"}
+	child := store.Create(M{"provider": "codex", "codexAgentThread": scope.thread, "agentEntryId": "spawn", "createdAt": 500})
+	snapshot := []M{
+		{"id": "tie-first", "kind": "assistant", "ts": 200, "text": "Current response"},
+		{"id": "tie-second", "kind": "tool", "ts": 200, "tool": "command"},
+		{"id": "latest", "kind": "assistant", "ts": 300},
+	}
+	history := []M{
+		{"id": "old-reply", "kind": "assistant", "ts": 100},
+		{"id": "tie-first", "kind": "assistant", "ts": 250, "text": "Stale response"},
+		{"id": "tie-third", "kind": "assistant", "ts": 200},
+	}
+	store.syncCodexAgentSession(child.Info, history, snapshot, true, "Instruction", M{}, scope)
+	rows := store.Get(S(child.Info, "id")).Entries
+	ids := make([]string, 0, len(rows))
+	for _, row := range rows {
+		ids = append(ids, S(row, "id"))
+	}
+	want := []string{"codex-agent-prompt:spawn", "old-reply", "tie-first", "tie-second", "tie-third", "latest"}
+	if !slices.Equal(ids, want) {
+		t.Fatalf("merged timeline order = %v, want %v", ids, want)
+	}
+	if S(rows[2], "text") != "Current response" || N(rows[2], "ts") != 200 {
+		t.Fatalf("history overwrote the snapshot row: %v", rows[2])
+	}
+}
+
+func TestCodexAgentTimelineMergeExcludesParentAndSiblingCards(t *testing.T) {
+	store := providerTestStore(t)
+	scope := codexAgentScope{thread: NewID(), parent: NewID(), path: "/root/worker"}
+	child := store.Create(M{"provider": "codex", "codexAgentThread": scope.thread, "agentEntryId": "spawn"})
+	sid := S(child.Info, "id")
+	sibling, direct := NewID(), NewID()
+	card := func(id, thread, agentPath string, ts int) M {
+		return M{"id": id, "kind": "tool", "tool": "Agent", "ts": ts, "codexAgentPath": agentPath, "codexAgentThreadIds": []string{thread}}
+	}
+	store.ReplaceEntries(sid, []M{
+		{"id": "agent:" + scope.parent, "kind": "tool", "tool": "Agent", "ts": 100},
+		card("cached-sibling", sibling, "/root/sibling", 120),
+		card("cached-self", scope.thread, "", 125),
+		card("direct-child", direct, "/root/worker/child", 140),
+	})
+	store.syncCodexAgentSession(child.Info, []M{
+		card("parent-replay", scope.parent, "", 110),
+		card("sibling-replay", sibling, "/root/sibling", 130),
+		{"id": "own-answer", "kind": "assistant", "ts": 150},
+	}, nil, false, "", M{}, scope)
+	rows := store.Get(sid).Entries
+	if len(rows) != 2 || S(rows[0], "id") != "direct-child" || S(rows[1], "id") != "own-answer" {
+		t.Fatalf("merged timeline kept unrelated cards or lost the direct child: %v", rows)
+	}
+	if ids := providerAnswerList(rows[0]["codexAgentThreadIds"]); !slices.Equal(ids, []string{direct}) {
+		t.Fatalf("direct child lost its thread ID: %v", ids)
 	}
 }

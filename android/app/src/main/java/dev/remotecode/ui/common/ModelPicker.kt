@@ -1,5 +1,9 @@
 package dev.remotecode.ui.common
 
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Icon
+import androidx.compose.material.icons.Icons
 import dev.remotecode.R
 
 import dev.remotecode.i18n.appString
@@ -40,10 +44,8 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -86,39 +88,25 @@ fun UltraText(text: String, style: androidx.compose.ui.text.TextStyle, modifier:
     Text(text, style = style.copy(brush = rememberUltraBrush(), fontWeight = FontWeight.Bold), maxLines = 1, modifier = modifier)
 }
 
-/** 強さは 1〜5、不明は 0。 */
-fun effortLevel(e: String?): Int = when (e?.lowercase()) {
-    "none", "minimal", "low" -> 1
-    "medium" -> 2
-    "high" -> 3
-    "xhigh" -> 4
-    "max" -> 5
-    else -> 0
-}
+private val UnknownEffortColor = Color(0xFF8A9BA8)
+private data class EffortStyle(val level: Int, val description: Int, val color: Color = UnknownEffortColor)
+private val effortStyles = mapOf(
+    "none" to EffortStyle(1, R.string.screen_model_picker_001),
+    "minimal" to EffortStyle(1, R.string.screen_model_picker_002),
+    "low" to EffortStyle(1, R.string.screen_model_picker_003, Color(0xFF3FB68B)),
+    "medium" to EffortStyle(2, R.string.screen_model_picker_004, Color(0xFF4C9AE6)),
+    "high" to EffortStyle(3, R.string.screen_model_picker_005, Color(0xFFE0A526)),
+    "xhigh" to EffortStyle(4, R.string.screen_model_picker_006, Color(0xFFF07A3A)),
+    "max" to EffortStyle(5, R.string.screen_model_picker_007, Color(0xFFE5484D)),
+)
 
-fun effortColor(e: String?): Color = when (e?.lowercase()) {
-    "low" -> Color(0xFF3FB68B)
-    "medium" -> Color(0xFF4C9AE6)
-    "high" -> Color(0xFFE0A526)
-    "xhigh" -> Color(0xFFF07A3A)
-    "max" -> Color(0xFFE5484D)
-    else -> Color(0xFF8A9BA8)
-}
+private fun effortStyle(effort: String?) = effortStyles[effort?.lowercase()]
 
-fun effortDescription(e: String?): String = when (e?.lowercase()) {
-    "none" -> appString(R.string.screen_model_picker_001)
-    "minimal" -> appString(R.string.screen_model_picker_002)
-    "low" -> appString(R.string.screen_model_picker_003)
-    "medium" -> appString(R.string.screen_model_picker_004)
-    "high" -> appString(R.string.screen_model_picker_005)
-    "xhigh" -> appString(R.string.screen_model_picker_006)
-    "max" -> appString(R.string.screen_model_picker_007)
-    else -> ""
-}
+fun effortColor(effort: String?): Color = effortStyle(effort)?.color ?: UnknownEffortColor
 
 @Composable
 fun EffortBars(effort: String?, modifier: Modifier = Modifier, height: Dp = 14.dp, color: Color = effortColor(effort)) {
-    val level = effortLevel(effort)
+    val level = effortStyle(effort)?.level ?: 0
     Row(modifier.height(height), horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.Bottom) {
         for (i in 1..5) {
             Box(
@@ -155,6 +143,10 @@ private fun EffortChip(e: String, selected: Boolean, onClick: () -> Unit) {
     )
 }
 
+private data class PickerChoice<T>(val value: T?, val edited: Boolean = false) {
+    fun follow(default: () -> T?): PickerChoice<T> = if (edited) this else PickerChoice(default())
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ModelPicker(
@@ -170,16 +162,16 @@ fun ModelPicker(
     onApply: (model: String?, effort: String?, ultra: Boolean?, fast: Boolean?) -> Unit,
 ) {
     var selUltra by remember { mutableStateOf(ultra) }
-    var selFast by remember(provider) { mutableStateOf(fastMode) }
-    var fastTouched by remember(provider) { mutableStateOf(false) }
-    LaunchedEffect(fastMode) { if (!fastTouched) selFast = fastMode }
+    var fastChoice by remember(provider) { mutableStateOf(PickerChoice(fastMode)) }
+    LaunchedEffect(fastMode) { fastChoice = fastChoice.follow { fastMode } }
     val repo = RemoteCodeApp.instance.repository
     val cached by repo.models.collectAsState()
     val models = cached[provider]
+    val hasFastMode = provider == Providers.CLAUDE || provider == Providers.CODEX
     var error by remember { mutableStateOf<String?>(null) }
     val def = pcDefaults(provider)
-    var touched by remember { mutableStateOf(false) }
-    var selModel by remember { mutableStateOf(models?.let { matchModelOption(model ?: def?.model, it) } ?: model) }
+    var modelChoice by remember { mutableStateOf(PickerChoice(models?.let { matchModelOption(model ?: def?.model, it) } ?: model)) }
+    fun selectedModel() = models?.let { resolveModelOption(modelChoice.value, it) }
     var selEffort by remember(def?.effort) { mutableStateOf(effort ?: def?.effort) }
     /** Ultra を外したときに戻す強さ。 */
     var plainEffort by remember { mutableStateOf<String?>(null) }
@@ -187,31 +179,26 @@ fun ModelPicker(
         runCatching { repo.refreshModels(provider) }.onFailure { if (repo.models.value[provider] == null) error = it.message }
     }
     LaunchedEffect(models, def?.model) {
-        if (!touched && models != null) selModel = matchModelOption(model ?: def?.model, models)
+        if (models != null) modelChoice = modelChoice.follow { matchModelOption(model ?: def?.model, models) }
     }
-    ModalBottomSheet(modifier = dev.remotecode.ui.common.hapticArea(), onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
+    AppModalBottomSheet(onDismiss) {
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp).padding(bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text(stringResource(R.string.screen_model_picker_008, Providers.label(provider)), style = MaterialTheme.typography.headlineSmall)
-            val list = models
+            val selected = selectedModel()
             when {
-                list == null && error != null -> Text(error!!, color = MaterialTheme.colorScheme.error)
-                list == null -> Box(Modifier.fillMaxWidth().height(120.dp), contentAlignment = Alignment.Center) { LoadingIndicator() }
+                models == null && error != null -> Text(error!!, color = MaterialTheme.colorScheme.error)
+                models == null -> Box(Modifier.fillMaxWidth().height(120.dp), contentAlignment = Alignment.Center) { LoadingIndicator() }
                 else -> {
-                    val selectedOption = resolveModelOption(selModel, list)
                     Column(Modifier.heightIn(max = 380.dp).verticalScroll(rememberScrollState())) {
-                        list.forEach { m ->
-                            ModelRow(m.label + if (m.isDefault) appString(R.string.screen_model_picker_009) else "", listOf(m.id, m.description).filter { it.isNotBlank() }.joinToString(" · "), selectedOption?.id == m.id) {
-                                touched = true
-                                selModel = m.id
-                                if ((provider == "claude" || provider == "codex") && m.supportsFastMode == false) {
-                                    selFast = false
-                                    fastTouched = true
-                                }
+                        models.forEach { m ->
+                            ModelRow(m.label + if (m.isDefault) appString(R.string.screen_model_picker_009) else "", listOf(m.id, m.description).filter { it.isNotBlank() }.joinToString(" · "), selected?.id == m.id) {
+                                modelChoice = PickerChoice(m.id, edited = true)
+                                if (hasFastMode && m.supportsFastMode == false) fastChoice = PickerChoice(false, edited = true)
                                 if (selEffort != null && selEffort !in m.efforts) selEffort = m.efforts.firstOrNull { it == def?.effort } ?: m.efforts.lastOrNull()
                             }
                         }
                     }
-                    val efforts = selectedOption?.efforts ?: list.flatMap { it.efforts }.distinct()
+                    val efforts = selected?.efforts ?: models.flatMap { it.efforts }.distinct()
                     // Codex の ultra も Claude と同じ専用行で扱う。
                     val ultraEffort = efforts.firstOrNull { it.equals("ultra", ignoreCase = true) }
                     val plainEfforts = efforts.filter { it != ultraEffort }
@@ -220,14 +207,14 @@ fun ModelPicker(
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             plainEfforts.forEach { e -> EffortChip(e, selEffort == e) { selEffort = e } }
                         }
-                        effortDescription(selEffort).takeIf { it.isNotEmpty() }?.let { desc ->
+                        effortStyle(selEffort)?.let { style ->
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 EffortBars(selEffort, height = 12.dp)
                                 Spacer(Modifier.size(8.dp))
                                 Text(
-                                    "${selEffort?.let(::effortLabel)}: $desc",
+                                    "$selEffort: ${appString(style.description)}",
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = effortColor(selEffort),
+                                    color = style.color,
                                 )
                             }
                         }
@@ -245,87 +232,54 @@ fun ModelPicker(
                         }
                     }
                     ultraOn?.let { on ->
-                        Row(
-                            Modifier.fillMaxWidth().clickable { setUltra(!on) }.padding(vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
+                        ModelToggleRow(
+                            modifier = Modifier.clickable { setUltra(!on) },
+                            icon = { UltraIcon() },
+                            title = { UltraText("Ultra", MaterialTheme.typography.titleSmall) },
+                            description = appString(if (selUltra != null) R.string.screen_model_picker_011 else R.string.screen_model_picker_012),
                         ) {
-                            val ultraBrush = rememberUltraBrush(80f)
-                            androidx.compose.material3.Icon(
-                                androidx.compose.material.icons.Icons.Rounded.AutoAwesome,
-                                null,
-                                modifier = Modifier
-                                    .size(22.dp)
-                                    .graphicsLayer { compositingStrategy = androidx.compose.ui.graphics.CompositingStrategy.Offscreen }
-                                    .drawWithContent {
-                                        drawContent()
-                                        drawRect(ultraBrush, blendMode = androidx.compose.ui.graphics.BlendMode.SrcIn)
-                                    },
-                            )
-                            Spacer(Modifier.size(10.dp))
-                            Column(Modifier.weight(1f).padding(end = 16.dp)) {
-                                UltraText("Ultra", MaterialTheme.typography.titleSmall)
-                                Text(
-                                    if (selUltra != null) appString(R.string.screen_model_picker_011)
-                                    else appString(R.string.screen_model_picker_012),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                            androidx.compose.material3.Switch(
+                            Switch(
                                 checked = on,
-                                onCheckedChange = { setUltra(it) },
-                                colors = androidx.compose.material3.SwitchDefaults.colors(checkedTrackColor = UltraColor, checkedThumbColor = Color.White),
+                                onCheckedChange = setUltra,
+                                colors = SwitchDefaults.colors(checkedTrackColor = UltraColor, checkedThumbColor = Color.White),
                             )
                         }
                     }
                 }
             }
-            if (provider == "claude" || provider == "codex") {
-                val fastSupported = list?.let { resolveModelOption(selModel, it) }?.supportsFastMode != false
-                val fastOn = selFast == true && fastSupported && (fastModeState != "off" || fastTouched)
-                Row(
-                    Modifier.fillMaxWidth().toggleable(
-                        value = fastOn,
-                        enabled = fastSupported,
-                        role = Role.Switch,
-                        onValueChange = { selFast = it; fastTouched = true },
-                    ).padding(vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+            val fastSupported = selected?.supportsFastMode != false
+            if (hasFastMode) {
+                val fastOn = fastChoice.value == true && fastSupported && (fastModeState != "off" || fastChoice.edited)
+                val label = when {
+                    fastOn -> "ON"
+                    !fastSupported || fastChoice.value != null -> "OFF"
+                    else -> appString(R.string.screen_model_picker_013)
+                }
+                ModelToggleRow(
+                    modifier = Modifier.toggleable(
+                        value = fastOn, enabled = fastSupported, role = Role.Switch,
+                        onValueChange = { fastChoice = PickerChoice(it, edited = true) },
+                    ),
+                    icon = {
+                        Icon(Icons.Rounded.Bolt, null, Modifier.size(22.dp),
+                            tint = if (fastOn) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant)
+                    },
+                    title = { Text("Fast mode · $label", style = MaterialTheme.typography.titleSmall) },
+                    description = appString(when {
+                        !fastSupported -> R.string.screen_model_picker_014
+                        fastOn && fastModeState == "cooldown" -> R.string.screen_model_picker_015
+                        else -> R.string.screen_model_picker_016
+                    }),
                 ) {
-                    androidx.compose.material3.Icon(
-                        androidx.compose.material.icons.Icons.Rounded.Bolt,
-                        null,
-                        tint = if (fastOn) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(22.dp),
-                    )
-                    Spacer(Modifier.size(10.dp))
-                    Column(Modifier.weight(1f).padding(end = 16.dp)) {
-                        Text(
-                            "Fast mode · ${if (fastOn) "ON" else if (!fastSupported || selFast != null) "OFF" else appString(R.string.screen_model_picker_013)}",
-                            style = MaterialTheme.typography.titleSmall,
-                        )
-                        Text(
-                            when {
-                                !fastSupported -> appString(R.string.screen_model_picker_014)
-                                fastOn && fastModeState == "cooldown" -> appString(R.string.screen_model_picker_015)
-                                else -> appString(R.string.screen_model_picker_016)
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    androidx.compose.material3.Switch(checked = fastOn, onCheckedChange = null, enabled = fastSupported)
+                    Switch(checked = fastOn, onCheckedChange = null, enabled = fastSupported)
                 }
             }
             Spacer(Modifier.height(4.dp))
             Button(
                 onClick = {
-                    val fast = when {
-                        !fastTouched || (provider != "claude" && provider != "codex") -> null
-                        list?.let { resolveModelOption(selModel, it) }?.supportsFastMode == false -> false
-                        else -> selFast
-                    }
-                    onApply(selModel, selEffort, selUltra, fast)
+                    val fast = fastChoice.value.takeIf { fastChoice.edited && hasFastMode }
+                        ?.let { it && selectedModel()?.supportsFastMode != false }
+                    onApply(modelChoice.value, selEffort, selUltra, fast)
                 },
                 enabled = models != null,
                 shapes = ButtonDefaults.shapes(),
@@ -333,6 +287,39 @@ fun ModelPicker(
             ) { Text(stringResource(R.string.screen_model_picker_017)) }
         }
     }
+}
+
+@Composable
+private fun ModelToggleRow(
+    modifier: Modifier,
+    icon: @Composable () -> Unit,
+    title: @Composable () -> Unit,
+    description: String,
+    toggle: @Composable () -> Unit,
+) {
+    Row(Modifier.fillMaxWidth().then(modifier).padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+        icon()
+        Spacer(Modifier.size(10.dp))
+        Column(Modifier.weight(1f).padding(end = 16.dp)) {
+            title()
+            Text(description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        toggle()
+    }
+}
+
+@Composable
+private fun UltraIcon() {
+    val brush = rememberUltraBrush(80f)
+    Icon(
+        Icons.Rounded.AutoAwesome, null,
+        modifier = Modifier.size(22.dp)
+            .graphicsLayer { compositingStrategy = androidx.compose.ui.graphics.CompositingStrategy.Offscreen }
+            .drawWithContent {
+                drawContent()
+                drawRect(brush, blendMode = androidx.compose.ui.graphics.BlendMode.SrcIn)
+            },
+    )
 }
 
 @Composable

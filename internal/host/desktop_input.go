@@ -9,6 +9,10 @@ import (
 
 const desktopDragLease = 5 * time.Second
 
+func (input desktopInput) stationaryDrag() bool {
+	return input.Type == "cursorDragMove" && input.X == 0 && input.Y == 0
+}
+
 // Serialize input with expiry and shutdown so no move can race a button release.
 type desktopInputState struct {
 	sync.Mutex
@@ -43,40 +47,37 @@ func (s *desktopInputState) send(ctx context.Context, input desktopInput) (uint6
 }
 
 func (s *desktopInputState) dispatch(input desktopInput) error {
-	active := s.drag.DragID != ""
-	owned := active && input.DragID == s.drag.DragID
+	owned := input.DragID != "" && input.DragID == s.drag.DragID
 	if input.Type == "cursorDragEnd" {
 		if owned {
 			return s.endDrag()
 		}
 		return nil
 	}
-	if active && !time.Now().Before(s.deadline) {
+	if s.drag.DragID != "" && !time.Now().Before(s.deadline) {
 		if err := s.endDrag(); err != nil {
 			return err
 		}
-		active, owned = false, false
+		owned = false
 	}
-	if input.Type == "cursorDragMove" {
-		if !owned {
-			return &HTTPError{http.StatusGone, "Desktop drag ended. Start dragging again."}
-		}
-		if input.Display != s.drag.Display || input.Layout != s.drag.Layout {
-			_ = s.endDrag()
-			return errDesktopDisplayChanged
-		}
-	} else if active {
+	switch {
+	case input.Type == "cursorDragMove" && !owned:
+		return &HTTPError{http.StatusGone, "Desktop drag ended. Start dragging again."}
+	case input.Type != "cursorDragMove" && s.drag.DragID != "":
 		return &HTTPError{http.StatusTooManyRequests, "A desktop drag is in progress"}
 	}
 	// Compare the capture timestamp with the same PC's clock after serializing input.
 	age := time.Now().UnixMilli() - input.FrameAt
-	if input.FrameAt != 0 && (age < 0 || age >= (5*time.Second).Milliseconds()) {
-		if owned {
-			_ = s.endDrag()
-		}
-		return &HTTPError{http.StatusConflict, "Desktop frame has expired. Wait for a fresh frame before sending input."}
+	var err error
+	switch {
+	case owned && (input.Display != s.drag.Display || input.Layout != s.drag.Layout):
+		err = errDesktopDisplayChanged
+	case input.FrameAt != 0 && (age < 0 || age >= (5*time.Second).Milliseconds()):
+		err = &HTTPError{http.StatusConflict, "Desktop frame has expired. Wait for a fresh frame before sending input."}
+	default:
+		err = s.apply(input)
 	}
-	if err := s.apply(input); err != nil {
+	if err != nil {
 		if owned {
 			_ = s.endDrag()
 		}
@@ -84,7 +85,7 @@ func (s *desktopInputState) dispatch(input desktopInput) error {
 	}
 	if input.Type == "cursorDragMove" {
 		s.deadline = time.Now().Add(desktopDragLease)
-		if input.X == 0 && input.Y == 0 {
+		if input.stationaryDrag() {
 			return nil // Keep the lease alive during a stationary hold.
 		}
 	} else if input.Type == "cursorDragStart" {
@@ -119,16 +120,19 @@ func (s *desktopInputState) startDrag(input desktopInput) {
 func (s *desktopInputState) endDrag() error {
 	release := s.drag
 	release.Type = "cursorDragEnd"
-	if err := s.apply(release); err != nil {
+	err := s.apply(release)
+	if err != nil && !s.closed {
 		s.deadline = time.Now()
 		s.timer.Reset(time.Second)
 		return err
 	}
-	s.drag = desktopInput{}
+	if err == nil {
+		s.drag = desktopInput{}
+		desktopCursorState.revision++
+	}
 	s.timer.Stop()
 	s.timer = nil
-	desktopCursorState.revision++
-	return nil
+	return err
 }
 
 func (s *desktopInputState) close() {
@@ -139,9 +143,5 @@ func (s *desktopInputState) close() {
 		desktopCursorState.Lock()
 		defer desktopCursorState.Unlock()
 		_ = s.endDrag()
-		if s.timer != nil {
-			s.timer.Stop()
-			s.timer = nil
-		}
 	}
 }

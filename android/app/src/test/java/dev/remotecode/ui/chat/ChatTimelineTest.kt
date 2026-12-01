@@ -5,6 +5,20 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class ChatTimelineTest {
+    @Test fun showsMainRepliesWhenAnOlderServerReportsTheMainThreadAsAnAgent() {
+        val rows = listOf(
+            Entry(id = "prompt", kind = "user", text = "Prompt"),
+            Entry(id = "agent:child", kind = "tool", tool = "Agent", parent = "agent:main"),
+            Entry(id = "agent:main", kind = "tool", tool = "Agent", parent = "agent:child"),
+            Entry(id = "child-reply", kind = "assistant", text = "Child reply", parent = "agent:child"),
+            Entry(id = "reply", kind = "assistant", text = "Main reply", parent = "agent:main"),
+        )
+
+        val timeline = chatTimeline(withoutCodexRootAgentCard(rows, "main"), "full")
+        assertEquals(listOf("prompt", "agent:child", "reply"), timeline.entries.map { it.id })
+        assertEquals(mapOf("agent:child" to listOf(rows[3])), timeline.children)
+    }
+
     @Test fun filtersBlankRowsBeforeLayoutAndKeepsVisibleRepliesAndApprovals() {
         val rows = listOf(
             Entry(id = "user", kind = "user", text = "Prompt"),
@@ -18,10 +32,11 @@ class ChatTimelineTest {
                 text = "<task-notification>\n<task-id>worker</task-id>\n<status>completed</status>\n</task-notification>"),
             Entry(id = "reply", kind = "assistant", text = "Reply"),
             Entry(id = "image", kind = "assistant", media = listOf("asset")),
+            Entry(id = "video", kind = "assistant", videos = listOf("clip")),
         )
 
-        assertEquals(listOf("user", "review", "stream", "thinking", "approval", "reply", "image"), chatTimeline(rows, "full").entries.map { it.id })
-        assertEquals(listOf("user", "review", "approval", "reply", "image"), chatTimeline(rows, "off").entries.map { it.id })
+        assertEquals(listOf("user", "review", "stream", "thinking", "approval", "reply", "image", "video"), chatTimeline(rows, "full").entries.map { it.id })
+        assertEquals(listOf("user", "review", "approval", "reply", "image", "video"), chatTimeline(rows, "off").entries.map { it.id })
     }
 
     @Test fun onlyGroupsChildrenThatHaveAnAgentCardInTheTimeline() {

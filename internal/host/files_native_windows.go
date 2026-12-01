@@ -5,8 +5,6 @@ package host
 import (
 	"fmt"
 	"golang.org/x/sys/windows"
-	"os/exec"
-	"syscall"
 )
 
 func fileIdentity(path string) (string, error) {
@@ -37,4 +35,3 @@ func fileRenameExclusive(from, to string) error {
 	}
 	return windows.MoveFileEx(source, target, 0)
 }
-func fileHideCommand(cmd *exec.Cmd) { cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true} }

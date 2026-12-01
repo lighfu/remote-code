@@ -29,7 +29,7 @@ private fun variableEnd(line: String, start: Int): Int {
 }
 
 /** 字句解析だけ行い、展開式は評価しない。 */
-fun highlightShell(text: String, language: CodeLanguage): List<CodeLine> {
+internal fun highlightShell(lines: List<String>, language: CodeLanguage): List<CodeLine> {
     val powershell = language.label == "PowerShell"
     var quote: Char? = null
     var blockComment = false
@@ -37,7 +37,7 @@ fun highlightShell(text: String, language: CodeLanguage): List<CodeLine> {
     var shellHereEnd: String? = null
     var shellHereLanguage: CodeLanguage? = null
     val herePattern = Regex("""<<-?\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\1\s*${'$'}""")
-    return sourceLines(text).map { line ->
+    return lines.map { line ->
         val tokens = mutableListOf<CodeToken>()
         if (shellHereEnd != null) {
             if (line.trimStart('\t') == shellHereEnd) {
@@ -60,10 +60,12 @@ fun highlightShell(text: String, language: CodeLanguage): List<CodeLine> {
         var assignmentValue = false
         fun add(from: Int, to: Int, ink: CodeInk) { if (to > from) tokens += CodeToken(from, to, ink) }
         while (i < line.length) {
-            if (blockComment) {
-                val end = line.indexOf("#>", i)
-                if (end < 0) { add(i, line.length, CodeInk.Comment); i = line.length }
-                else { add(i, end + 2, CodeInk.Comment); i = end + 2; blockComment = false }
+            if (blockComment || powershell && quote == null && line.startsWith("<#", i)) {
+                val end = line.indexOf("#>", if (blockComment) i else i + 2)
+                blockComment = end < 0
+                val next = if (blockComment) line.length else end + 2
+                add(i, next, CodeInk.Comment)
+                i = next
                 continue
             }
             if (quote != null || line[i] == '\'' || line[i] == '"') {
@@ -91,11 +93,6 @@ fun highlightShell(text: String, language: CodeLanguage): List<CodeLine> {
             val c = line[i]
             when {
                 c.isWhitespace() -> { assignmentValue = false; i++ }
-                powershell && line.startsWith("<#", i) -> {
-                    val end = line.indexOf("#>", i + 2)
-                    if (end < 0) { add(i, line.length, CodeInk.Comment); blockComment = true; i = line.length }
-                    else { add(i, end + 2, CodeInk.Comment); i = end + 2 }
-                }
                 c == '#' && (i == 0 || line[i - 1].isWhitespace() || line[i - 1] in ";|&(") -> { add(i, line.length, CodeInk.Comment); i = line.length }
                 powershell && c == '@' && line.getOrNull(i + 1) in listOf('"', '\'') && line.substring(i + 2).isBlank() -> {
                     hereEnd = "${line[i + 1]}@"; add(i, line.length, CodeInk.String); i = line.length

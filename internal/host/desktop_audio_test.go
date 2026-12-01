@@ -49,3 +49,23 @@ func TestDesktopAudioStream(t *testing.T) {
 		}
 	}
 }
+
+func TestDesktopAudioHeadBypassesShutdownAdmission(t *testing.T) {
+	mux := http.NewServeMux()
+	shutdown := make(chan struct{})
+	close(shutdown)
+	registerDesktopAudio(mux, true, func(context.Context, <-chan struct{}, func([]byte) error) error {
+		t.Fatal("capture opened during shutdown")
+		return nil
+	}, shutdown)
+	head := httptest.NewRecorder()
+	mux.ServeHTTP(head, httptest.NewRequest(http.MethodHead, "/api/desktop/audio", nil))
+	if head.Code != http.StatusOK || head.Header().Get("Content-Type") != desktopAudioType || head.Body.Len() != 0 {
+		t.Fatalf("unexpected HEAD response: %d %v %q", head.Code, head.Header(), head.Body)
+	}
+	get := httptest.NewRecorder()
+	mux.ServeHTTP(get, httptest.NewRequest(http.MethodGet, "/api/desktop/audio", nil))
+	if get.Code != http.StatusServiceUnavailable {
+		t.Fatalf("unexpected GET response: %d %q", get.Code, get.Body)
+	}
+}

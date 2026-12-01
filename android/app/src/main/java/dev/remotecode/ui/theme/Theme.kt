@@ -22,7 +22,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -36,12 +35,7 @@ import dev.remotecode.RemoteCodeApp
 import dev.remotecode.data.Appearance
 
 @Immutable
-data class ProviderColors(val container: Color, val onContainer: Color)
-
-@Immutable
 data class ExtraColors(
-    val claude: ProviderColors,
-    val codex: ProviderColors,
     val diffAdd: Color,
     val diffRemove: Color,
     val success: Color,
@@ -173,19 +167,13 @@ val Accents: List<Accent> get() = listOf(
 
 private fun accentScheme(a: Accent, dark: Boolean): ColorScheme {
     val c = (if (dark) a.dark else a.light).map { Color(it) }
-    return if (dark) {
-        darkColorScheme(
-            primary = c[0], onPrimary = c[1], primaryContainer = c[2], onPrimaryContainer = c[3],
-            secondary = c[4], secondaryContainer = c[5], onSecondaryContainer = c[6],
-            tertiary = c[7], tertiaryContainer = c[8], onTertiaryContainer = c[9],
-        )
-    } else {
-        lightColorScheme(
-            primary = c[0], onPrimary = c[1], primaryContainer = c[2], onPrimaryContainer = c[3],
-            secondary = c[4], secondaryContainer = c[5], onSecondaryContainer = c[6],
-            tertiary = c[7], tertiaryContainer = c[8], onTertiaryContainer = c[9],
-        )
-    }
+    val base = if (dark) darkColorScheme() else lightColorScheme()
+    return base.copy(
+        primary = c[0], onPrimary = c[1], primaryContainer = c[2], onPrimaryContainer = c[3],
+        surfaceTint = c[0],
+        secondary = c[4], secondaryContainer = c[5], onSecondaryContainer = c[6],
+        tertiary = c[7], tertiaryContainer = c[8], onTertiaryContainer = c[9],
+    )
 }
 
 private fun ColorScheme.amoled(): ColorScheme = copy(
@@ -198,19 +186,11 @@ private fun ColorScheme.amoled(): ColorScheme = copy(
     surfaceContainerHighest = Color(0xFF232327),
 )
 
-private fun extraColors(scheme: ColorScheme, dark: Boolean): ExtraColors {
-    val warm = if (dark) Color(0xFF5C2E1E) else Color(0xFFFFDBCF)
-    val onWarm = if (dark) Color(0xFFFFDBCF) else Color(0xFF3A0B00)
-    val cool = if (dark) Color(0xFF1F3B4D) else Color(0xFFCDE5FF)
-    val onCool = if (dark) Color(0xFFCDE5FF) else Color(0xFF001D31)
-    return ExtraColors(
-        claude = ProviderColors(scheme.primary.copy(alpha = 0.10f).compositeOver(warm), onWarm),
-        codex = ProviderColors(scheme.primary.copy(alpha = 0.10f).compositeOver(cool), onCool),
-        diffAdd = if (dark) Color(0xFF7DDB8E) else Color(0xFF1B6E31),
-        diffRemove = if (dark) Color(0xFFFF8A80) else Color(0xFFB3261E),
-        success = if (dark) Color(0xFF7DDB8E) else Color(0xFF1B6E31),
-    )
-}
+private fun extraColors(dark: Boolean): ExtraColors = ExtraColors(
+    diffAdd = if (dark) Color(0xFF7DDB8E) else Color(0xFF1B6E31),
+    diffRemove = if (dark) Color(0xFFFF8A80) else Color(0xFFB3261E),
+    success = if (dark) Color(0xFF7DDB8E) else Color(0xFF1B6E31),
+)
 
 private fun TextStyle.scaled(family: FontFamily?, scale: Float): TextStyle {
     fun TextUnit.s() = if (isSpecified) this * scale else this
@@ -259,7 +239,7 @@ fun RemoteCodeTheme(content: @Composable () -> Unit) {
     val type = remember(ui, a.textScale) { typography(ui, a.textScale) }
     MaterialExpressiveTheme(colorScheme = scheme, motionScheme = MotionScheme.expressive(), typography = type) {
         CompositionLocalProvider(
-            LocalExtraColors provides extraColors(scheme, dark),
+            LocalExtraColors provides extraColors(dark),
             LocalCodeFont provides code,
             LocalChatFont provides body,
             LocalCodeScale provides a.codeScale,
@@ -273,7 +253,3 @@ object Extra {
     val colors: ExtraColors
         @Composable get() = LocalExtraColors.current
 }
-
-@Composable
-fun providerColors(provider: String): ProviderColors =
-    if (provider == "codex") LocalExtraColors.current.codex else LocalExtraColors.current.claude

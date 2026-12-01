@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -50,6 +51,31 @@ func TestProjectSavePreservesEncodingAndRejectsStaleRevision(t *testing.T) {
 		t.Fatal("stale write accepted")
 	}
 }
+
+func TestProjectSaveThroughFileAliasKeepsTheLink(t *testing.T) {
+	root, path := fileFixture(t)
+	const alias = "alias.txt"
+	if err := os.Symlink(path, filepath.Join(root, alias)); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	entry, err := fileEntry(root, alias)
+	if err != nil || !B(entry, "symlink") || !fileHashPattern.MatchString(S(entry, "version")) {
+		t.Fatalf("alias metadata = %v, %v", entry, err)
+	}
+	doc, err := fileOpenDocument(root, alias)
+	if err != nil || fileKey(S(doc, "absolutePath")) != fileKey(path) {
+		t.Fatalf("resolved document = %v, %v", doc, err)
+	}
+	if _, err = fileSave(root, M{"root": root, "path": alias, "revision": S(doc, "revision"), "text": "changed\n"}); err != nil {
+		t.Fatal(err)
+	}
+	if link, err := os.Readlink(filepath.Join(root, alias)); err != nil || fileKey(link) != fileKey(path) {
+		t.Fatalf("link after save = %q, %v", link, err)
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != "changed\r\n" {
+		t.Fatalf("target after save = %q, %v", data, err)
+	}
+}
 func TestProjectUTF16AndBinary(t *testing.T) {
 	for _, encoding := range []string{"utf-8", "utf-8-bom", "utf-16le", "utf-16be"} {
 		bytes := fileEncode("日本語😀\n", encoding, "crlf")
@@ -62,6 +88,28 @@ func TestProjectUTF16AndBinary(t *testing.T) {
 		t.Fatal("binary treated as text")
 	}
 }
+
+func TestProjectUTF16PartialPreviewPreservesCompleteRunes(t *testing.T) {
+	for _, encoding := range []string{"utf-16le", "utf-16be"} {
+		t.Run(encoding, func(t *testing.T) {
+			full := fileEncode("漢😀", encoding, "lf")
+			for _, missing := range []int{1, 2} {
+				prefix := full[:len(full)-missing]
+				if text, _, ok := fileText(prefix, true); !ok || text != "漢" {
+					t.Fatalf("partial preview: %q, %t", text, ok)
+				}
+				if _, _, ok := fileText(prefix, false); ok {
+					t.Fatal("accepted an incomplete document")
+				}
+			}
+			unpairedLow := append(bytes.Clone(full[:4]), full[len(full)-2:]...)
+			if _, _, ok := fileText(unpairedLow, true); ok {
+				t.Fatal("accepted a stray low surrogate")
+			}
+		})
+	}
+}
+
 func TestProjectBoundariesAndGitInternals(t *testing.T) {
 	root, _ := fileFixture(t)
 	for _, path := range []string{"../outside.txt", ".git/config", "sub/.GIT/config"} {
@@ -108,6 +156,30 @@ func TestProjectActionsNeverOverwrite(t *testing.T) {
 		t.Fatal("native exclusive rename replaced target")
 	}
 }
+
+func TestProjectMutationsResolveDestinationFolderAliases(t *testing.T) {
+	root, _ := fileFixture(t)
+	parent := filepath.Join(root, "folder")
+	if err := os.Mkdir(parent, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(parent, filepath.Join(root, "alias")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	created, err := fileCreate(root, M{"root": root, "path": "alias/new.txt", "kind": "file"})
+	if err != nil || S(created, "path") != "folder/new.txt" {
+		t.Fatalf("create through alias: %v, %v", created, err)
+	}
+	entry, err := fileEntry(root, "folder/new.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	change, err := fileAction(root, M{"root": root, "path": "folder/new.txt", "version": S(entry, "version"), "action": "rename", "destination": "alias/renamed.txt"})
+	if err != nil || S(change, "path") != "folder/renamed.txt" || S(change, "action") != "rename" {
+		t.Fatalf("rename through alias: %v, %v", change, err)
+	}
+}
+
 func TestProjectLargeFilesAndCounts(t *testing.T) {
 	root, _ := fileFixture(t)
 	if err := os.Mkdir(filepath.Join(root, "folder"), 0755); err != nil {
@@ -152,6 +224,15 @@ func TestMediaUploadAndByteRanges(t *testing.T) {
 	if !strings.Contains(AttachmentsPrompt("question", files), "Attachments (saved on PC):") {
 		t.Fatal("attachment prompt missing")
 	}
+	short := httptest.NewRequest("POST", "/api/uploads?name=short.txt", strings.NewReader("short"))
+	short.Header.Set("Content-Type", "application/octet-stream")
+	short.ContentLength++
+	if partial, err := receiveUpload(dataDir, short); err == nil || partial != nil {
+		t.Fatalf("short upload was published: %v, %v", partial, err)
+	}
+	if dirs, err := os.ReadDir(filepath.Join(dataDir, "attachments")); err != nil || len(dirs) != 1 || dirs[0].Name() != S(file, "id") {
+		t.Fatalf("short upload left a staged directory: %v, %v", dirs, err)
+	}
 	if _, err = ResolveUploads(dataDir, []any{"../unsafe"}); err == nil {
 		t.Fatal("invalid upload ID accepted")
 	}
@@ -177,23 +258,38 @@ func TestMediaUploadAndByteRanges(t *testing.T) {
 		t.Fatalf("ETag condition failed %d", reply.Code)
 	}
 }
+
+func TestMediaInTextKeepsOrderAndMediaKinds(t *testing.T) {
+	root := t.TempDir()
+	for _, name := range []string{"first.png", "second.gif", "clip.mp4", "vector.svg"} {
+		if err := os.WriteFile(filepath.Join(root, name), []byte("fixture"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	images, videos := MediaInText(`"first.png" [next](second.gif) clip.mp4 "first.png" "vector.svg"`, root)
+	wantImages := []string{MediaID(filepath.Join(root, "first.png")), MediaID(filepath.Join(root, "second.gif"))}
+	if !slices.Equal(images, wantImages) || !slices.Equal(videos, []string{MediaID(filepath.Join(root, "clip.mp4"))}) {
+		t.Fatalf("unexpected text references: images %v, videos %v", images, videos)
+	}
+}
+
 func TestMediaLinkLiteralPercentAndLineSuffix(t *testing.T) {
 	root := t.TempDir()
 	path := filepath.Join(root, "a%20b#L12.txt")
 	if err := os.WriteFile(path, []byte("hello"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	resolved, line := mediaResolveLink(path, "")
-	if resolved != path || line != nil {
+	resolved, line, info := mediaResolveLink(path, "")
+	if resolved != path || line != nil || info == nil || info.Size() != 5 {
 		t.Fatalf("literal path changed %q %v", resolved, line)
 	}
-	resolved, line = mediaResolveLink(path+":3", "")
-	if resolved != path || line != 3 {
+	resolved, line, info = mediaResolveLink(path+":3", "")
+	if resolved != path || line != 3 || info == nil || info.Size() != 5 {
 		t.Fatalf("line reference failed %q %v", resolved, line)
 	}
 	if runtime.GOOS == "windows" {
-		resolved, line = mediaResolveLink("file:///"+strings.NewReplacer("%", "%25", "#", "%23").Replace(filepath.ToSlash(path)), "")
-		if resolved != path || line != nil {
+		resolved, line, info = mediaResolveLink("file:///"+strings.NewReplacer("%", "%25", "#", "%23").Replace(filepath.ToSlash(path)), "")
+		if resolved != path || line != nil || info == nil || info.Size() != 5 {
 			t.Fatalf("file URI failed %q %v", resolved, line)
 		}
 	}

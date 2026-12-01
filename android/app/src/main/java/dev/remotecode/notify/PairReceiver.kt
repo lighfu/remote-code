@@ -13,18 +13,20 @@ import kotlinx.coroutines.launch
 class PairReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val incoming = MainActivity.parsePairUri(intent.getStringExtra("link")?.let(Uri::parse)) ?: return
-        val app = context.applicationContext as RemoteCodeApp
-        val pending = goAsync()
-        app.scope.launch {
-            try {
-                if (app.repository.settingsStore.refreshActivePair(incoming)) {
-                    Log.i("RemoteCode", "接続先を更新しました: ${incoming.url}")
-                } else {
-                    Log.i("RemoteCode", "トークンが違うので接続先の更新を受け入れませんでした")
-                }
-            } finally {
-                pending.finish()
+        runAsync(context) { app ->
+            if (app.repository.settingsStore.mergePair(incoming, activeOnly = true)) {
+                Log.i("RemoteCode", "接続先を更新しました: ${incoming.url}")
+            } else {
+                Log.i("RemoteCode", "トークンが違うので接続先の更新を受け入れませんでした")
             }
         }
+    }
+}
+
+internal fun BroadcastReceiver.runAsync(context: Context, work: suspend (RemoteCodeApp) -> Unit) {
+    val app = context.applicationContext as RemoteCodeApp
+    val pending = goAsync()
+    app.scope.launch {
+        try { work(app) } finally { pending.finish() }
     }
 }

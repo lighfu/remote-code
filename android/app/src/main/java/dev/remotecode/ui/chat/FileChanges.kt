@@ -20,7 +20,7 @@ import dev.remotecode.data.GitStatus
 import dev.remotecode.data.LinkFileInfo
 import dev.remotecode.data.ServerConfig
 import dev.remotecode.data.connectionIdentity
-import kotlinx.coroutines.CancellationException
+import dev.remotecode.data.readOrNull
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -34,7 +34,7 @@ internal fun GitStatus.changedFile(absolutePath: String): GitFile? {
         ?: files.firstOrNull { windows && it.path.equals(relative, ignoreCase = true) }
 }
 
-internal enum class SourceChange(val sign: String) { Added("+"), Removed("−"), Modified("±") }
+internal enum class SourceChange(val sign: Char) { Added('+'), Removed('−'), Modified('±') }
 
 /** The source gutter refers to current-file lines. Deleted text is read in the full diff. */
 internal fun sourceChanges(diff: String, source: List<String>, truncated: Boolean = false): Map<Int, SourceChange> {
@@ -43,35 +43,27 @@ internal fun sourceChanges(diff: String, source: List<String>, truncated: Boolea
     var pendingDeletes = 0
     var currentLine = 0
     fun markDeletion() {
-        if (pendingDeletes > 0) {
-            if (!truncated || currentLine <= source.size) {
-                val anchor = currentLine.coerceIn(1, source.size)
-                changes[anchor] = if (changes[anchor] == null) SourceChange.Removed else SourceChange.Modified
-            }
-            pendingDeletes = 0
-        }
+        if (pendingDeletes == 0) return
+        pendingDeletes = 0
+        if (truncated && currentLine > source.size) return
+        val anchor = currentLine.coerceIn(1, source.size)
+        changes[anchor] = if (anchor in changes) SourceChange.Modified else SourceChange.Removed
     }
-    for (row in parseDiff(diff)) {
+    visitDiff(diff) { row, hunkAnchor ->
         when (row.kind) {
             '@' -> {
-                if (row.text.startsWith("\\")) continue
+                if (row.text.startsWith("\\")) return@visitDiff
                 markDeletion()
-                val start = hunkStart.find(row.text)
-                currentLine = start?.groupValues?.get(1)?.toIntOrNull() ?: 0
-                // For an empty new range Git numbers the line *before* the deletion.
-                if (start?.groupValues?.get(2) == ",0") currentLine++
+                currentLine = hunkAnchor
             }
             '-' -> if (currentLine > 0) pendingDeletes++
-            '+' -> {
-                val line = row.new ?: continue
-                if (source.getOrNull(line - 1) == row.text)
-                    changes[line] = if (pendingDeletes > 0) SourceChange.Modified else SourceChange.Added
-                if (pendingDeletes > 0) pendingDeletes--
-                currentLine = line + 1
-            }
-            ' ' -> {
-                val line = row.new ?: continue
-                if (source.getOrNull(line - 1) == row.text) markDeletion() else pendingDeletes = 0
+            '+', ' ' -> {
+                val line = row.new ?: return@visitDiff
+                val matches = source.getOrNull(line - 1) == row.text
+                if (row.kind == '+') {
+                    if (matches) changes[line] = if (pendingDeletes > 0) SourceChange.Modified else SourceChange.Added
+                    if (pendingDeletes > 0) pendingDeletes--
+                } else if (matches) markDeletion() else pendingDeletes = 0
                 currentLine = line + 1
             }
         }
@@ -79,8 +71,6 @@ internal fun sourceChanges(diff: String, source: List<String>, truncated: Boolea
     markDeletion()
     return changes
 }
-
-private val hunkStart = Regex("""^@@ -\d+(?:,\d+)? \+(\d+)(,\d+)? @@""")
 
 internal data class FileChanges(
     val file: GitFile,
@@ -106,13 +96,13 @@ internal fun rememberFileChanges(info: LinkFileInfo, sessionId: String, server: 
     val markers by produceState(emptyMap<Int, SourceChange>(), info, server, file?.path, staged, file?.untracked, valid) {
         value = emptyMap()
         if (file == null || !valid || file.binary || file.untracked) return@produceState
-        try {
+        // The file stays readable. The diff dialog reports errors and offers retry.
+        readOrNull<Unit> {
             val patch = repo.api.gitDiff(sessionId, file.path, staged, server)
             if (repo.session(sessionId)?.cwd == openedCwd && !patch.binary) {
                 value = withContext(Dispatchers.Default) { sourceChanges(patch.text, sourceLines(info.text.orEmpty()), info.truncated) }
             }
-        } catch (e: CancellationException) { throw e }
-        catch (_: Exception) { /* The file stays readable. The diff dialog reports errors and offers retry. */ }
+        }
     }
     return openedCwd?.let { if (file == null) null else FileChanges(file, it, markers) }
 }

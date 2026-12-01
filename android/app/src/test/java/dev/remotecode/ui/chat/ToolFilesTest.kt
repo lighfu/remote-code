@@ -71,8 +71,8 @@ class ToolFilesTest {
     }
 
     @Test fun legacySingleFileTitlesMaySupplyTheMissingOperation() {
-        assertEquals(1, parseDiff(fileChangePreviewDiff("Created a.kt", null, "+ val a = 1"))[1].new)
-        assertEquals(2, parseDiff(fileChangePreviewDiff("削除 a.kt", listOf("a.kt"), "- x\n- y"))[2].old)
+        assertEquals(1, diffLines(fileChangePreviewDiff("Created a.kt", null, "+ val a = 1"))[1].new)
+        assertEquals(2, diffLines(fileChangePreviewDiff("削除 a.kt", listOf("a.kt"), "- x\n- y"))[2].old)
         assertEquals("+ example", fileChangePreviewDiff("New real name.txt", listOf("New real name.txt"), "+ example"))
         assertEquals("@@ -9 +9 @@\n-x\n+y", fileChangePreviewDiff("Created a.kt", null, "@@ -9 +9 @@\n-x\n+y"))
     }

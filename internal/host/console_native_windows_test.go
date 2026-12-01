@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"syscall"
@@ -19,7 +20,16 @@ import (
 	"time"
 
 	"github.com/UserExistsError/conpty"
+	"github.com/hinshun/vt10x"
 )
+
+func TestPlatformConsoleLinePreservesStylesAndWideText(t *testing.T) {
+	row := []consoleChar{{'A', 7}, {0, 0x207}, {0xd83d, 7}, {0xde03, 7}, {0, 7}, {'B', 0x4014}, {'C', 0x8014}}
+	want := []any{[]any{"A😃 "}, []any{"B", 1, 4, 8}, []any{"C", 1, 4, 4}}
+	if got := platformConsoleLine(row); !reflect.DeepEqual(got, want) {
+		t.Fatalf("console runs = %#v, want %#v", got, want)
+	}
+}
 
 func TestConsoleNativeTTYHelper(t *testing.T) {
 	if os.Getenv("REMOTE_CODE_CONSOLE_TTY_HELPER") != "1" {
@@ -33,8 +43,9 @@ func TestConsoleNativeTTYHelper(t *testing.T) {
 }
 
 type consoleNativeOutput struct {
-	mu     sync.Mutex
-	buffer bytes.Buffer
+	mu         sync.Mutex
+	buffer     bytes.Buffer
+	cachedView string
 }
 
 func (b *consoleNativeOutput) Write(data []byte) (int, error) {
@@ -43,12 +54,24 @@ func (b *consoleNativeOutput) Write(data []byte) (int, error) {
 	if b.buffer.Len() > 2<<20 {
 		b.buffer.Reset()
 	}
+	b.cachedView = ""
 	return b.buffer.Write(data)
 }
 func (b *consoleNativeOutput) text() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.buffer.String()
+}
+
+func (b *consoleNativeOutput) screenText() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.cachedView == "" {
+		screen := vt10x.New(vt10x.WithSize(100, 36))
+		_, _ = io.WriteString(screen, b.buffer.String())
+		b.cachedView = screen.String()
+	}
+	return b.cachedView
 }
 
 func TestConsoleNativeTTYKeyboardRestartAndStop(t *testing.T) {
@@ -82,17 +105,17 @@ func TestConsoleNativeTTYKeyboardRestartAndStop(t *testing.T) {
 	defer safePTY.Close()
 	output := &consoleNativeOutput{}
 	go io.Copy(output, safePTY)
-	client := &http.Client{Timeout: 500 * time.Millisecond}
+	client := &http.Client{Timeout: 2 * time.Second}
 	defer client.CloseIdleConnections()
 	meta := func() M {
-		req, _ := http.NewRequest("GET", fmt.Sprintf("http://127.0.0.1:%d/api/meta", port), nil)
+		req, _ := http.NewRequest("GET", loopbackURL(port)+"/api/meta", nil)
 		req.Header.Set("Authorization", "Bearer "+token)
 		resp, e := client.Do(req)
 		if e != nil {
 			return nil
 		}
 		defer resp.Body.Close()
-		if resp.StatusCode != 200 {
+		if resp.StatusCode != http.StatusOK {
 			return nil
 		}
 		var value M
@@ -114,11 +137,14 @@ func TestConsoleNativeTTYKeyboardRestartAndStop(t *testing.T) {
 		}
 		t.Fatalf("Timed out waiting for %s. Console tail: %q", description, text)
 	}
-	wait("native dashboard", func() bool { return strings.Contains(output.text(), "Remote Code") && meta() != nil })
-	firstID := S(meta(), "instanceId")
-	if firstID == "" {
-		t.Fatal("Missing initial instance ID")
-	}
+	var firstID string
+	wait("native dashboard", func() bool {
+		if !strings.Contains(output.screenText(), "Remote Code") {
+			return false
+		}
+		firstID = S(meta(), "instanceId")
+		return firstID != ""
+	})
 	screen := consoleTestScreen(t, 100, 36)
 	mouseModel := consoleModel{}
 	mouseModel.draw(screen, ConsoleSnapshot{})
@@ -136,26 +162,33 @@ func TestConsoleNativeTTYKeyboardRestartAndStop(t *testing.T) {
 	if _, err = safePTY.Write([]byte(mouse)); err != nil {
 		t.Fatal(err)
 	}
-	wait("stop confirmation", func() bool { return strings.Contains(output.text(), "Stop server?") })
+	wait("stop confirmation", func() bool { return strings.Contains(output.screenText(), "Stop server?") })
 	if _, err = safePTY.Write([]byte("\r")); err != nil {
 		t.Fatal(err)
 	}
-	if value := meta(); S(value, "instanceId") != firstID {
-		t.Fatal("Default confirmation stopped the server")
-	}
+	wait("native dashboard after cancel", func() bool {
+		return !strings.Contains(output.screenText(), "Stop server?") && S(meta(), "instanceId") == firstID
+	})
 	if _, err = safePTY.Write([]byte("r")); err != nil {
 		t.Fatal(err)
 	}
-	wait("restart confirmation", func() bool { return strings.Contains(output.text(), "Restart server?") })
-	oldRenders := strings.Count(output.text(), "Remote Code")
+	wait("restart confirmation", func() bool { return strings.Contains(output.screenText(), "Restart server?") })
 	if _, err = safePTY.Write([]byte("y")); err != nil {
 		t.Fatal(err)
 	}
 	wait("restarted native dashboard", func() bool {
-		value := meta()
-		return value != nil && S(value, "instanceId") != "" && S(value, "instanceId") != firstID && strings.Count(output.text(), "Remote Code") > oldRenders
+		view := output.screenText()
+		if !strings.Contains(view, "Remote Code") || strings.Contains(view, "Restart server?") {
+			return false
+		}
+		id := S(meta(), "instanceId")
+		return id != "" && id != firstID
 	})
-	if _, err = safePTY.Write([]byte("qy")); err != nil {
+	if _, err = safePTY.Write([]byte("q")); err != nil {
+		t.Fatal(err)
+	}
+	wait("stop confirmation after restart", func() bool { return strings.Contains(output.screenText(), "Stop server?") })
+	if _, err = safePTY.Write([]byte("y")); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)

@@ -42,6 +42,20 @@ func TestConsoleRuntimeSnapshotAndPrivateLogs(t *testing.T) {
 		t.Fatal("another app changed this console")
 	}
 }
+
+func TestConsoleDetachKeepsNewerRuntime(t *testing.T) {
+	oldApp, nextApp := testApp(t), testApp(t)
+	old, current := attachConsole(oldApp), attachConsole(nextApp)
+	t.Cleanup(current.detach)
+	old.detach()
+	if loadConsoleRuntime() != current {
+		t.Fatal("detaching the previous console changed the active console")
+	}
+	if consoleURLReady(oldApp, "http://127.0.0.1:7890") || !consoleURLReady(nextApp, "http://127.0.0.1:7890") {
+		t.Fatal("tunnel address updates reached the wrong console")
+	}
+}
+
 func TestConsoleOpenRejectsNonWebTargets(t *testing.T) {
 	for _, target := range []string{"file:///C:/private", "javascript:alert(1)", "https://user:secret@example.com", "http:///empty", "bad\r\nvalue"} {
 		if err := consoleOpen(context.Background(), target); err == nil {
@@ -54,7 +68,7 @@ func TestConsoleShutdownJoinsTasksBeforeSavingAndEvictsAPKState(t *testing.T) {
 	a := testApp(t)
 	rec := a.Store.Create(M{"provider": "claude", "title": "Restart fixture"})
 	id := S(rec.Info, "id")
-	releaseState(a)
+	a.apk.catalog = map[apkCatalogKey]releaseAPKCatalogEntry{{path: "fixture"}: {}}
 	if !a.startTask(func() { <-a.taskCtx.Done(); a.Store.Add(id, M{"kind": "system", "text": "Task canceled before save"}) }) {
 		t.Fatal("task refused before shutdown")
 	}
@@ -72,8 +86,8 @@ func TestConsoleShutdownJoinsTasksBeforeSavingAndEvictsAPKState(t *testing.T) {
 	if len(saved.Entries) != 1 || S(saved.Entries[0], "text") != "Task canceled before save" {
 		t.Fatal("late task write was not persisted", saved)
 	}
-	if _, ok := releaseAPKStates.Load(a); ok {
-		t.Fatal("old generation retained by APK cache")
+	if a.apk.catalog != nil {
+		t.Fatal("old generation retained APK metadata after shutdown")
 	}
 	if a.startTask(func() { t.Error("task ran after shutdown") }) {
 		t.Fatal("task accepted after shutdown")

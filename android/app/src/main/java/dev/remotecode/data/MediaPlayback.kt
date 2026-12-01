@@ -7,17 +7,13 @@ import java.util.Base64
 /** トークンは URL に含めずヘッダーで渡す。 */
 internal class MediaPlaybackSource(val url: String, val headers: Map<String, String>)
 
+internal fun mediaPath(id: String): String = "/api/media/$id"
+
 internal fun mediaPlaybackSource(server: ServerConfig, id: String, invalidIdMessage: () -> String = { appString(R.string.core_video_id_invalid) }): MediaPlaybackSource {
     require(id.isNotBlank() && id.all { it.isLetterOrDigit() && it.code < 128 || it == '-' || it == '_' }) { invalidIdMessage() }
     return MediaPlaybackSource(
-        server.url.trimEnd('/') + "/api/media/$id",
-        buildMap {
-            put("Authorization", "Bearer ${server.token}")
-            if (server.hasAccess) {
-                put("CF-Access-Client-Id", server.accessId)
-                put("CF-Access-Client-Secret", server.accessSecret)
-            }
-        },
+        server.endpoint(mediaPath(id)),
+        buildMap { server.forEachAuthHeader { name, value -> put(name, value) } },
     )
 }
 

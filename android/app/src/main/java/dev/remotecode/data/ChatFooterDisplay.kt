@@ -2,8 +2,16 @@ package dev.remotecode.data
 
 import kotlinx.serialization.Serializable
 
-enum class ChatFooterItem(val id: String) {
-    CONTEXT("context"), CACHE("cache"), USAGE("usage"), GIT("git"), STATS("stats"),
+enum class ChatFooterItem(
+    val id: String,
+    internal val visible: (ChatFooterDisplay) -> Boolean,
+    internal val withVisibility: ChatFooterDisplay.(Boolean) -> ChatFooterDisplay,
+) {
+    CONTEXT("context", ChatFooterDisplay::context, { copy(context = it) }),
+    CACHE("cache", ChatFooterDisplay::cache, { copy(cache = it) }),
+    USAGE("usage", ChatFooterDisplay::usage, { copy(usage = it) }),
+    GIT("git", ChatFooterDisplay::git, { copy(git = it) }),
+    STATS("stats", ChatFooterDisplay::stats, { copy(stats = it) }),
 }
 
 /** 未設定の項目は表示する。 */
@@ -22,7 +30,7 @@ data class ChatFooterDisplay(
     val costUsd: Boolean = true,
     val costLocal: Boolean = true,
 ) {
-    val visibleCount: Int get() = listOf(context, cache, usage, stats, git).count { it }
+    val visibleCount: Int get() = ChatFooterItem.entries.count(::isVisible)
 
     /** 既知の全項目を重複なく返す。 */
     val orderedItems: List<ChatFooterItem>
@@ -31,21 +39,9 @@ data class ChatFooterDisplay(
             return (order.mapNotNull { known[it.trim()] } + ChatFooterItem.entries).distinct()
         }
 
-    fun isVisible(item: ChatFooterItem): Boolean = when (item) {
-        ChatFooterItem.CONTEXT -> context
-        ChatFooterItem.CACHE -> cache
-        ChatFooterItem.USAGE -> usage
-        ChatFooterItem.STATS -> stats
-        ChatFooterItem.GIT -> git
-    }
+    fun isVisible(item: ChatFooterItem): Boolean = item.visible(this)
 
-    fun withVisibility(item: ChatFooterItem, visible: Boolean): ChatFooterDisplay = when (item) {
-        ChatFooterItem.CONTEXT -> copy(context = visible)
-        ChatFooterItem.CACHE -> copy(cache = visible)
-        ChatFooterItem.USAGE -> copy(usage = visible)
-        ChatFooterItem.STATS -> copy(stats = visible)
-        ChatFooterItem.GIT -> copy(git = visible)
-    }
+    fun withVisibility(item: ChatFooterItem, visible: Boolean): ChatFooterDisplay = item.withVisibility(this, visible)
 
     /** toIndex は移動後の位置。 */
     fun move(item: ChatFooterItem, toIndex: Int): ChatFooterDisplay {

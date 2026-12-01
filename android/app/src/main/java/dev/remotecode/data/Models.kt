@@ -2,6 +2,7 @@ package dev.remotecode.data
 
 import dev.remotecode.R
 import dev.remotecode.i18n.appString
+import java.net.URI
 import kotlinx.serialization.Serializable
 
 @Serializable
@@ -12,7 +13,7 @@ data class SessionInfo(
     val cwd: String,
     val status: String = "idle",
     val mode: String = "",
-    val thinking: String = "full",
+    val thinking: String = ThinkingModes.FULL,
     val model: String? = null,
     val effort: String? = null,
     /** 自動要約までのトークン数。null はモデル既定。 */
@@ -396,9 +397,6 @@ data class CommandInfo(
 )
 
 @Serializable
-data class FavoriteDir(val path: String, val name: String, val git: Boolean = false)
-
-@Serializable
 data class RecentDir(
     val path: String,
     val name: String,
@@ -410,7 +408,7 @@ data class RecentDir(
 
 @Serializable
 data class DirsInfo(
-    val favorites: List<FavoriteDir> = emptyList(),
+    val favorites: List<FsDir> = emptyList(),
     val recent: List<RecentDir> = emptyList(),
     val roots: List<FsDir> = emptyList(),
     val home: String = "",
@@ -420,17 +418,15 @@ object ThinkingModes {
     const val FULL = "full"
     const val SUMMARY = "summary"
     const val OFF = "off"
-    val all = listOf(FULL, SUMMARY, OFF)
-    fun label(m: String) = when (m) {
-        SUMMARY -> appString(R.string.core_thinking_summary)
-        OFF -> appString(R.string.core_thinking_off)
-        else -> appString(R.string.core_thinking_full)
-    }
-    fun description(m: String) = when (m) {
-        SUMMARY -> appString(R.string.core_thinking_summary_description)
-        OFF -> appString(R.string.core_thinking_off_description)
-        else -> appString(R.string.core_thinking_full_description)
-    }
+    private val texts = mapOf(
+        FULL to (R.string.core_thinking_full to R.string.core_thinking_full_description),
+        SUMMARY to (R.string.core_thinking_summary to R.string.core_thinking_summary_description),
+        OFF to (R.string.core_thinking_off to R.string.core_thinking_off_description),
+    )
+    val all = texts.keys.toList()
+    private fun text(m: String) = texts[m] ?: texts.getValue(FULL)
+    fun label(m: String) = appString(text(m).first)
+    fun description(m: String) = appString(text(m).second)
 }
 
 @Serializable
@@ -464,12 +460,12 @@ data class ComposerCredential(val url: String, val key: String) {
 
 private val composerKeyPattern = Regex("[a-f0-9]{64}")
 
-internal fun composerCredential(url: String, key: String): ComposerCredential? {
-    if (!composerKeyPattern.matches(key)) return null
+internal fun composerCredential(url: String?, key: String?): ComposerCredential? {
+    if (url == null || key == null || !composerKeyPattern.matches(key)) return null
     val address = url.trimEnd('/')
-    val uri = runCatching { java.net.URI(address) }.getOrNull() ?: return null
+    val uri = runCatching { URI(address) }.getOrNull() ?: return null
     if (uri.host == null || uri.userInfo != null || uri.rawQuery != null || uri.rawFragment != null) return null
-    if (uri.scheme != "https" && (uri.scheme != "http" || cleartextBlocked(address))) return null
+    if (uri.scheme != "https" && (uri.scheme != "http" || uri.blocksCleartext())) return null
     return ComposerCredential(address, key)
 }
 
@@ -497,20 +493,17 @@ internal fun ServerConfig.composerKeyForSend(): String? = composerCredential?.le
 fun isPublicUrl(url: String) = url.startsWith("https://")
 
 /** 非 localhost の HTTP を拒否。network_security_config.xml と一致させる。 */
-fun cleartextBlocked(url: String): Boolean {
-    val u = runCatching { java.net.URI(url.trim()) }.getOrNull() ?: return false
-    if (!u.scheme.equals("http", ignoreCase = true)) return false
-    val host = u.host?.lowercase() ?: return false
-    return host != "127.0.0.1" && host != "localhost"
-}
+fun cleartextBlocked(url: String): Boolean = runCatching { URI(url.trim()) }.getOrNull()?.blocksCleartext() == true
+
+private fun URI.blocksCleartext() = scheme.equals("http", ignoreCase = true) &&
+    host?.lowercase()?.let { it != "127.0.0.1" && it != "localhost" } == true
 
 val CLEARTEXT_BLOCKED_MESSAGE get() = appString(R.string.core_cleartext_blocked)
 
 fun routeLabel(url: String?): String = when {
     url == null -> ""
     url.contains("127.0.0.1") || url.contains("localhost") -> "USB"
-    url.contains("trycloudflare.com") -> appString(R.string.core_route_internet)
-    url.startsWith("https://") -> appString(R.string.core_route_internet)
+    url.contains("trycloudflare.com") || isPublicUrl(url) -> appString(R.string.core_route_internet)
     else -> "LAN"
 }
 
@@ -518,13 +511,9 @@ object Providers {
     const val CLAUDE = "claude"
     const val CODEX = "codex"
     const val ANTIGRAVITY = "antigravity"
-    val all = listOf(CLAUDE, CODEX, ANTIGRAVITY)
-    fun label(p: String) = when (p) {
-        CLAUDE -> "Claude"
-        CODEX -> "Codex"
-        ANTIGRAVITY -> "Antigravity"
-        else -> p
-    }
+    private val labels = mapOf(CLAUDE to "Claude", CODEX to "Codex", ANTIGRAVITY to "Antigravity")
+    val all = labels.keys.toList()
+    fun label(p: String) = labels[p] ?: p
 }
 
 @Serializable

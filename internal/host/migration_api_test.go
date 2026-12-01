@@ -163,6 +163,32 @@ func TestDirsMergesAppAndPCProviderHistory(t *testing.T) {
 	}
 }
 
+func TestHTTPHistoryListKeepsProviderActivityAndUsesSavedSessionIDs(t *testing.T) {
+	app := testApp(t)
+	saved := app.Store.Create(M{"provider": "claude", "externalId": "saved", "status": "running", "live": true})
+	app.Store.Create(M{"provider": "codex", "externalId": "pc-only"})
+	rows := []M{
+		{"externalId": "saved", "live": false, "running": false},
+		{"externalId": "pc-only", "sessionId": "stale", "live": true, "running": true},
+	}
+	app.Providers["claude"] = &migrationAPIProvider{history: rows}
+	response := testRequest(app, "GET", "/api/history/claude", "")
+	var history []M
+	if err := json.Unmarshal(response.Body.Bytes(), &history); err != nil || response.Code != http.StatusOK || len(history) != 2 {
+		t.Fatalf("unexpected history list: %s (%v)", response.Body, err)
+	}
+	if S(history[0], "sessionId") != S(saved.Info, "id") || B(history[0], "live") || B(history[0], "running") {
+		t.Fatalf("saved session should supply only the ID in the HTTP response: %v", history[0])
+	}
+	if id, present := history[1]["sessionId"]; !present || id != nil || !B(history[1], "live") || !B(history[1], "running") {
+		t.Fatalf("unmatched history should keep provider activity and a null session ID: %v", history[1])
+	}
+	app.Store.annotateHistory("claude", rows, true)
+	if !B(rows[0], "live") || !B(rows[0], "running") {
+		t.Fatalf("native lookup should include local activity: %v", rows[0])
+	}
+}
+
 func TestMetaReturnsPCDefaultsAndClaudeCachedModel(t *testing.T) {
 	claudeHome, codexHome := t.TempDir(), t.TempDir()
 	t.Setenv("CLAUDE_CONFIG_DIR", claudeHome)

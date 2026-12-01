@@ -2,6 +2,7 @@ package host
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -37,24 +38,42 @@ type providerWire struct {
 	closeFunc       func() error
 }
 
+func (p *nativeProvider) currentRPC() *providerWire {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.rpc
+}
+
+// Each transport decides which requests to remove and when to publish its count.
+func (p *nativeProvider) closePendingLocked(match func(nativePending) bool, status, expectedStatus string) bool {
+	removed := false
+	for id, pending := range p.pending {
+		if match(pending) {
+			delete(p.pending, id)
+			p.store.patchEntry(pending.sid, pending.entry, M{"status": status}, expectedStatus)
+			removed = true
+		}
+	}
+	return removed
+}
+
 func providerMap(v any) M {
 	if m, ok := v.(map[string]any); ok && m != nil {
 		return m
 	}
 	return M{}
 }
-func providerRows(v any) []M {
-	if a, ok := v.([]M); ok {
-		return a
-	}
-	a, _ := v.([]any)
-	rows := make([]M, 0, len(a))
-	for _, v := range a {
-		if m, ok := v.(map[string]any); ok {
-			rows = append(rows, m)
+
+func firstProviderMap(values ...any) M {
+	for _, value := range values {
+		if m, ok := value.(M); ok && len(m) != 0 {
+			return m
 		}
 	}
-	return rows
+	return M{}
+}
+func providerRows(v any) []M {
+	return maps(v)
 }
 func providerPretty(v any) string { b, _ := json.MarshalIndent(v, "", "  "); return string(b) }
 func providerText(v any) string {
@@ -69,7 +88,6 @@ func providerText(v any) string {
 	}
 	return strings.Join(parts, "\n")
 }
-func providerNow() int64 { return time.Now().UnixMilli() }
 
 // Resolve native CLI binaries directly; npm wrappers must not introduce Node.js.
 func FindProviderExecutable(name string) (string, error) {
@@ -138,8 +156,12 @@ func providerExecutable(path string) (string, error) {
 	return p, nil
 }
 
-func startProviderWire(path string, args []string, cwd string, claude bool, onMessage func(M)) (*providerWire, error) {
-	return startProviderWireContext(context.Background(), path, args, cwd, claude, onMessage)
+func startClaudeProbeWire(ctx context.Context, cwd string, args []string) (*providerWire, error) {
+	bin, err := FindProviderExecutable("claude")
+	if err != nil {
+		return nil, err
+	}
+	return startProviderWire(ctx, bin, args, cwd, true, func(M) {})
 }
 
 func withoutClaudeCodeMarker(env []string) []string {
@@ -149,66 +171,75 @@ func withoutClaudeCodeMarker(env []string) []string {
 	})
 }
 
-func startProviderWireContext(ctx context.Context, path string, args []string, cwd string, claude bool, onMessage func(M)) (*providerWire, error) {
+func startProviderWire(ctx context.Context, path string, args []string, cwd string, claude bool, onMessage func(M)) (*providerWire, error) {
+	w, out, stderr, err := startProviderProcess(ctx, path, args, cwd, claude, onMessage)
+	if err != nil {
+		return nil, err
+	}
+	go scanProviderLines(stderr, 4<<10, 1<<20, func(line []byte) {
+		consoleLogf("[%s] %s", filepath.Base(path), string(line[:min(len(line), 400)]))
+	})
+	go w.finishProcess(func() error {
+		return scanJSONMapLines(out, 64<<10, 32<<20, w.receive)
+	}, nil)
+	return w, nil
+}
+
+func scanProviderLines(stream io.Reader, initial, limit int, consume func([]byte)) error {
+	scanner := bufio.NewScanner(stream)
+	scanner.Buffer(make([]byte, initial), limit)
+	for scanner.Scan() {
+		consume(scanner.Bytes())
+	}
+	return scanner.Err()
+}
+
+func scanJSONMapLines(stream io.Reader, initial, limit int, consume func(M)) error {
+	return scanProviderLines(stream, initial, limit, func(line []byte) {
+		if value, err := decodeJSON[M](line, nil); err == nil {
+			consume(value)
+		}
+	})
+}
+
+func newProviderWire(claude bool, onMessage func(M)) *providerWire {
+	return &providerWire{waiting: map[string]chan providerReply{}, claude: claude, done: make(chan struct{}), onMessage: onMessage}
+}
+
+func startProviderProcess(ctx context.Context, path string, args []string, cwd string, claude bool, onMessage func(M)) (w *providerWire, out, stderr io.ReadCloser, err error) {
 	cmd := HostCommand(ctx, path, args...)
-	cmd.Dir = cwd
-	cmd.Env = os.Environ()
+	cmd.Dir, cmd.Env = cwd, os.Environ()
 	if claude {
 		cmd.Env = append(withoutClaudeCodeMarker(cmd.Env), "CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING=true")
 	}
-	in, err := cmd.StdinPipe()
-	if err != nil {
-		return nil, err
+	w = newProviderWire(claude, onMessage)
+	w.cmd = cmd
+	if w.in, err = cmd.StdinPipe(); err != nil {
+		return
 	}
-	out, err := cmd.StdoutPipe()
-	if err != nil {
-		return nil, err
+	if out, err = cmd.StdoutPipe(); err != nil {
+		return
 	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		return nil, err
+	if stderr, err = cmd.StderrPipe(); err != nil {
+		return
 	}
-	w := &providerWire{cmd: cmd, in: in, waiting: map[string]chan providerReply{}, claude: claude, done: make(chan struct{}), onMessage: onMessage}
-	if err = cmd.Start(); err != nil {
-		return nil, err
+	err = cmd.Start()
+	return
+}
+
+func (w *providerWire) finishProcess(read func() error, dispose func() error) {
+	err := read()
+	if dispose != nil {
+		_ = dispose()
 	}
-	go func() {
-		scanner := bufio.NewScanner(stderr)
-		scanner.Buffer(make([]byte, 4096), 1024*1024)
-		for scanner.Scan() {
-			line := scanner.Text()
-			if len(line) > 400 {
-				line = line[:400]
-			}
-			consoleLogf("[%s] %s", filepath.Base(path), line)
-		}
-	}()
-	go func() {
-		scanner := bufio.NewScanner(out)
-		scanner.Buffer(make([]byte, 64*1024), 32*1024*1024)
-		for scanner.Scan() {
-			var msg M
-			if json.Unmarshal(scanner.Bytes(), &msg) == nil {
-				w.receive(msg)
-			}
-		}
-		scanErr := scanner.Err()
-		waitErr := cmd.Wait()
-		if scanErr != nil {
-			waitErr = scanErr
-		}
-		w.finish(waitErr)
-	}()
-	return w, nil
+	w.finish(cmp.Or(err, w.cmd.Wait()))
 }
 
 func (w *providerWire) finish(err error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	select {
-	case <-w.done:
+	if !w.running() {
 		return
-	default:
 	}
 	if err == nil {
 		err = io.EOF
@@ -220,6 +251,26 @@ func (w *providerWire) finish(err error) {
 	w.exitErr = err
 	close(w.done)
 	go w.onMessage(M{"_exit": err.Error()})
+}
+
+func (w *providerWire) running() bool {
+	if w == nil {
+		return false
+	}
+	select {
+	case <-w.done:
+		return false
+	default:
+		return true
+	}
+}
+
+func (w *providerWire) receiveJSON(raw []byte) error {
+	msg, err := decodeJSON[M](raw, nil)
+	if err == nil {
+		w.receive(msg)
+	}
+	return err
 }
 
 func (w *providerWire) receive(msg M) {
@@ -241,17 +292,38 @@ func (w *providerWire) receive(msg M) {
 		}
 	}
 	if key != "" {
-		w.mu.Lock()
-		c := w.waiting[key]
-		delete(w.waiting, key)
-		w.mu.Unlock()
-		if c != nil {
-			c <- providerReply{value: result, err: err}
-		}
+		w.deliverReply(key, providerReply{value: result, err: err})
 		return
 	}
 	w.onMessage(msg)
 }
+
+func (w *providerWire) deliverReply(id string, reply providerReply) {
+	if c := takeProviderReply(&w.mu, &w.waiting, id); c != nil {
+		c <- reply
+	}
+}
+
+// Taking a reply slot releases the transport lock before delivering its value.
+func takeProviderReply(mu *sync.Mutex, pending *map[string]chan providerReply, id string) chan providerReply {
+	mu.Lock()
+	defer mu.Unlock()
+	c := (*pending)[id]
+	delete(*pending, id)
+	return c
+}
+
+func awaitProviderReply[T any](ctx context.Context, replies <-chan providerReply, failure <-chan T, message string) (M, error) {
+	select {
+	case reply := <-replies:
+		return reply.value, reply.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-failure:
+		return nil, errors.New(message)
+	}
+}
+
 func (w *providerWire) write(msg M) error {
 	return w.writeContext(context.Background(), msg)
 }
@@ -267,12 +339,7 @@ func (w *providerWire) writeContext(ctx context.Context, msg M) error {
 	if w.sendFunc != nil {
 		return w.sendFunc(msg)
 	}
-	b, err := json.Marshal(msg)
-	if err != nil {
-		return err
-	}
-	_, err = w.in.Write(append(b, '\n'))
-	return err
+	return json.NewEncoder(w.in).Encode(msg)
 }
 func (w *providerWire) request(ctx context.Context, method string, params M) (M, error) {
 	return w.requestWithID(ctx, NewID(), method, params)
@@ -281,36 +348,28 @@ func (w *providerWire) request(ctx context.Context, method string, params M) (M,
 func (w *providerWire) requestWithID(ctx context.Context, id, method string, params M) (M, error) {
 	c := make(chan providerReply, 1)
 	w.mu.Lock()
-	select {
-	case <-w.done:
+	if !w.running() {
 		w.mu.Unlock()
 		return nil, errors.New("Agent process is not running")
-	default:
 	}
 	w.waiting[id] = c
 	w.mu.Unlock()
 	msg := M{"jsonrpc": "2.0", "id": id, "method": method, "params": params}
 	if w.claude {
 		request := M{"subtype": method}
-		for k, v := range params {
-			request[k] = v
-		}
+		providerMerge(request, params)
 		msg = M{"type": "control_request", "request_id": id, "request": request}
 	}
-	defer func() { w.mu.Lock(); delete(w.waiting, id); w.mu.Unlock() }()
+	defer takeProviderReply(&w.mu, &w.waiting, id)
 	if err := w.writeContext(ctx, msg); err != nil {
 		return nil, err
 	}
-	select {
-	case r := <-c:
-		return r.value, r.err
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case <-w.done:
-		return nil, errors.New("Agent process exited")
-	}
+	return awaitProviderReply(ctx, c, w.done, "Agent process exited")
 }
 func (w *providerWire) reply(id any, value M) error {
+	if w == nil {
+		return errors.New("Agent connection was closed")
+	}
 	if w.claude {
 		return w.write(M{"type": "control_response", "response": M{"subtype": "success", "request_id": id, "response": value}})
 	}

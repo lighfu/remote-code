@@ -2,7 +2,6 @@ package host
 
 import (
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 )
@@ -28,26 +27,16 @@ func (s *Store) noteSessionDetails(id string, changed detailChange) {
 func (a *App) queueSessionDetails(id string, changed detailChange) {
 	a.detailMu.Lock()
 	defer a.detailMu.Unlock()
-	if _, running := a.pendingDetails[id]; running {
-		a.pendingDetails[id] |= changed
-		return
-	}
-	a.pendingDetails[id] = changed
-	if !a.startTask(func() { a.refreshSessionDetails(id) }) {
+	prior, running := a.pendingDetails[id]
+	a.pendingDetails[id] = prior | changed
+	if !running && !a.startTask(func() { a.refreshSessionDetails(id) }) {
 		delete(a.pendingDetails, id)
 	}
 }
 
 func (a *App) refreshSessionDetails(id string) {
-	tick := time.NewTicker(300 * time.Millisecond)
-	defer tick.Stop()
 	var waiting *pendingUsageFile
-	for {
-		select {
-		case <-a.taskCtx.Done():
-			return
-		case <-tick.C:
-		}
+	pollAtInterval(a.taskCtx.Done(), 300*time.Millisecond, false, func(bool) bool {
 		a.detailMu.Lock()
 		fields := a.pendingDetails[id]
 		a.pendingDetails[id] = 0
@@ -56,14 +45,17 @@ func (a *App) refreshSessionDetails(id string) {
 		a.Store.mu.RLock()
 		observed := len(a.Store.listeners) != 0
 		a.Store.mu.RUnlock()
-		if rec == nil || B(rec.Info, "archived") || !observed {
+		if rec == nil || B(rec.Info, "archived") {
 			waiting = nil
-		}
-		if rec != nil && !B(rec.Info, "archived") {
+		} else {
+			key := contextKey(rec.Info)
+			if !observed || waiting != nil && waiting.key != key {
+				waiting = nil
+			}
 			names := []string{}
 			if fields&detailUsage != 0 {
-				a.invalidateSessionContext(contextKey(rec.Info))
-				if observed && (waiting == nil || waiting.key != contextKey(rec.Info)) {
+				a.invalidateSessionContext(key)
+				if observed && waiting == nil {
 					waiting = newPendingUsageFile(rec)
 				}
 			}
@@ -71,14 +63,11 @@ func (a *App) refreshSessionDetails(id string) {
 				gitSnapshots.invalidateWorktree(S(rec.Info, "cwd"))
 				names = append(names, "git")
 			}
-			if waiting != nil && waiting.key != contextKey(rec.Info) {
-				waiting = nil
-			}
 			if fields&detailPersisted != 0 || waiting != nil && waiting.ready(a.Config.Raw) {
 				if fields&detailPersisted == 0 && waiting.path != "" {
 					a.readSessionAnalytics(rec)
 				}
-				a.invalidateSessionContext(contextKey(rec.Info))
+				a.invalidateSessionContext(key)
 				names = append(names, "context", "cache")
 				waiting = nil
 			}
@@ -87,13 +76,13 @@ func (a *App) refreshSessionDetails(id string) {
 			}
 		}
 		a.detailMu.Lock()
-		if a.pendingDetails[id] == 0 && waiting == nil {
+		pending := a.pendingDetails[id] != 0 || waiting != nil
+		if !pending {
 			delete(a.pendingDetails, id)
-			a.detailMu.Unlock()
-			return
 		}
 		a.detailMu.Unlock()
-	}
+		return pending
+	})
 }
 
 // The live RPC can arrive just before a provider appends its usage record.
@@ -140,11 +129,11 @@ func (p *pendingUsageFile) ready(config M) bool {
 	if p.expectedMax <= 0 {
 		return true
 	}
-	s := analyticsStateFor(p.path)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	_, err = s.read(p.key.provider, p.path, config)
-	return err != nil || s.window == p.expectedMax && s.used == p.expectedUsed
+	matched := false
+	err = readAnalyticsTranscript(p.key.provider, p.path, config, func(s *analyticsState, _ int64) {
+		matched = s.window == p.expectedMax && s.used == p.expectedUsed
+	})
+	return err != nil || matched
 }
 
 func sessionEntryDetails(e M) detailChange {
@@ -165,28 +154,4 @@ func sessionEntryDetails(e M) detailChange {
 		}
 	}
 	return 0
-}
-
-func (c *gitStatusCache) invalidateWorktree(cwd string) {
-	if !filepath.IsAbs(cwd) {
-		return
-	}
-	path := fileKey(filepath.Clean(cwd))
-	// Git can cache the canonical root even when the session opened through
-	// a junction, a symlink, or a Windows short path.
-	resolved, err := filepath.EvalSymlinks(cwd)
-	paths := []string{path}
-	if err == nil && fileKey(resolved) != path {
-		paths = append(paths, fileKey(resolved))
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	for key := range c.entries {
-		for _, path := range paths {
-			if fileInside(key, path) || fileInside(path, key) {
-				delete(c.entries, key)
-				break
-			}
-		}
-	}
 }

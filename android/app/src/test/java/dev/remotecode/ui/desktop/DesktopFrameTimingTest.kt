@@ -27,6 +27,7 @@ class DesktopFrameTimingTest {
         val retry = DesktopStreamRetry(true)
         var now = 100L
         assertTrue(retry.due(now))
+        assertFalse(retry.streamReady)
         for (wait in listOf(1000, 2000, 4000, 8000, 16000, 30000, 30000)) {
             retry.interrupted(now)
             now += wait
@@ -34,7 +35,9 @@ class DesktopFrameTimingTest {
             assertTrue(retry.due(now))
         }
         retry.received(now)
+        assertTrue(retry.streamReady)
         retry.interrupted(now + 100)
+        assertFalse(retry.streamReady)
         now += 30_100
         assertFalse(retry.due(now - 1))
         assertTrue(retry.due(now))

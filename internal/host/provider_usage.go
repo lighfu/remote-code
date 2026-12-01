@@ -1,6 +1,7 @@
 package host
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,7 +9,7 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -30,14 +31,21 @@ func (p *nativeProvider) cacheUsage(u M) {
 		return
 	}
 	p.usage = u
-	p.usageUntil = time.Now().Add(5 * time.Minute)
-	if p.name == "codex" {
-		p.usageUntil = time.Now().Add(2 * time.Minute)
-	}
-	if S(u, "error") != "" {
-		p.usageUntil = time.Now().Add(30 * time.Second)
-	}
+	p.usageUntil = time.Now().Add(providerUsageInterval(p.name, u))
 }
+
+func providerUsageInterval(name string, usage M) time.Duration {
+	if S(usage, "error") != "" {
+		return 30 * time.Second
+	}
+	if name == "codex" {
+		return 2 * time.Minute
+	}
+	return 5 * time.Minute
+}
+
+func emptyUsage() M { return M{"windows": []M{}, "at": nowMS()} }
+
 func (p *nativeProvider) readUsage(ctx context.Context, force bool) (any, error) {
 	p.usageMu.Lock()
 	defer p.usageMu.Unlock()
@@ -56,10 +64,8 @@ func (p *nativeProvider) readUsage(ctx context.Context, force bool) (any, error)
 		if err != nil || len(providerRows(result["windows"])) == 0 {
 			fallback, fallbackErr := p.nativeClaudeUsage(ctx)
 			if fallbackErr == nil && len(providerRows(fallback["windows"])) > 0 {
-				if result != nil && result["tickets"] != nil {
-					fallback["tickets"] = result["tickets"]
-				} else if cached != nil {
-					fallback["tickets"] = cached["tickets"]
+				if tickets := result["tickets"]; tickets != nil || cached != nil {
+					fallback["tickets"] = cmp.Or(tickets, cached["tickets"])
 				}
 				result = fallback
 				err = nil
@@ -68,14 +74,10 @@ func (p *nativeProvider) readUsage(ctx context.Context, force bool) (any, error)
 			}
 		}
 	case "codex":
-		var w *providerWire
-		w, err = p.ensureRPC(ctx)
+		var raw M
+		raw, err = p.requestRPC(ctx, "account/rateLimits/read", M{})
 		if err == nil {
-			var raw M
-			raw, err = w.request(ctx, "account/rateLimits/read", M{})
-			if err == nil {
-				result = p.codexUsage(raw)
-			}
+			result = p.codexUsage(raw)
 		}
 	case "antigravity":
 		var bin string
@@ -96,15 +98,12 @@ func (p *nativeProvider) readUsage(ctx context.Context, force bool) (any, error)
 		err = errors.New(S(result, "error"))
 	}
 	if err != nil {
-		if cached != nil {
-			previous := clone(cached)
-			previous["error"] = err.Error()
-			p.cacheUsage(previous)
-			return previous, nil
+		if cached == nil {
+			result = emptyUsage()
+		} else {
+			result = clone(cached)
 		}
-		failed := M{"windows": []M{}, "at": providerNow(), "error": err.Error()}
-		p.cacheUsage(failed)
-		return failed, nil
+		result["error"] = err.Error()
 	}
 	p.cacheUsage(result)
 	return result, nil
@@ -113,43 +112,22 @@ func (p *nativeProvider) nativeClaudeUsage(ctx context.Context) (M, error) {
 	p.mu.Lock()
 	var wire *providerWire
 	for _, runtime := range p.sessions {
-		if w := runtime.Wire(); w != nil {
-			select {
-			case <-w.done:
-			default:
-				wire = w
-			}
-			if wire != nil {
-				break
-			}
+		if w := runtime.Wire(); w.running() {
+			wire = w
+			break
 		}
 	}
 	p.mu.Unlock()
 	if wire != nil {
-		raw, err := wire.request(ctx, "get_usage", M{"skip_behaviors": true})
-		if err == nil {
-			result := parseClaudeUsage(raw)
-			if len(providerRows(result["windows"])) > 0 {
-				return result, nil
-			}
+		if result, err := claudeUsageFromWire(ctx, wire); err == nil {
+			return result, nil
 		}
 	}
-	bin, err := FindProviderExecutable("claude")
-	if err != nil {
-		return nil, err
-	}
-	home, _ := os.UserHomeDir()
-	probe, err := startProviderWire(bin, p.claudeArgs(&Record{Info: M{}}, true), home, true, func(M) {})
-	if err != nil {
-		return nil, err
-	}
-	defer probe.close()
-	bounded, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	if _, err = probe.request(bounded, "initialize", M{}); err != nil {
-		return nil, err
-	}
-	raw, err := probe.request(bounded, "get_usage", M{"skip_behaviors": true})
+	return p.probeClaude(ctx, "", true)
+}
+
+func claudeUsageFromWire(ctx context.Context, wire *providerWire) (M, error) {
+	raw, err := wire.request(ctx, "get_usage", M{"skip_behaviors": true})
 	if err != nil {
 		return nil, err
 	}
@@ -160,42 +138,40 @@ func (p *nativeProvider) nativeClaudeUsage(ctx context.Context) (M, error) {
 	return result, nil
 }
 func providerResetTime(value any) any {
-	if value == nil {
-		return nil
-	}
-	if n, ok := value.(float64); ok {
+	switch n := value.(type) {
+	case float64:
 		if n <= 0 {
 			return nil
 		}
-		if n < 1e12 {
-			return int64(n * 1000)
-		}
-		return int64(n)
+	case string:
+		value = strings.TrimSpace(n)
 	}
-	if s, ok := value.(string); ok {
-		if t, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(s)); err == nil {
-			return t.UnixMilli()
-		}
+	if stamp, ok := parseProviderTimestamp(value); ok {
+		return stamp
 	}
 	return nil
 }
+
+var claudeFiveHourLabels = M{"label": "5h", "labelKey": "hours", "labelCount": 5}
+
+var claudeLegacyUsageWindows = []struct {
+	key    string
+	labels M
+}{
+	{"five_hour", claudeFiveHourLabels},
+	{"seven_day", M{"scopeKey": "all_models"}},
+	{"seven_day_opus", M{"scope": "Opus"}},
+	{"seven_day_sonnet", M{"scope": "Sonnet"}},
+	{"seven_day_oauth_apps", M{"scopeKey": "oauth_apps"}},
+}
+
 func (p *nativeProvider) fetchClaudeUsage(ctx context.Context) (M, error) {
-	home, _ := os.UserHomeDir()
-	dir := os.Getenv("CLAUDE_CONFIG_DIR")
-	if dir == "" {
-		dir = filepath.Join(home, ".claude")
-	}
-	data, err := os.ReadFile(filepath.Join(dir, ".credentials.json"))
-	if err != nil {
-		return nil, errors.New("Not logged into Claude Code on PC")
-	}
-	var creds M
-	if json.Unmarshal(data, &creds) != nil {
+	token, err := providerClaudeToken()
+	if errors.Is(err, errClaudeCredentialDecode) {
 		return nil, errors.New("Failed to read Claude Code credentials")
 	}
-	token := S(providerMap(creds["claudeAiOauth"]), "accessToken")
-	if token == "" {
-		return nil, errors.New("Claude Code login credentials not found")
+	if err != nil {
+		return nil, err
 	}
 	version := "2.1.322"
 	if bin, e := FindProviderExecutable("claude"); e == nil {
@@ -232,10 +208,7 @@ func (p *nativeProvider) fetchClaudeUsage(ctx context.Context) (M, error) {
 	return parseClaudeUsage(payload), nil
 }
 func parseClaudeUsage(payload M) M {
-	rates := providerMap(payload["rate_limits"])
-	if len(rates) == 0 {
-		rates = payload
-	}
+	rates := firstProviderMap(payload["rate_limits"], payload)
 	windows := []M{}
 	for _, row := range providerRows(rates["limits"]) {
 		percent, known := row["percent"].(float64)
@@ -243,19 +216,13 @@ func parseClaudeUsage(payload M) M {
 			continue
 		}
 		scope := providerMap(row["scope"])
-		name := S(providerMap(scope["model"]), "display_name")
-		if name == "" {
-			name = S(providerMap(scope["surface"]), "display_name")
-		}
-		window := M{"usedPercent": percent, "resetsAt": providerResetTime(row["resets_at"])}
+		name := cmp.Or(S(providerMap(scope["model"]), "display_name"), S(providerMap(scope["surface"]), "display_name"))
+		window := M{"label": "Weekly", "usedPercent": percent, "resetsAt": providerResetTime(row["resets_at"])}
 		kind := S(row, "kind")
 		group := S(row, "group")
-		label := "Weekly"
 		switch {
 		case kind == "session" || group == "session":
-			window["labelKey"] = "hours"
-			window["labelCount"] = 5
-			label = "5h"
+			providerMerge(window, claudeFiveHourLabels)
 		case kind == "weekly_all":
 			window["labelKey"] = "week"
 			window["scopeKey"] = "all_models"
@@ -268,37 +235,23 @@ func parseClaudeUsage(payload M) M {
 			if S(row, "label") == "" && name == "" {
 				continue
 			}
-			label = S(row, "label")
+			window["label"] = S(row, "label")
 		}
 		if name != "" {
 			window["scope"] = name
-			label += " (" + name + ")"
+			window["label"] = S(window, "label") + " (" + name + ")"
 		}
-		window["label"] = label
 		windows = append(windows, window)
 	}
 	if len(windows) == 0 {
-		for _, key := range []string{"five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet", "seven_day_oauth_apps"} {
-			row := providerMap(rates[key])
+		for _, legacy := range claudeLegacyUsageWindows {
+			row := providerMap(rates[legacy.key])
 			percent, ok := row["utilization"].(float64)
 			if !ok || percent < 0 || percent > 100 {
 				continue
 			}
 			window := M{"label": "Weekly", "labelKey": "week", "usedPercent": percent, "resetsAt": providerResetTime(row["resets_at"])}
-			switch key {
-			case "five_hour":
-				window["label"] = "5h"
-				window["labelKey"] = "hours"
-				window["labelCount"] = 5
-			case "seven_day":
-				window["scopeKey"] = "all_models"
-			case "seven_day_opus":
-				window["scope"] = "Opus"
-			case "seven_day_sonnet":
-				window["scope"] = "Sonnet"
-			case "seven_day_oauth_apps":
-				window["scopeKey"] = "oauth_apps"
-			}
+			providerMerge(window, legacy.labels)
 			windows = append(windows, window)
 		}
 		for _, row := range providerRows(rates["model_scoped"]) {
@@ -320,16 +273,13 @@ func parseClaudeUsage(payload M) M {
 			}
 			key := "weekly_model"
 			title := "Reset ticket (Per-model weekly limit)"
-			if values, ok := grant["clears"].([]any); ok {
-				for _, value := range values {
-					if value == "seven_day" {
-						key = "weekly_all"
-						title = "Reset ticket (Weekly limit · All models)"
-					}
-				}
+			if clears, _ := grant["clears"].([]any); slices.Contains(clears, "seven_day") {
+				key = "weekly_all"
+				title = "Reset ticket (Weekly limit · All models)"
 			}
-			for i := 0; i < int(min(1000, count)); i++ {
-				items = append(items, M{"title": title, "titleKey": key, "expiresAt": providerResetTime(grant["ends_at"])})
+			expiresAt := providerResetTime(grant["ends_at"])
+			for range int(min(1000, count)) {
+				items = append(items, M{"title": title, "titleKey": key, "expiresAt": expiresAt})
 			}
 		}
 	}
@@ -337,7 +287,7 @@ func parseClaudeUsage(payload M) M {
 	if B(jt, "eligible") && B(jt, "available") {
 		items = append(items, M{"title": "5-hour limit reset (once a week)", "titleKey": "session_weekly", "expiresAt": nil})
 	}
-	result := M{"windows": windows, "tickets": nil, "plan": payload["subscription_type"], "at": providerNow()}
+	result := M{"windows": windows, "tickets": nil, "plan": payload["subscription_type"], "at": nowMS()}
 	if len(items) > 0 {
 		result["tickets"] = M{"available": len(items), "items": items}
 	}
@@ -350,13 +300,7 @@ func parseClaudeUsage(payload M) M {
 	return result
 }
 func (p *nativeProvider) codexUsage(raw M) M {
-	snap := providerMap(raw["rateLimits"])
-	if len(snap) == 0 {
-		snap = providerMap(providerMap(raw["rateLimitsByLimitId"])["codex"])
-	}
-	if len(snap) == 0 {
-		snap = raw
-	}
+	snap := firstProviderMap(raw["rateLimits"], providerMap(raw["rateLimitsByLimitId"])["codex"], raw)
 	windows := []M{}
 	for _, key := range []string{"primary", "secondary"} {
 		window := providerMap(snap[key])
@@ -390,14 +334,8 @@ func (p *nativeProvider) codexUsage(raw M) M {
 	p.mu.Lock()
 	previous := p.usage
 	p.mu.Unlock()
-	result := M{"windows": windows, "credits": snap["credits"], "tickets": nil, "plan": snap["planType"], "at": providerNow()}
-	if previous != nil {
-		for _, key := range []string{"tickets", "credits", "plan"} {
-			if result[key] == nil {
-				result[key] = previous[key]
-			}
-		}
-	}
+	result := M{"windows": windows, "credits": snap["credits"], "tickets": nil, "plan": snap["planType"], "at": nowMS()}
+	fillCodexUsageDetails(result, previous)
 	summary := providerMap(raw["rateLimitResetCredits"])
 	count, known := summary["availableCount"].(float64)
 	if text, ok := summary["availableCount"].(string); ok {
@@ -422,4 +360,12 @@ func (p *nativeProvider) codexUsage(raw M) M {
 		result["tickets"] = M{"available": count, "items": items}
 	}
 	return result
+}
+
+func fillCodexUsageDetails(next, previous M) {
+	for _, key := range []string{"credits", "tickets", "plan"} {
+		if next[key] == nil && previous[key] != nil {
+			next[key] = previous[key]
+		}
+	}
 }

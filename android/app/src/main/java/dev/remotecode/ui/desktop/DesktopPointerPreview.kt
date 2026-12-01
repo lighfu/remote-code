@@ -31,7 +31,7 @@ internal class DesktopPointerPreview {
         if (selection == display && list == displays) return
         display = selection
         displays = list
-        targets = list.filter { (selection == "all" || it.id == selection) && it.width > 0 && it.height > 0 }
+        targets = list.filter { (selection == AllDisplays || it.id == selection) && it.width > 0 && it.height > 0 }
         if (targets.isNotEmpty()) {
             left = targets.minOf { it.x }.toDouble()
             top = targets.minOf { it.y }.toDouble()
@@ -50,23 +50,15 @@ internal class DesktopPointerPreview {
     }
 
     fun queued(input: DesktopInput) {
-        if (source.revision == null || targets.isEmpty()) return
-        if (location == null) return
-        val next = when (input.type) {
-            "moveBy", "cursorDragBy", "cursorDragMove" -> input.point
-                ?.takeIf { it.x != 0.0 || it.y != 0.0 }?.let(::relativePosition)
-            "drag" -> input.end
-            "move", "click", "doubleClick", "rightClick", "scroll" -> input.point
-            else -> null
-        } ?: return
+        if (predictionStart() == null) return
+        val next = input.absolutePointerTarget() ?: input.relativePointerMovement?.let(::relativePosition) ?: return
         predicted = next
         awaitingInput = true
     }
 
     fun quantize(input: DesktopInput): DesktopInput? {
-        if (targets.isEmpty() || (input.type != "moveBy" && input.type != "cursorDragMove")) return input
-        val delta = input.point ?: return input
-        if (delta.x == 0.0 && delta.y == 0.0) return input // Drag keepalive.
+        if (targets.isEmpty() || !input.isRelativePointerStep) return input
+        val delta = input.relativePointerMovement ?: return input // Drag keepalive.
         val x = delta.x * spanX + remainderX
         val y = delta.y * spanY + remainderY
         val pixelsX = roundPixels(x).coerceIn(-spanX, spanX)
@@ -78,11 +70,12 @@ internal class DesktopPointerPreview {
     }
 
     fun relativePosition(delta: DesktopPoint): DesktopPoint? {
-        val start = location ?: return null
-        if (source.revision == null || targets.isEmpty()) return null
+        val start = predictionStart() ?: return null
         return nearest(left + roundPixels(start.x * spanX) + roundPixels(delta.x * spanX),
             top + roundPixels(start.y * spanY) + roundPixels(delta.y * spanY))
     }
+
+    private fun predictionStart() = location?.takeIf { source.revision != null && targets.isNotEmpty() }
 
     fun settle(revision: Long?, moreQueued: Boolean) {
         if (predicted == null) return

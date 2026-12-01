@@ -1,10 +1,10 @@
 package host
 
 import (
+	"cmp"
 	"compress/gzip"
 	"context"
 	"crypto/subtle"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -12,7 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,42 +23,60 @@ import (
 
 type handler func(*http.Request, M) (any, error)
 
+type routeBody int
+
+const (
+	optionalJSON routeBody = iota
+	requiredJSON
+	ignoredBody
+)
+
 func route(mux *http.ServeMux, pattern string, f handler) {
-	routeStatus(mux, pattern, http.StatusOK, f)
+	routeRequest(mux, pattern, http.StatusOK, optionalJSON, f)
 }
 
-func routeStatus(mux *http.ServeMux, pattern string, status int, f handler) {
-	mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
+func routeRequest(mux *http.ServeMux, pattern string, status int, mode routeBody, f handler) {
+	routeResponse(mux, pattern, status, apiError, func(w http.ResponseWriter, r *http.Request) (any, error) {
 		body := M{}
-		if r.Method != "GET" && r.Method != "HEAD" && r.ContentLength != 0 {
+		if mode == requiredJSON || mode == optionalJSON && r.Method != http.MethodGet && r.Method != http.MethodHead && r.ContentLength != 0 {
 			var err error
 			body, err = readJSON(w, r)
 			if err != nil {
-				apiError(w, err)
-				return
+				return nil, err
 			}
 		}
 		v, err := f(r, body)
-		if err != nil {
-			apiError(w, err)
-			return
-		}
-		if v == nil {
+		if err == nil && v == nil {
 			v = M{"ok": true}
 		}
-		writeJSON(w, status, v)
+		return v, err
+	})
+}
+
+const handlerWritesResponse = 0
+
+func routeResponse(mux *http.ServeMux, pattern string, status int, writeError func(http.ResponseWriter, error), f func(http.ResponseWriter, *http.Request) (any, error)) {
+	mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
+		value, err := f(w, r)
+		switch {
+		case err != nil:
+			writeError(w, err)
+		case status == http.StatusNoContent:
+			w.WriteHeader(status)
+		case status != handlerWritesResponse:
+			writeJSON(w, status, value)
+		}
 	})
 }
 func (a *App) session(id string) (*Record, error) {
-	rec := a.Store.Get(id)
-	if rec == nil {
-		return nil, &HTTPError{404, "Session not found"}
-	}
-	return rec, nil
+	return requireSession(a.Store.Get(id))
 }
 
 func (a *App) sessionInfoRecord(id string) (*Record, error) {
-	rec := a.Store.infoRecord(id)
+	return requireSession(a.Store.infoRecord(id))
+}
+
+func requireSession(rec *Record) (*Record, error) {
 	if rec == nil {
 		return nil, &HTTPError{404, "Session not found"}
 	}
@@ -73,13 +91,14 @@ func (a *App) sessionInfo(id string) (M, error) {
 	return rec.Info, nil
 }
 
-func withSession(lookup func(string) (*Record, error), f func(*http.Request, *Record, M) (any, error)) handler {
+func withPathValue[T any](parameter string, lookup func(string) (T, error), f func(*http.Request, string, T, M) (any, error)) handler {
 	return func(r *http.Request, body M) (any, error) {
-		rec, err := lookup(r.PathValue("id"))
+		key := r.PathValue(parameter)
+		value, err := lookup(key)
 		if err != nil {
 			return nil, err
 		}
-		return f(r, rec, body)
+		return f(r, key, value, body)
 	}
 }
 
@@ -90,6 +109,7 @@ func (a *App) provider(name string) (Provider, error) {
 	}
 	return p, nil
 }
+
 func (a *App) do(ctx context.Context, action string, rec *Record, body M) (any, error) {
 	p, err := a.provider(S(rec.Info, "provider"))
 	if err != nil {
@@ -104,8 +124,8 @@ func (a *App) Handler() http.Handler {
 func (a *App) handler(serverDone <-chan struct{}) http.Handler {
 	mux := http.NewServeMux()
 	route(mux, "GET /api/dependencies", func(r *http.Request, b M) (any, error) { return a.dependencyState(), nil })
-	routeStatus(mux, "POST /api/dependencies/{target}/install", http.StatusAccepted, func(r *http.Request, _ M) (any, error) {
-		if err := a.startDependencyInstall(r.PathValue("target")); err != nil {
+	routeRequest(mux, "POST /api/dependencies/{target}/install", http.StatusAccepted, optionalJSON, func(r *http.Request, _ M) (any, error) {
+		if err := a.installDependency(context.Background(), r.PathValue("target"), true); err != nil {
 			return nil, err
 		}
 		return a.dependencyState(), nil
@@ -123,13 +143,11 @@ func (a *App) handler(serverDone <-chan struct{}) http.Handler {
 			ps[name] = M{"available": p.Available(), "modes": modes}
 		}
 		publicURL := a.Config.PublicURL
-		if raw, err := os.ReadFile(filepath.Join(a.DataDir, "runtime.json")); err == nil {
-			var rt M
-			if json.Unmarshal(raw, &rt) == nil {
-				publicURL = S(rt, "publicUrl")
-			}
+		if rt, err := readJSONFile[M](filepath.Join(a.DataDir, "runtime.json")); err == nil {
+			publicURL = S(rt, "publicUrl")
 		}
-		return M{"name": "remote-code", "version": Version, "instanceId": a.InstanceID, "startedAt": a.StartedAt, "host": hostname, "home": home, "publicUrl": publicURL, "providers": ps, "usdJpy": a.fx.usdJpy(defaultNumber(a.Config.Raw, "usdJpy", 150)), "usdRates": a.fx.usdRates(), "defaults": pcDefaults(a.DataDir), "acceptingWrites": true, "claudeComposer": a.claudeMod != nil}, nil
+		jpy, rates := a.fx.usdSnapshot(defaultNumber(a.Config.Raw, "usdJpy", 150))
+		return M{"name": "remote-code", "version": Version, "instanceId": a.InstanceID, "startedAt": a.StartedAt, "host": hostname, "home": home, "publicUrl": publicURL, "providers": ps, "usdJpy": jpy, "usdRates": rates, "defaults": pcDefaults(a.DataDir), "acceptingWrites": true, "claudeComposer": a.claudeMod != nil}, nil
 	})
 	route(mux, "GET /api/sessions", func(r *http.Request, b M) (any, error) { return a.Store.List(), nil })
 	route(mux, "POST /api/sessions", func(r *http.Request, b M) (any, error) {
@@ -137,28 +155,17 @@ func (a *App) handler(serverDone <-chan struct{}) http.Handler {
 		if err != nil {
 			return nil, err
 		}
-		cwd := strings.TrimSpace(S(b, "cwd"))
-		if cwd == "" {
-			cwd, _ = os.UserHomeDir()
-		}
-		cwd, err = filepath.Abs(cwd)
+		cwd, err := absoluteDirectory(folderOrHome(strings.TrimSpace(S(b, "cwd"))))
 		if err != nil {
 			return nil, err
 		}
-		st, err := os.Stat(cwd)
-		if err != nil || !st.IsDir() {
-			return nil, errors.New("Folder not found: " + cwd)
-		}
-		text, err := a.messageText(b)
+		message, err := a.prepareSessionMessage(b, true)
 		if err != nil {
 			return nil, err
 		}
 		title := strings.TrimSpace(S(b, "title"))
 		if title == "" {
-			title = preview(S(b, "text"))
-		}
-		if title == "" {
-			title = filepath.Base(cwd)
+			title = cmp.Or(preview(S(b, "text")), filepath.Base(cwd))
 		}
 		thinking := S(b, "thinking")
 		if thinking != "summary" && thinking != "off" {
@@ -172,10 +179,8 @@ func (a *App) handler(serverDone <-chan struct{}) http.Handler {
 			init["fastMode"] = b["fastMode"]
 		}
 		rec := a.Store.Create(init)
-		if text != "" || len(array(b["images"])) > 0 {
-			body := clone(b)
-			body["text"] = text
-			if _, err = p.Do(r.Context(), "send", rec, body); err != nil {
+		if message != nil {
+			if _, err = p.Do(r.Context(), "send", rec, message); err != nil {
 				return nil, err
 			}
 		} else if S(init, "provider") == "antigravity" && agyModelUnset(S(init, "model")) && agyModelUnset(S(agyPCDefaults(), "model")) {
@@ -188,6 +193,16 @@ func (a *App) handler(serverDone <-chan struct{}) http.Handler {
 	route(mux, "GET /api/sessions/{id}", func(r *http.Request, b M) (any, error) {
 		id := r.PathValue("id")
 		rec, revision := a.Store.timelineSnapshot(id)
+		if historyImportPending(rec) && !B(rec.Info, "archived") {
+			err := a.resumeHistoryImport(r.Context(), id, nil)
+			rec, revision = a.Store.timelineSnapshot(id)
+			if err != nil && rec != nil && !slices.ContainsFunc(rec.Entries, isTimelineMessage) {
+				if _, ok := errors.AsType[*HTTPError](err); ok {
+					return nil, err
+				}
+				return nil, &HTTPError{http.StatusServiceUnavailable, historyImportErrorPrefix + err.Error()}
+			}
+		}
 		if rec != nil && followsClaudeAgent(rec.Info) && (!B(rec.Info, "agentSourceAnalyzed") || !claudeAgentTimelineCurrent(rec.Info)) {
 			if provider, ok := a.Providers["claude"].(*nativeProvider); ok {
 				provider.refreshClaudeAgentSession(rec)
@@ -221,8 +236,7 @@ func (a *App) handler(serverDone <-chan struct{}) http.Handler {
 		}
 		entries = selectEntries(entries, n)
 		for _, entry := range entries {
-			kind := S(entry, "kind")
-			if !B(entry, "streaming") && (kind == "user" || kind == "assistant" || strings.EqualFold(S(entry, "tool"), "Read")) {
+			if !B(entry, "streaming") && (isTimelineMessage(entry) || strings.EqualFold(S(entry, "tool"), "Read")) {
 				EnrichEntryMedia(a.DataDir, S(rec.Info, "cwd"), entry)
 			}
 		}
@@ -247,76 +261,54 @@ func (a *App) handler(serverDone <-chan struct{}) http.Handler {
 	route(mux, "POST /api/sessions/{id}/agent/open", func(r *http.Request, b M) (any, error) {
 		return a.openAgentSession(r.Context(), r.PathValue("id"), S(b, "entryId"), S(b, "title"))
 	})
-	route(mux, "PATCH /api/sessions/{id}", withSession(a.sessionInfoRecord, a.patchSession))
-	route(mux, "DELETE /api/sessions/{id}", withSession(a.session, func(r *http.Request, rec *Record, b M) (any, error) {
+	route(mux, "PATCH /api/sessions/{id}", withPathValue("id", a.sessionInfoRecord, a.patchSession))
+	route(mux, "DELETE /api/sessions/{id}", withPathValue("id", a.session, func(r *http.Request, _ string, rec *Record, b M) (any, error) {
 		if _, err := a.do(r.Context(), "detach", rec, b); err != nil {
 			return nil, err
 		}
 		return nil, a.Store.Remove(S(rec.Info, "id"))
 	}))
-	route(mux, "POST /api/sessions/{id}/messages", withSession(a.session, a.sendSessionMessage))
+	route(mux, "POST /api/sessions/{id}/messages", withPathValue("id", a.session, a.sendSessionMessage))
 	for _, action := range []string{"interrupt", "detach", "respond", "takeover", "command", "rewind", "compact", "compact-window"} {
-		route(mux, "POST /api/sessions/{id}/"+action, withSession(a.session, a.sessionAction(action)))
+		route(mux, "POST /api/sessions/{id}/"+action, withPathValue("id", a.session, a.sessionAction(action)))
 	}
-	route(mux, "GET /api/sessions/{id}/context", withSession(a.sessionInfoRecord, func(r *http.Request, rec *Record, _ M) (any, error) {
+	route(mux, "GET /api/sessions/{id}/context", withPathValue("id", a.sessionInfoRecord, func(r *http.Request, _ string, rec *Record, _ M) (any, error) {
 		return a.contextSnapshot(r.Context(), rec, r.URL.Query().Get("cached") == "1")
 	}))
-	route(mux, "GET /api/sessions/{id}/cache", withSession(a.sessionInfoRecord, func(r *http.Request, rec *Record, _ M) (any, error) {
+	route(mux, "GET /api/sessions/{id}/cache", withPathValue("id", a.sessionInfoRecord, func(r *http.Request, _ string, rec *Record, _ M) (any, error) {
 		if _, detail, err := a.analytics(rec); err == nil && detail["summary"] != nil {
 			return detail, nil
 		}
 		return a.do(r.Context(), "cacheDetail", rec, M{"cached": r.URL.Query().Get("cached") == "1"})
 	}))
 	for _, item := range []struct{ path, action string }{{"models", "listModels"}, {"commands", "listCommands"}, {"history", "listHistory"}} {
-		route(mux, "GET /api/"+item.path+"/{provider}", func(r *http.Request, b M) (any, error) {
-			name := r.PathValue("provider")
-			p, err := a.provider(name)
-			if err != nil {
-				return nil, err
-			}
+		route(mux, "GET /api/"+item.path+"/{provider}", withPathValue("provider", a.provider, func(r *http.Request, name string, p Provider, b M) (any, error) {
 			v, err := p.Do(r.Context(), item.action, a.Store.Get(r.URL.Query().Get("session")), b)
 			if err != nil || item.action != "listHistory" {
 				return v, err
 			}
 			rows := maps(v)
 			a.rememberFolderHistory(name, rows)
-			sessions := a.Store.historySessions(name)
-			for _, row := range rows {
-				row["sessionId"] = nil
-				if session, ok := sessions[S(row, "externalId")]; ok {
-					row["sessionId"] = session.id
-				}
-			}
+			a.Store.annotateHistory(name, rows, false)
 			return rows, nil
-		})
+		}))
 	}
-	route(mux, "POST /api/history/{provider}/import", func(r *http.Request, b M) (any, error) {
-		name := r.PathValue("provider")
-		p, err := a.provider(name)
-		if err != nil {
-			return nil, err
-		}
+	route(mux, "POST /api/history/{provider}/import", withPathValue("provider", a.provider, func(r *http.Request, name string, p Provider, b M) (any, error) {
 		externalID := S(b, "externalId")
 		if externalID == "" {
 			return nil, errors.New("Missing externalId")
 		}
-		if rec := a.Store.FindExternal(name, externalID); rec != nil {
+		rec, pending := a.Store.findOrCreateHistory(M{"provider": name, "cwd": folderOrHome(S(b, "cwd")), "title": S(b, "title"), "mode": "", "model": nil, "effort": nil, "thinking": "full", "externalId": externalID})
+		id := S(rec.Info, "id")
+		if pending {
+			_ = a.resumeHistoryImport(r.Context(), id, b)
+		} else {
 			check, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 			_, _ = p.Do(check, "rejoin", rec, b)
 			cancel()
-			return a.sessionInfo(S(rec.Info, "id"))
-		}
-		cwd := S(b, "cwd")
-		if cwd == "" {
-			cwd, _ = os.UserHomeDir()
-		}
-		rec := a.Store.Create(M{"provider": name, "cwd": cwd, "title": S(b, "title"), "mode": "", "model": nil, "effort": nil, "thinking": "full", "externalId": externalID})
-		id := S(rec.Info, "id")
-		if _, err = p.Do(r.Context(), "importHistory", rec, b); err != nil {
-			a.Store.Add(id, M{"kind": "system", "level": "error", "text": "Failed to load history: " + err.Error()})
 		}
 		return a.sessionInfo(id)
-	})
+	}))
 	route(mux, "GET /api/usage", func(r *http.Request, b M) (any, error) {
 		query := r.URL.Query()
 		return a.getUsage(query.Get("force") == "1", query.Get("live") == "1"), nil
@@ -335,9 +327,8 @@ func (a *App) handler(serverDone <-chan struct{}) http.Handler {
 		}
 		return nil, os.WriteFile(filepath.Join(dir, time.Now().UTC().Format("2006-01-02T15-04-05.000Z")+".txt"), []byte(text), 0600)
 	})
-	mux.HandleFunc("GET /api/events", a.events)
-	registerDesktopClipboard(mux, desktopSupported(), desktopClipboardRead, desktopClipboardWrite)
-	a.OnClose(registerDesktop(mux, desktopBackend{desktopSupported(), listDesktopDisplays, desktopCaptureMethods, captureDesktopFrame, applyDesktopInput}, serverDone))
+	mux.HandleFunc("GET /api/events", webSocketHandler(&eventUpgrader, a.events))
+	a.OnClose(registerNativeDesktop(mux, serverDone))
 	a.registerBtw(mux)
 	a.registerFolders(mux)
 	a.registerManage(mux)
@@ -354,7 +345,7 @@ func (a *App) handler(serverDone <-chan struct{}) http.Handler {
 	})
 }
 
-func (a *App) patchSession(r *http.Request, rec *Record, body M) (any, error) {
+func (a *App) patchSession(r *http.Request, _ string, rec *Record, body M) (any, error) {
 	id := S(rec.Info, "id")
 	patch := M{}
 	if title := strings.TrimSpace(S(body, "title")); title != "" {
@@ -398,24 +389,20 @@ func (a *App) patchSession(r *http.Request, rec *Record, body M) (any, error) {
 	return a.sessionInfo(id)
 }
 
-func (a *App) sendSessionMessage(r *http.Request, rec *Record, body M) (any, error) {
+func (a *App) sendSessionMessage(r *http.Request, id string, rec *Record, body M) (any, error) {
 	if key := r.Header.Get(claudeComposerHeader); key != "" && S(rec.Info, "provider") == "claude" && B(rec.Info, "watching") {
 		if !matchesClaudeModKey(key, a.claudeModKeys.ComposerKey) {
 			return nil, &HTTPError{http.StatusForbidden, "The composer key is invalid. Scan the server pairing QR again."}
 		}
 		return a.sendClaudeComposer(r.Context(), rec, body)
 	}
-	text, err := a.messageText(body)
+	body, err := a.prepareSessionMessage(body, false)
 	if err != nil {
 		return nil, err
 	}
-	if text == "" && len(array(body["images"])) == 0 {
-		return nil, errors.New("Message is empty")
-	}
-	body["text"] = text
 	if B(body, "now") && S(rec.Info, "status") != "idle" {
 		_, _ = a.do(r.Context(), "interrupt", rec, M{})
-		rec, err = a.session(r.PathValue("id"))
+		rec, err = a.session(id)
 		if err != nil {
 			return nil, err
 		}
@@ -424,8 +411,8 @@ func (a *App) sendSessionMessage(r *http.Request, rec *Record, body M) (any, err
 	return nil, err
 }
 
-func (a *App) sessionAction(action string) func(*http.Request, *Record, M) (any, error) {
-	return func(r *http.Request, rec *Record, body M) (any, error) {
+func (a *App) sessionAction(action string) func(*http.Request, string, *Record, M) (any, error) {
+	return func(r *http.Request, _ string, rec *Record, body M) (any, error) {
 		providerAction := action
 		switch action {
 		case "command":
@@ -489,68 +476,50 @@ func maps(v any) []M {
 	}
 	return rows
 }
-func (a *App) messageText(body M) (string, error) {
+func (a *App) prepareSessionMessage(body M, creatingSession bool) (M, error) {
 	files, err := ResolveUploads(a.attachmentStorage(), body["files"], a.DataDir)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	return AttachmentsPrompt(strings.TrimSpace(S(body, "text")), files), nil
+	text := AttachmentsPrompt(strings.TrimSpace(S(body, "text")), files)
+	if text == "" && len(array(body["images"])) == 0 {
+		if creatingSession {
+			return nil, nil
+		}
+		return nil, errors.New("Message is empty")
+	}
+	if creatingSession {
+		body = clone(body)
+	}
+	body["text"] = text
+	return body, nil
 }
 func selectEntries(entries []M, limit int) []M {
-	visible := make([]M, 0, len(entries))
-	for _, entry := range entries {
-		if S(entry, "kind") == "thinking" && !B(entry, "streaming") && strings.TrimSpace(S(entry, "text")) == "" {
-			continue
-		}
-		visible = append(visible, entry)
-	}
-	entries = visible
+	entries = slices.DeleteFunc(append([]M{}, entries...), func(entry M) bool {
+		return S(entry, "kind") == "thinking" && !B(entry, "streaming") && strings.TrimSpace(S(entry, "text")) == ""
+	})
 	if limit <= 0 || limit >= len(entries) {
 		return entries
 	}
-	byID := map[string]M{}
-	selected := map[string]bool{}
-	for _, e := range entries {
-		byID[S(e, "id")] = e
-	}
-	include := func(e M) {
-		for e != nil && !selected[S(e, "id")] {
-			selected[S(e, "id")] = true
-			e = byID[S(e, "parent")]
-		}
-	}
-	for _, e := range entries[len(entries)-limit:] {
-		include(e)
-	}
-	for _, e := range entries {
-		if isTimelineMessage(e) || S(e, "kind") == "tool" && S(e, "tool") == "Agent" {
-			include(e)
-		}
-	}
-	out := []M{}
-	for _, e := range entries {
-		if selected[S(e, "id")] {
-			out = append(out, e)
-		}
-	}
-	return out
+	return retainTimeline(entries, limit, 0, true, func(entry M) bool {
+		return isTimelineMessage(entry) || S(entry, "kind") == "tool" && S(entry, "tool") == "Agent"
+	})
 }
 func (a *App) getUsage(force, live bool) M {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	for name, p := range a.Providers {
-		interval := a.usageIntervalLocked(name)
-		if live {
-			interval = liveUsageInterval(name)
-		}
-		if force || time.Since(a.usageAt[name]) >= interval {
-			a.startUsageRefreshLocked(name, p, force || live)
-		}
-	}
 	out := clone(a.usage)
 	for name := range a.Providers {
+		interval := providerUsageInterval(name, providerMap(a.usage[name]))
+		switch {
+		case force:
+			interval = 0
+		case live:
+			interval = liveUsageInterval(name)
+		}
+		a.startUsageRefreshLocked(name, interval, force || live)
 		if out[name] == nil {
-			out[name] = M{"windows": []M{}, "at": nowMS()}
+			out[name] = emptyUsage()
 		}
 	}
 	return out
@@ -561,19 +530,9 @@ func (a *App) observeProviderUsage(name string, usage M) {
 	defer a.mu.Unlock()
 	a.updateUsageLocked(name, usage, S(usage, "error"))
 	// Codex pushes may omit the reset-credit details that its explicit read returns.
-	if name == "codex" && time.Since(a.usageAt[name]) >= a.usageIntervalLocked(name) {
-		a.startUsageRefreshLocked(name, a.Providers[name], true)
-	}
-}
-
-func (a *App) usageIntervalLocked(name string) time.Duration {
-	if S(providerMap(a.usage[name]), "error") != "" {
-		return 30 * time.Second
-	}
 	if name == "codex" {
-		return 2 * time.Minute
+		a.startUsageRefreshLocked(name, providerUsageInterval(name, providerMap(a.usage[name])), true)
 	}
-	return 5 * time.Minute
 }
 
 // Live dashboard reads share this minimum time since the last completed refresh,
@@ -592,8 +551,9 @@ func liveUsageInterval(name string) time.Duration {
 	}
 }
 
-func (a *App) startUsageRefreshLocked(name string, provider Provider, force bool) {
-	if provider == nil || a.usageLoading[name] {
+func (a *App) startUsageRefreshLocked(name string, interval time.Duration, force bool) {
+	provider := a.Providers[name]
+	if provider == nil || a.usageLoading[name] || interval > 0 && time.Since(a.usageAt[name]) < interval {
 		return
 	}
 	a.usageLoading[name] = a.startTask(func() {
@@ -629,14 +589,10 @@ func (a *App) updateUsageLocked(name string, next M, message string) {
 	}
 	next = clone(next)
 	if len(next) == 0 {
-		next = M{"windows": []M{}, "at": nowMS()}
+		next = emptyUsage()
 	}
 	if name == "codex" {
-		for _, key := range []string{"credits", "tickets", "plan"} {
-			if next[key] == nil && previous[key] != nil {
-				next[key] = previous[key]
-			}
-		}
+		fillCodexUsageDetails(next, previous)
 	}
 	if message != "" {
 		next["error"] = message
@@ -647,19 +603,43 @@ func (a *App) updateUsageLocked(name string, next M, message string) {
 	a.Store.Emit(M{"type": "usage", "provider": name, "usage": next})
 }
 
-const eventWriteTimeout = 10 * time.Second
+const (
+	eventWriteTimeout = 10 * time.Second
+	socketPingPeriod  = 25 * time.Second
+)
 
-var eventUpgrader = websocket.Upgrader{ReadBufferSize: 1024, WriteBufferSize: 4096, CheckOrigin: func(r *http.Request) bool { return r.Header.Get("Origin") == "" }}
+func socketWithoutOrigin(r *http.Request) bool { return r.Header.Get("Origin") == "" }
 
-func (a *App) events(w http.ResponseWriter, r *http.Request) {
-	ws, err := eventUpgrader.Upgrade(w, r, nil)
-	if err != nil {
-		return
+var eventUpgrader = websocket.Upgrader{ReadBufferSize: 1024, WriteBufferSize: 4096, CheckOrigin: socketWithoutOrigin}
+
+func webSocketHandler(upgrader *websocket.Upgrader, serve func(*websocket.Conn, *http.Request)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		ws, err := upgrader.Upgrade(w, r, nil)
+		if err == nil {
+			defer ws.Close()
+			serve(ws, r)
+		}
 	}
-	defer ws.Close()
-	ws.SetReadLimit(1 << 20)
-	_ = ws.SetReadDeadline(time.Now().Add(60 * time.Second))
-	ws.SetPongHandler(func(string) error { return ws.SetReadDeadline(time.Now().Add(60 * time.Second)) })
+}
+
+func configureSocketRead(ws *websocket.Conn, limit int64) {
+	ws.SetReadLimit(limit)
+	pong := func(string) error { return ws.SetReadDeadline(time.Now().Add(time.Minute)) }
+	_ = pong("")
+	ws.SetPongHandler(pong)
+}
+
+func writeSocketJSON(ws *websocket.Conn, value M, timeout time.Duration) error {
+	_ = ws.SetWriteDeadline(time.Now().Add(timeout))
+	return ws.WriteJSON(value)
+}
+
+func pingSocket(ws *websocket.Conn) error {
+	return ws.WriteControl(websocket.PingMessage, nil, time.Now().Add(5*time.Second))
+}
+
+func (a *App) events(ws *websocket.Conn, _ *http.Request) {
+	configureSocketRead(ws, 1<<20)
 	events, snapshot, unsubscribe := a.Store.SubscribeSnapshot()
 	defer unsubscribe()
 	done := make(chan struct{})
@@ -671,24 +651,19 @@ func (a *App) events(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}()
-	_ = ws.SetWriteDeadline(time.Now().Add(eventWriteTimeout))
-	if err = ws.WriteJSON(M{"type": "hello", "sessions": snapshot}); err != nil {
+	if writeSocketJSON(ws, M{"type": "hello", "sessions": snapshot}, eventWriteTimeout) != nil {
 		return
 	}
-	t := time.NewTicker(25 * time.Second)
+	t := time.NewTicker(socketPingPeriod)
 	defer t.Stop()
 	for {
 		select {
 		case ev, ok := <-events:
-			if !ok {
-				return
-			}
-			_ = ws.SetWriteDeadline(time.Now().Add(eventWriteTimeout))
-			if err = ws.WriteJSON(ev); err != nil {
+			if !ok || writeSocketJSON(ws, ev, eventWriteTimeout) != nil {
 				return
 			}
 		case <-t.C:
-			if err = ws.WriteControl(websocket.PingMessage, nil, time.Now().Add(5*time.Second)); err != nil {
+			if pingSocket(ws) != nil {
 				return
 			}
 		case <-done:
@@ -732,25 +707,27 @@ func (a *App) middleware(next http.Handler) http.Handler {
 			if time.Since(f.at) > 10*time.Minute {
 				f = authFailure{at: time.Now()}
 			}
-			if f.count >= 20 {
-				mu.Unlock()
-				writeJSON(w, 429, M{"error": "Please wait a moment and try again"})
-				return
-			}
-			given := strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
-			valid := strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") && subtle.ConstantTimeCompare([]byte(a.Config.Token), []byte(given)) == 1
-			if !valid {
+			token, bearer := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+			var status int
+			var message string
+			switch {
+			case f.count >= 20:
+				status, message = 429, "Please wait a moment and try again"
+			case !bearer || subtle.ConstantTimeCompare([]byte(a.Config.Token), []byte(strings.TrimSpace(token))) != 1:
 				f.count++
 				fails[key] = f
 				if len(fails) > 5000 {
 					fails = map[string]authFailure{key: f}
 				}
-				mu.Unlock()
-				writeJSON(w, 401, M{"error": "Invalid token"})
+				status, message = 401, "Invalid token"
+			default:
+				delete(fails, key)
+			}
+			mu.Unlock()
+			if status != 0 {
+				writeJSON(w, status, M{"error": message})
 				return
 			}
-			delete(fails, key)
-			mu.Unlock()
 		}
 		if r.Header.Get("Upgrade") != "" {
 			next.ServeHTTP(w, r)
@@ -767,8 +744,7 @@ func (a *App) middleware(next http.Handler) http.Handler {
 			w.Header().Set("Vary", "Accept-Encoding")
 			gz := gzip.NewWriter(w)
 			defer gz.Close()
-			next.ServeHTTP(&gzipWriter{ResponseWriter: w, Writer: gz}, r)
-			return
+			w = &gzipWriter{ResponseWriter: w, Writer: gz}
 		}
 		next.ServeHTTP(w, r)
 	})
@@ -809,12 +785,12 @@ func (a *App) registerFolders(mux *http.ServeMux) {
 		seen := map[string]bool{}
 		for _, s := range a.Store.List() {
 			p := S(s, "cwd")
-			if !seen[strings.ToLower(p)] && isDirectory(p) {
+			if key := strings.ToLower(p); !seen[key] && isDirectory(p) {
 				out = append(out, p)
-				seen[strings.ToLower(p)] = true
-			}
-			if len(out) >= 12 {
-				break
+				seen[key] = true
+				if len(out) == 12 {
+					break
+				}
 			}
 		}
 		return out, nil
@@ -825,29 +801,21 @@ func (a *App) registerFolders(mux *http.ServeMux) {
 		favorites := []M{}
 		for _, p := range a.favorites() {
 			if isDirectory(p) {
-				favorites = append(favorites, M{"path": p, "name": filepath.Base(p), "git": hasGitFolder(p)})
+				favorites = append(favorites, describeFolder(p))
 			}
 		}
 		return M{"home": home, "roots": quickFolderRoots(home), "recent": a.recentFolders(), "favorites": favorites}, nil
 	})
 	route(mux, "POST /api/favorites", func(r *http.Request, b M) (any, error) {
-		p, err := filepath.Abs(S(b, "path"))
+		p, err := absoluteDirectory(S(b, "path"))
 		if err != nil {
 			return nil, err
 		}
-		if !isDirectory(p) {
-			return nil, errors.New("Folder not found: " + p)
-		}
 		a.mu.Lock()
 		defer a.mu.Unlock()
-		list := []string{}
+		list := slices.DeleteFunc(append([]string{}, a.favorites()...), func(old string) bool { return strings.EqualFold(old, p) })
 		if b["on"] != false {
-			list = append(list, p)
-		}
-		for _, old := range a.favorites() {
-			if !strings.EqualFold(old, p) {
-				list = append(list, old)
-			}
+			list = slices.Insert(list, 0, p)
 		}
 		return list, atomicJSON(filepath.Join(a.DataDir, "favorites.json"), list)
 	})
@@ -875,11 +843,9 @@ func (a *App) registerFolders(mux *http.ServeMux) {
 		dirs := []M{}
 		for _, item := range items {
 			if item.IsDir() && !strings.HasPrefix(item.Name(), "$") && item.Name() != "System Volume Information" {
-				path := filepath.Join(p, item.Name())
-				dirs = append(dirs, M{"name": item.Name(), "path": path, "git": hasGitFolder(path)})
+				dirs = append(dirs, describeFolder(filepath.Join(p, item.Name())))
 			}
 		}
-		sort.Slice(dirs, func(i, j int) bool { return S(dirs[i], "name") < S(dirs[j], "name") })
 		parent := filepath.Dir(p)
 		if parent == p {
 			parent = ""
@@ -903,19 +869,30 @@ func (a *App) registerFolders(mux *http.ServeMux) {
 	})
 }
 func isDirectory(p string) bool { s, e := os.Stat(p); return e == nil && s.IsDir() }
+
+func absoluteDirectory(path string) (string, error) {
+	p, err := filepath.Abs(path)
+	if err == nil && !isDirectory(p) {
+		err = errors.New("Folder not found: " + p)
+	}
+	return p, err
+}
+
+func folderOrHome(path string) string {
+	if path == "" {
+		path, _ = os.UserHomeDir()
+	}
+	return path
+}
+
 func (a *App) favorites() []string {
-	raw, _ := os.ReadFile(filepath.Join(a.DataDir, "favorites.json"))
-	rows := []string{}
-	_ = json.Unmarshal(raw, &rows)
+	rows, _ := readJSONFile[[]string](filepath.Join(a.DataDir, "favorites.json"))
 	return rows
 }
 func pcDefaults(dataDir string) M {
 	m, _ := manageRead(filepath.Join(providerHome("claude"), "settings.json"))
 	permissions := providerMap(m["permissions"])
-	mode := S(permissions, "defaultMode")
-	if mode == "" {
-		mode = "default"
-	}
+	mode := cmp.Or(S(permissions, "defaultMode"), "default")
 	model := S(m, "model")
 	cache, _ := manageRead(filepath.Join(dataDir, "models-claude.json"))
 	for _, row := range maps(cache["list"]) {
@@ -935,10 +912,7 @@ func pcDefaults(dataDir string) M {
 		claude["model"] = model
 	}
 	config, _ := manageRead(filepath.Join(providerHome("codex"), "config.toml"))
-	approval, sandbox := S(config, "approval_policy"), S(config, "sandbox_mode")
-	if sandbox == "" {
-		sandbox = "read-only"
-	}
+	approval, sandbox := S(config, "approval_policy"), cmp.Or(S(config, "sandbox_mode"), "read-only")
 	codex := M{"model": config["model"], "effort": config["model_reasoning_effort"], "mode": nil}
 	switch {
 	case sandbox == "danger-full-access" && approval == "never":

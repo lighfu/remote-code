@@ -34,7 +34,7 @@ class Notifier(private val context: Context, private val repo: Repository, priva
                 val entry = ev.entry
                 if (entry.kind != "approval" && entry.kind != "question" && entry.kind != "result") return@collect
                 val target = NotificationSessionTarget(ev.sessionId, ev.server.notificationServerId())
-                val current = ev.server.token == repo.settings.value?.server?.token && ev.server.token == repo.api.server?.token
+                val current = repo.activeHost(ev.server.token) != null
                 val viewing = current && repo.appForeground.value && repo.visibleSession.value == target.sessionId
                 when {
                     entry.kind == "result" -> if (!viewing) notifyDone(target, entry, current)
@@ -59,24 +59,17 @@ class Notifier(private val context: Context, private val repo: Repository, priva
     }
 
     fun refreshChannels() {
-        val m = context.getSystemService(NotificationManager::class.java)
-        m.createNotificationChannel(
-            NotificationChannel(CH_ASK, appString(R.string.core_channel_approval), NotificationManager.IMPORTANCE_HIGH).apply {
-                description = appString(R.string.core_channel_approval_description)
-            },
-        )
-        m.createNotificationChannel(
-            NotificationChannel(CH_DONE, appString(R.string.core_channel_done), NotificationManager.IMPORTANCE_DEFAULT).apply {
-                description = appString(R.string.core_channel_done_description)
-            },
-        )
-        m.createNotificationChannel(
-            NotificationChannel(CH_SERVICE, appString(R.string.core_channel_connection), NotificationManager.IMPORTANCE_MIN).apply {
-                description = appString(R.string.core_channel_connection_description)
-                setShowBadge(false)
-            },
-        )
+        val manager = context.getSystemService(NotificationManager::class.java)
+        manager.createNotificationChannels(listOf(
+            channel(CH_ASK, R.string.core_channel_approval, R.string.core_channel_approval_description, NotificationManager.IMPORTANCE_HIGH),
+            channel(CH_DONE, R.string.core_channel_done, R.string.core_channel_done_description, NotificationManager.IMPORTANCE_DEFAULT),
+            channel(CH_SERVICE, R.string.core_channel_connection, R.string.core_channel_connection_description, NotificationManager.IMPORTANCE_MIN)
+                .apply { setShowBadge(false) },
+        ))
     }
+
+    private fun channel(id: String, name: Int, descriptionId: Int, importance: Int) =
+        NotificationChannel(id, appString(name), importance).apply { description = appString(descriptionId) }
 
     private fun canPost() = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
         ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
@@ -106,41 +99,39 @@ class Notifier(private val context: Context, private val repo: Repository, priva
         } else {
             listOfNotNull(e.text?.lineSequence()?.firstOrNull(), e.title).joinToString("\n")
         }
-        val b = NotificationCompat.Builder(context, CH_ASK)
-            .setSmallIcon(R.drawable.ic_stat_remote)
-            .setContentTitle(if (e.kind == "question") appString(R.string.core_notification_question_title, titleOf(target, current)) else appString(R.string.core_notification_approval_title, titleOf(target, current)))
-            .setContentText(body)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+        val title = if (e.kind == "question") R.string.core_notification_question_title else R.string.core_notification_approval_title
+        val notification = sessionNotification(CH_ASK, target, current, title, body)
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
-            .setAutoCancel(true)
-            .setContentIntent(openSessionIntent(target))
         if (e.kind == "approval") {
-            val allow = e.options?.firstOrNull { it.kind == "allow" }
-            val deny = e.options?.firstOrNull { it.kind == "deny" }
-            if (allow != null) b.addAction(0, localizedApprovalLabel(allow), ApprovalActionReceiver.intent(context, target, requestId, allow.id))
-            if (deny != null) b.addAction(0, localizedApprovalLabel(deny), ApprovalActionReceiver.intent(context, target, requestId, deny.id))
+            for (kind in listOf("allow", "deny")) {
+                val option = e.options?.firstOrNull { it.kind == kind } ?: continue
+                notification.addAction(0, localizedApprovalLabel(option), ApprovalActionReceiver.intent(context, target, requestId, option.id))
+            }
         }
-        try {
-            nm.notify(notificationTag(target, requestId), ID_ASK, b.build())
-        } catch (_: SecurityException) {
-            // 権限取消後も購読を継続する。
-        }
+        post(notificationTag(target, requestId), ID_ASK, notification)
     }
 
     private fun notifyDone(target: NotificationSessionTarget, e: Entry, current: Boolean) {
         if (!canPost()) return
         val preview = if (current) repo.session(target.sessionId)?.preview else null
         val last = preview?.takeIf { it.isNotBlank() } ?: e.text ?: ""
-        val b = NotificationCompat.Builder(context, CH_DONE)
+        val title = if (e.ok == true) R.string.core_notification_done_title else R.string.core_notification_stopped_title
+        post(notificationTag(target), ID_DONE, sessionNotification(CH_DONE, target, current, title, last))
+    }
+
+    private fun sessionNotification(channel: String, target: NotificationSessionTarget, current: Boolean, title: Int, body: String) =
+        NotificationCompat.Builder(context, channel)
             .setSmallIcon(R.drawable.ic_stat_remote)
-            .setContentTitle(if (e.ok == true) appString(R.string.core_notification_done_title, titleOf(target, current)) else appString(R.string.core_notification_stopped_title, titleOf(target, current)))
-            .setContentText(last)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(last))
+            .setContentTitle(appString(title, titleOf(target, current)))
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
             .setAutoCancel(true)
             .setContentIntent(openSessionIntent(target))
+
+    private fun post(tag: String, id: Int, notification: NotificationCompat.Builder) {
         try {
-            nm.notify(notificationTag(target), ID_DONE, b.build())
+            nm.notify(tag, id, notification.build())
         } catch (_: SecurityException) {
             // 権限取消後も購読を継続する。
         }

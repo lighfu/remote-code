@@ -14,6 +14,25 @@ class ChatFooterDisplayTest {
     }
 
     @Test
+    fun eachStoredVisibilityIdChangesOnlyItsOwnField() {
+        val defaults = ChatFooterDisplay()
+        val expected = mapOf(
+            "context" to defaults.copy(context = false),
+            "cache" to defaults.copy(cache = false),
+            "usage" to defaults.copy(usage = false),
+            "git" to defaults.copy(git = false),
+            "stats" to defaults.copy(stats = false),
+        )
+        assertEquals(expected.keys, ChatFooterItem.entries.map { it.id }.toSet())
+        for (item in ChatFooterItem.entries) {
+            val changed = defaults.withVisibility(item, false)
+            assertEquals(expected.getValue(item.id), changed)
+            assertEquals(listOf(item), ChatFooterItem.entries.filterNot(changed::isVisible))
+            assertEquals(defaults, changed.withVisibility(item, true))
+        }
+    }
+
+    @Test
     fun malformedOrderKeepsFirstKnownOccurrenceAndAppendsMissingItems() {
         val display = ChatFooterDisplay(order = listOf("git", "", "future", " usage ", "git", "usage"))
         assertEquals(

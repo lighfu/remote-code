@@ -2,6 +2,7 @@ package host
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -17,12 +18,21 @@ const (
 	claudeAgentTranscriptTail = 2 << 20
 	claudeAgentTranscriptRows = 120
 	claudeAgentTranscriptText = 4000
+	claudeWorkflowEntryPrefix = "claude-workflow:"
+	claudeWorkflowEntryAgent  = ":agent:"
 )
 
 type claudeWorkflowAgentSource struct {
 	sessionDir, path, agentID, prompt, status string
 	statusAt                                  int64
 	stored, resumed                           bool
+}
+
+func claudeWorkflowStoredAgent(entry M) claudeWorkflowAgentSource {
+	return claudeWorkflowAgentSource{
+		agentID: S(entry, "claudeTaskId"), prompt: S(entry, "detail"), status: S(entry, "status"), stored: entry != nil,
+		statusAt: int64(N(entry, "claudeTaskStatusAt")), resumed: B(entry, "claudeTaskResumed"),
+	}
 }
 
 func (a *App) claudeWorkflowAgentSource(sid, entryID string) (claudeWorkflowAgentSource, error) {
@@ -34,52 +44,44 @@ func resolveClaudeWorkflowAgentSource(store *Store, provider *nativeProvider, si
 	if entryID == "" || len(entryID) > 512 {
 		return claudeWorkflowAgentSource{}, &HTTPError{400, "A valid agent entry ID is required"}
 	}
-	external, entry, found := store.claudeWorkflowAgentSelection(sid, entryID)
+	external, source, found := store.claudeWorkflowAgentSelection(sid, entryID)
 	if !found {
 		return claudeWorkflowAgentSource{}, &HTTPError{404, "Claude conversation not found"}
 	}
-	taskID, storedAgent := S(entry, "claudeTaskId"), entry != nil
-	source := claudeWorkflowAgentSource{agentID: taskID, prompt: S(entry, "detail"), status: S(entry, "status"), stored: storedAgent,
-		statusAt: int64(N(entry, "claudeTaskStatusAt")), resumed: B(entry, "claudeTaskResumed")}
+	taskID := source.agentID
 	if provider != nil {
 		source.sessionDir = provider.claudeWorkflowSessionDir(external)
 	}
 	if source.sessionDir != "" {
-		if synthetic, ok := strings.CutPrefix(entryID, "claude-workflow:"); ok {
-			runID, workerID, ok := strings.Cut(synthetic, ":agent:")
+		if synthetic, ok := strings.CutPrefix(entryID, claudeWorkflowEntryPrefix); ok {
+			runID, workerID, ok := strings.Cut(synthetic, claudeWorkflowEntryAgent)
 			if ok && claudeWorkflowRunID.MatchString(runID) && workerID != "" {
 				if status, found := claudeWorkflowJournalAgent(source.sessionDir, runID, workerID); found {
 					source.agentID, source.status = workerID, status
-					source.path = claudeWorkflowWorkerLogPath(claudeWorkflowAgentJournal(runID), workerID)
+					source.path = claudeWorkflowAgentLogPath(claudeWorkflowRunDir(runID), workerID)
 					return source, nil
 				}
 			}
 		}
-		if path := claudeWorkflowLocalAgentLogPath(taskID); storedAgent && path != "" {
-			if root, err := os.OpenRoot(source.sessionDir); err == nil {
-				info, statErr := root.Lstat(path)
-				root.Close()
-				if statErr == nil && info.Mode().IsRegular() && info.Size() > 0 {
-					source.path = path
-					source.status = provider.claudeWorkflow.agentStatus(source)
-					return source, nil
-				}
+		if path := claudeWorkflowLocalAgentLogPath(taskID); source.stored && path != "" {
+			if info := claudeWorkflowLogInfoAt(source.sessionDir, path); info != nil && info.Size() > 0 {
+				source.path = path
+				source.status = provider.claudeWorkflow.agentStatus(source)
+				return source, nil
 			}
 			// Older live records use their original tool card ID as the visible row ID.
 			for _, run := range readClaudeWorkflowRuns(source.sessionDir) {
-				for _, worker := range run.Workers {
-					if worker.ID == taskID {
-						source.path = claudeWorkflowWorkerLogPath(claudeWorkflowAgentJournal(run.ID), taskID)
-						if worker.Status != "unknown" || source.status == "" {
-							source.status = worker.Status
-						}
-						return source, nil
+				if worker, found := run.worker(taskID); found {
+					source.path = claudeWorkflowAgentLogPath(claudeWorkflowRunDir(run.ID), taskID)
+					if worker.Status != "unknown" || source.status == "" {
+						source.status = worker.Status
 					}
+					return source, nil
 				}
 			}
 		}
 	}
-	if !storedAgent {
+	if !source.stored {
 		return claudeWorkflowAgentSource{}, &HTTPError{404, "Claude agent not found"}
 	}
 	source.status = (claudeWorkflowLogActivity{}).status(source.status, source.statusAt, source.resumed, time.Now())
@@ -99,28 +101,32 @@ func (a *App) claudeWorkflowAgentTranscript(sid, entryID string) ([]M, error) {
 	return a.Store.claudeWorkflowAgentMessages(sid, entryID, source.prompt), nil
 }
 
-func (s *Store) claudeWorkflowAgentSelection(sid, entryID string) (string, M, bool) {
+func (s *Store) claudeWorkflowAgentSelection(sid, entryID string) (string, claudeWorkflowAgentSource, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	rec := s.records[sid]
 	if rec == nil || S(rec.Info, "provider") != "claude" {
-		return "", nil, false
+		return "", claudeWorkflowAgentSource{}, false
 	}
 	external := S(rec.Info, "externalId")
 	for _, entry := range rec.Entries {
 		if S(entry, "id") == entryID && isClaudeWorkflowAgent(entry) {
-			return external, snapshotMap(entry), true
+			return external, claudeWorkflowStoredAgent(entry), true
 		}
 	}
-	return external, nil, true
+	return external, claudeWorkflowAgentSource{}, true
 }
 
 func isClaudeWorkflowAgent(entry M) bool {
-	return S(entry, "kind") == "tool" && (S(entry, "tool") == "Agent" || S(entry, "tool") == "Task")
+	return isClaudeWorkflowEntry(entry) && S(entry, "tool") != "Workflow"
 }
 
 func claudeWorkflowAgentJournal(runID string) string {
-	return filepath.Join("subagents", "workflows", runID, "journal.jsonl")
+	return filepath.Join(claudeWorkflowRunDir(runID), "journal.jsonl")
+}
+
+func claudeWorkflowRunDir(runID string) string {
+	return filepath.Join("subagents", "workflows", runID)
 }
 
 func claudeWorkflowJournalAgent(sessionDir, runID, workerID string) (string, bool) {
@@ -130,36 +136,61 @@ func claudeWorkflowJournalAgent(sessionDir, runID, workerID string) (string, boo
 	}
 	defer root.Close()
 	journal := claudeWorkflowAgentJournal(runID)
-	info, err := root.Lstat(journal)
-	if err != nil || !info.Mode().IsRegular() {
+	info := claudeWorkflowLogInfo(root, journal)
+	if info == nil {
 		return "", false
 	}
 	files := claudeWorkflowFiles{id: runID, summary: filepath.Join("workflows", runID+".json"), journal: journal, updated: info.ModTime()}
 	budget := int64(claudeWorkflowJournalBytes + claudeWorkflowSummaryBytes)
 	run, _ := readClaudeWorkflowRun(root, files, time.Since(info.ModTime()) <= claudeWorkflowActiveAge, &budget)
-	for _, worker := range run.Workers {
-		if worker.ID == workerID {
-			return worker.Status, true
-		}
+	worker, found := run.worker(workerID)
+	return worker.Status, found
+}
+
+func (run claudeWorkflowRun) worker(id string) (claudeWorkflowWorker, bool) {
+	if i := slices.IndexFunc(run.Workers, func(worker claudeWorkflowWorker) bool { return worker.ID == id }); i >= 0 {
+		return run.Workers[i], true
 	}
-	return "", false
+	return claudeWorkflowWorker{}, false
+}
+
+type claudeAgentLogIdentity struct {
+	Type    string `json:"type"`
+	UUID    string `json:"uuid"`
+	AgentID string `json:"agentId"`
+}
+
+func (record claudeAgentLogIdentity) matchesAgent(agentID string) bool {
+	return record.AgentID == "" || record.AgentID == agentID
+}
+
+type claudeAgentMessageUsage struct {
+	ID    string          `json:"id"`
+	Usage json.RawMessage `json:"usage"`
 }
 
 type claudeAgentLogRecord struct {
-	Type          string          `json:"type"`
-	UUID          string          `json:"uuid"`
+	claudeAgentLogIdentity
 	Parent        string          `json:"parentUuid"`
-	AgentID       string          `json:"agentId"`
 	Timestamp     json.RawMessage `json:"timestamp"`
 	IsMeta        bool            `json:"isMeta"`
 	IsCompact     bool            `json:"isCompactSummary"`
 	ToolUseResult json.RawMessage `json:"toolUseResult"`
 	Message       struct {
-		ID         string          `json:"id"`
+		claudeAgentMessageUsage
 		Content    json.RawMessage `json:"content"`
 		StopReason string          `json:"stop_reason"`
-		Usage      json.RawMessage `json:"usage"`
 	} `json:"message"`
+}
+
+func (record claudeAgentLogRecord) messageID(position int64, instructionOnly bool) string {
+	if record.UUID != "" {
+		return record.UUID
+	}
+	if instructionOnly {
+		return fmt.Sprintf("head-line-%d", position)
+	}
+	return fmt.Sprintf("line-%d", position)
 }
 
 type claudeAgentLogBlock struct {
@@ -185,147 +216,131 @@ type claudeAgentLogBlock struct {
 	} `json:"input"`
 }
 
-func parseClaudeAgentLogLine(line []byte) (claudeAgentLogRecord, []claudeAgentLogBlock, bool) {
+// Agent messages and tool results can both encode text directly or as blocks.
+func decodeClaudeLogContent[T any](content json.RawMessage, fromText func(string) T) ([]T, error) {
+	if trimmed := bytes.TrimSpace(content); len(trimmed) != 0 && trimmed[0] == '"' {
+		value, err := decodeJSON[string](content, nil)
+		return []T{fromText(value)}, err
+	}
+	return decodeJSON[[]T](content, nil)
+}
+
+func parseClaudeAgentLogLine(line []byte, agentID string) (claudeAgentLogRecord, []claudeAgentLogBlock, bool) {
 	var record claudeAgentLogRecord
-	if json.Unmarshal(line, &record) != nil {
+	if json.Unmarshal(line, &record) != nil || !record.matchesAgent(agentID) {
 		return claudeAgentLogRecord{}, nil, false
 	}
 	if record.IsMeta || record.IsCompact || (record.Type != "user" && record.Type != "assistant") {
 		return record, nil, false
 	}
-	var blocks []claudeAgentLogBlock
-	if len(record.Message.Content) == 0 {
+	blocks, err := decodeClaudeLogContent(record.Message.Content, func(value string) claudeAgentLogBlock {
+		return claudeAgentLogBlock{Type: "text", Text: value}
+	})
+	// An older tool may use a different type for an optional input field.
+	if _, isTypeError := err.(*json.UnmarshalTypeError); err != nil && !isTypeError {
 		return record, nil, false
-	}
-	if record.Message.Content[0] == '"' {
-		var value string
-		if json.Unmarshal(record.Message.Content, &value) == nil {
-			blocks = []claudeAgentLogBlock{{Type: "text", Text: value}}
-		}
-	} else if err := json.Unmarshal(record.Message.Content, &blocks); err != nil {
-		// An older tool may use a different type for an optional input field.
-		if _, ok := err.(*json.UnmarshalTypeError); !ok {
-			return record, nil, false
-		}
 	}
 	return record, blocks, len(blocks) != 0
 }
 
-func readClaudeAgentTranscript(sessionDir, path, agentID string) []M {
-	root, err := os.OpenRoot(sessionDir)
-	if err != nil {
-		return []M{}
+func claudeAgentLogEntry(record claudeAgentLogRecord, block claudeAgentLogBlock, id string, index, textLimit, descriptionLimit int) M {
+	entry := M{"id": fmt.Sprintf("agent-message:%s:%d", providerTruncate(id, 96), index), "ts": claudeWorkflowTimestamp(record.Timestamp)}
+	switch {
+	case block.Type == "text" && strings.TrimSpace(block.Text) != "":
+		entry["kind"], entry["text"] = record.Type, providerTruncate(block.Text, textLimit)
+	case block.Type == "thinking" && record.Type == "assistant" && strings.TrimSpace(block.Thinking) != "":
+		entry["kind"], entry["text"] = "thinking", providerTruncate(block.Thinking, textLimit)
+	case block.Type == "tool_use" && record.Type == "assistant" && block.Name != "":
+		entry["kind"], entry["tool"] = "tool", providerTruncate(block.Name, 120)
+		if description := strings.TrimSpace(block.Input.Description); description != "" {
+			entry["text"] = providerTruncate(description, descriptionLimit)
+		}
+	default:
+		return nil
 	}
-	defer root.Close()
-	file, size := claudeWorkflowOpen(root, path)
-	if file == nil {
+	return entry
+}
+
+func readClaudeAgentTranscript(sessionDir, path, agentID string) []M {
+	file, info, err := openClaudeWorkflowLog(sessionDir, path)
+	if err != nil {
 		return []M{}
 	}
 	defer file.Close()
 
-	var instruction M
 	var messages claudeAgentMessageRing
 	tools := map[string]M{}
 	read := func(reader io.Reader, instructionOnly bool) {
-		lineNumber := 0
-		readClaudeWorkflowLines(reader, func(line []byte) {
+		var lineNumber int64
+		for line := range claudeWorkflowLines(reader) {
 			lineNumber++
-			if instructionOnly && instruction != nil {
-				return
+			record, blocks, ok := parseClaudeAgentLogLine(line, agentID)
+			if !ok || instructionOnly && record.Type != "user" {
+				continue
 			}
-			record, blocks, ok := parseClaudeAgentLogLine(line)
-			if !ok || (record.AgentID != "" && record.AgentID != agentID) || (instructionOnly && record.Type != "user") {
-				return
-			}
+			id := record.messageID(lineNumber, instructionOnly)
 			for index, block := range blocks {
 				if block.Type == "tool_result" && record.Type == "user" {
 					if tool := tools[block.ToolUseID]; tool != nil {
-						tool["status"] = "done"
-						if block.IsError {
-							tool["status"] = "error"
-						}
+						tool["status"] = claudeToolResultStatus(block.IsError)
 						delete(tools, block.ToolUseID)
 					}
 					continue
 				}
-				id := record.UUID
-				if id == "" {
-					id = fmt.Sprintf("line-%d", lineNumber)
-					if instructionOnly {
-						id = "head-" + id
-					}
+				entry := claudeAgentLogEntry(record, block, id, index, claudeAgentTranscriptText, 200)
+				if entry == nil || S(entry, "kind") == "thinking" {
+					continue
 				}
-				entry := M{"id": fmt.Sprintf("agent-message:%s:%d", providerTruncate(id, 96), index), "ts": claudeWorkflowTimestamp(record.Timestamp)}
-				switch {
-				case block.Type == "text" && strings.TrimSpace(block.Text) != "":
-					entry["kind"], entry["text"] = record.Type, providerTruncate(block.Text, claudeAgentTranscriptText)
-					if record.Type == "user" && instruction == nil {
-						instruction = entry
-						continue
-					}
-				case !instructionOnly && block.Type == "tool_use" && record.Type == "assistant" && block.Name != "":
-					name := providerTruncate(block.Name, 120)
-					entry["kind"], entry["tool"], entry["title"] = "tool", name, name
-					if description := strings.TrimSpace(block.Input.Description); description != "" {
-						entry["text"] = providerTruncate(description, 200)
-					}
+				if S(entry, "kind") == "tool" {
+					entry["title"] = entry["tool"]
 					if block.ID != "" {
 						tools[block.ID] = entry
 					}
-				default:
-					continue
 				}
-				if !instructionOnly {
-					messages.add(entry)
-				}
+				messages.add(entry, instructionOnly)
 			}
-		})
+			if instructionOnly && messages.instruction != nil {
+				break
+			}
+		}
 	}
-	if size <= claudeAgentTranscriptTail {
+	if size := info.Size(); size <= claudeAgentTranscriptTail {
 		read(io.NewSectionReader(file, 0, size), false)
 	} else {
 		read(io.NewSectionReader(file, 0, claudeAgentTranscriptHead), true)
 		start := max(claudeAgentTranscriptHead, size-claudeAgentTranscriptTail)
 		reader := bufio.NewReader(io.NewSectionReader(file, start-1, size-start+1))
-		// Begin on a complete journal row even when the byte limit cuts a record.
-		for {
-			_, err := reader.ReadSlice('\n')
-			if err != bufio.ErrBufferFull {
-				break
-			}
-		}
+		// Include the preceding byte to preserve a row already on the boundary.
+		_, _, _ = readSmallLogLine(reader)
 		read(reader, false)
 	}
-	return messages.entries(instruction)
+	return messages.entries()
 }
 
 // The assistant may produce many short tool events. Keep only the recent rows
 // while retaining the first instruction independently.
 type claudeAgentMessageRing struct {
-	rows  [claudeAgentTranscriptRows]M
-	count int
+	rows        [claudeAgentTranscriptRows]M
+	count       int
+	instruction M
 }
 
-func (m *claudeAgentMessageRing) add(entry M) {
-	m.rows[m.count%len(m.rows)] = entry
-	m.count++
+func (m *claudeAgentMessageRing) add(entry M, instructionOnly bool) {
+	if m.instruction == nil && S(entry, "kind") == "user" {
+		m.instruction = entry
+	} else if !instructionOnly {
+		m.rows[m.count%len(m.rows)] = entry
+		m.count++
+	}
 }
 
-func (m *claudeAgentMessageRing) entries(instruction M) []M {
+func (m *claudeAgentMessageRing) entries() []M {
 	result := make([]M, 0, 1+min(m.count, len(m.rows)))
 	seen := make(map[string]bool, cap(result))
-	if instruction != nil {
-		result = append(result, instruction)
-		seen[S(instruction, "id")] = true
-	}
+	appendUniqueClaudeAgentRow(&result, seen, m.instruction)
 	start := len(result)
 	for n := m.count - 1; n >= max(0, m.count-len(m.rows)); n-- {
-		entry := m.rows[n%len(m.rows)]
-		id := S(entry, "id")
-		if !seen[id] {
-			result = append(result, entry)
-			seen[id] = true
-		}
+		appendUniqueClaudeAgentRow(&result, seen, m.rows[n%len(m.rows)])
 	}
 	slices.Reverse(result[start:])
 	return result
@@ -335,41 +350,40 @@ func (s *Store) claudeWorkflowAgentMessages(sid, entryID, prompt string) []M {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	var messages claudeAgentMessageRing
-	var instruction M
 	if rec := s.records[sid]; rec != nil && S(rec.Info, "provider") == "claude" {
 		for _, entry := range rec.Entries {
-			if S(entry, "parent") != entryID {
-				continue
+			if row := claudeStoredAgentRow(entry, entryID, claudeAgentTranscriptText, false); row != nil {
+				messages.add(row, false)
 			}
-			kind, id := S(entry, "kind"), S(entry, "id")
-			if id == "" {
-				continue
-			}
-			row := M{"id": id, "kind": kind, "ts": N(entry, "ts")}
-			switch kind {
-			case "assistant", "user":
-				if strings.TrimSpace(S(entry, "text")) == "" {
-					continue
-				}
-				row["text"] = providerTruncate(S(entry, "text"), claudeAgentTranscriptText)
-				if kind == "user" && instruction == nil {
-					instruction = row
-					continue
-				}
-			case "tool":
-				for _, field := range []string{"tool", "title", "text", "status"} {
-					if value := S(entry, field); value != "" {
-						row[field] = providerTruncate(value, 240)
-					}
-				}
-			default:
-				continue
-			}
-			messages.add(row)
 		}
 	}
-	if instruction == nil && strings.TrimSpace(prompt) != "" {
-		instruction = M{"id": "agent-instruction:" + entryID, "kind": "user", "text": providerTruncate(prompt, claudeAgentTranscriptText)}
+	if messages.instruction == nil && strings.TrimSpace(prompt) != "" {
+		messages.instruction = claudeAgentInstruction(entryID, prompt, claudeAgentTranscriptText)
 	}
-	return messages.entries(instruction)
+	return messages.entries()
+}
+
+func claudeAgentInstruction(entryID, prompt string, limit int) M {
+	return M{"id": "agent-instruction:" + entryID, "kind": "user", "text": providerTruncate(prompt, limit)}
+}
+
+func claudeStoredAgentRow(entry M, parent string, textLimit int, includeThinking bool) M {
+	id, kind := S(entry, "id"), S(entry, "kind")
+	if S(entry, "parent") != parent || id == "" || !includeThinking && kind == "thinking" {
+		return nil
+	}
+	row := M{"id": id, "kind": kind, "ts": N(entry, "ts")}
+	switch kind {
+	case "assistant", "user", "thinking":
+		text := S(entry, "text")
+		if strings.TrimSpace(text) == "" {
+			return nil
+		}
+		row["text"] = providerTruncate(text, textLimit)
+	case "tool":
+		copyClaudeTextFields(row, entry, 240, "tool", "title", "text", "status")
+	default:
+		return nil
+	}
+	return row
 }

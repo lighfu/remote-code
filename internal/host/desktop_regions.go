@@ -3,6 +3,7 @@ package host
 import (
 	"bytes"
 	"image"
+	"slices"
 	"sort"
 )
 
@@ -17,7 +18,7 @@ type desktopRegion struct {
 // viewer cannot change another viewer's base. No chain survives a reconnect.
 type desktopRegionState struct {
 	id, layout, method, tag, sourceTag string
-	size                               image.Point
+	size, tiles                        image.Point
 	pixels, atlas                      []byte
 	dirty                              []bool
 	generations                        map[string]uint64
@@ -33,7 +34,8 @@ func (s *desktopRegionState) begin(size image.Point, frame *desktopFrame, previo
 		s.size, s.layout, s.method = size, frame.layout, frame.capture
 		// Gaps between offset monitors are black, even after a layout change.
 		s.pixels = make([]byte, size.X*size.Y*4)
-		s.dirty = make([]bool, ((size.X+desktopTile-1)/desktopTile)*((size.Y+desktopTile-1)/desktopTile))
+		s.tiles = size.Add(image.Pt(desktopTile-1, desktopTile-1)).Div(desktopTile)
+		s.dirty = make([]bool, s.tiles.X*s.tiles.Y)
 		s.generations = make(map[string]uint64)
 	} else {
 		clear(s.dirty)
@@ -62,10 +64,9 @@ func (s *desktopRegionState) update(src []byte, pitch int, dest image.Rectangle,
 	}
 	stride := s.size.X * 4
 	if fresh {
-		copyDesktopRect(s.pixels, stride, dest.Min, src, pitch, image.Rectangle{Max: dest.Size()})
+		copyDesktopRect(s.pixels, stride, dest.Min, src, pitch, image.Rectangle{Max: dest.Size()}, dest.Dy())
 		return
 	}
-	cols := (s.size.X + desktopTile - 1) / desktopTile
 	// Read in scanline order. Mapped PCIe staging surfaces can be uncached on
 	// discrete GPUs; traversing columns causes a separate bus read per tile.
 	for y := dest.Min.Y; y < dest.Max.Y; y++ {
@@ -81,7 +82,7 @@ func (s *desktopRegionState) update(src []byte, pitch int, dest image.Rectangle,
 			tx := x / desktopTile
 			right := min((tx+1)*desktopTile, dest.Max.X)
 			a, b := (x-dest.Min.X)*4, (right-dest.Min.X)*4
-			idx := (y/desktopTile)*cols + tx
+			idx := (y/desktopTile)*s.tiles.X + tx
 			if s.dirty[idx] || !bytes.Equal(old[a:b], row[a:b]) {
 				s.dirty[idx] = true
 				copy(old[a:b], row[a:b])
@@ -96,23 +97,30 @@ func (s *desktopRegionState) update(src []byte, pitch int, dest image.Rectangle,
 			end := min((y/desktopTile+1)*desktopTile, dest.Max.Y)
 			if y+1 < end {
 				area := image.Rect(dest.Min.X, y+1, dest.Max.X, end)
-				copyDesktopRect(s.pixels, stride, area.Min, src, pitch, area.Sub(dest.Min))
+				copyDesktopRect(s.pixels, stride, area.Min, src, pitch, area.Sub(dest.Min), area.Dy())
 			}
 			y = end - 1
 		}
 	}
 }
 
-func copyDesktopRect(dst []byte, stride int, at image.Point, src []byte, pitch int, area image.Rectangle) {
+// Copy a rectangle at its original width, optionally scaling the row count.
+func copyDesktopRect(dst []byte, stride int, at image.Point, src []byte, pitch int, area image.Rectangle, rows int) {
 	n := area.Dx() * 4
-	from, to := area.Min.Y*pitch+area.Min.X*4, at.Y*stride+at.X*4
-	if n == pitch && n == stride {
-		copy(dst[to:to+n*area.Dy()], src[from:from+n*area.Dy()])
+	start, to := area.Min.Y*pitch+area.Min.X*4, at.Y*stride+at.X*4
+	height := area.Dy()
+	if n == pitch && n == stride && height == rows {
+		copy(dst[to:to+n*rows], src[start:start+n*rows])
 		return
 	}
-	for y := 0; y < area.Dy(); y++ {
+	for y := range rows {
+		sourceY := y
+		if height != rows {
+			sourceY = y * height / rows
+		}
+		from := start + sourceY*pitch
 		copy(dst[to:to+n], src[from:from+n])
-		from, to = from+pitch, to+stride
+		to += stride
 	}
 }
 
@@ -120,8 +128,7 @@ func copyDesktopRect(dst []byte, stride int, at image.Point, src []byte, pitch i
 // nonoverlapping sector bounds, keeping both the wire header and decoder work
 // bounded without joining distant changes across monitors.
 func (s *desktopRegionState) changedRects() []image.Rectangle {
-	cols := (s.size.X + desktopTile - 1) / desktopTile
-	rows := len(s.dirty) / cols
+	cols, rows := s.tiles.X, s.tiles.Y
 	var sectors [8]image.Rectangle
 	var rects []image.Rectangle
 	bounds := image.Rectangle{Max: s.size}
@@ -142,15 +149,12 @@ func (s *desktopRegionState) changedRects() []image.Rectangle {
 				continue
 			}
 			run := image.Rect(start*desktopTile, y*desktopTile, x*desktopTile, (y+1)*desktopTile).Intersect(bounds)
-			merged := false
-			for i, r := range rects {
-				if r.Max.Y == run.Min.Y && r.Min.X == run.Min.X && r.Max.X == run.Max.X {
-					rects[i].Max.Y = run.Max.Y
-					merged = true
-					break
-				}
-			}
-			if !merged {
+			i := slices.IndexFunc(rects, func(r image.Rectangle) bool {
+				return r.Max.Y == run.Min.Y && r.Min.X == run.Min.X && r.Max.X == run.Max.X
+			})
+			if i >= 0 {
+				rects[i].Max.Y = run.Max.Y
+			} else {
 				rects = append(rects, run)
 			}
 		}

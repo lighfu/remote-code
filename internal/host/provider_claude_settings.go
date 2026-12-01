@@ -50,7 +50,7 @@ func (p *nativeProvider) armClaudeIdle(sid string, r *nativeSession) {
 			return
 		}
 		if rec := p.store.Get(sid); rec != nil && S(rec.Info, "status") == "idle" {
-			_ = p.detach(context.Background(), rec)
+			p.detach(context.Background(), rec)
 		}
 	})
 	r.claudeIdleTimer = timer
@@ -89,18 +89,29 @@ func (p *nativeProvider) claudeCommandCacheFile(key string) string {
 	return filepath.Join(p.data, fmt.Sprintf("commands-claude-%x.json", hash[:12]))
 }
 
+func (p *nativeProvider) claudeCommandSnapshotLocked(key string, load bool) *claudeCommandSnapshot {
+	if snapshot := p.claudeCommands[key]; snapshot != nil {
+		return snapshot
+	}
+	snapshot := &claudeCommandSnapshot{}
+	if load {
+		if data, err := os.ReadFile(p.claudeCommandCacheFile(key)); err == nil {
+			_ = json.Unmarshal(data, snapshot)
+		}
+	}
+	if p.claudeCommands == nil {
+		p.claudeCommands = map[string]*claudeCommandSnapshot{}
+	}
+	p.claudeCommands[key] = snapshot
+	return snapshot
+}
+
 func (p *nativeProvider) saveClaudeCommands(cwd string, commands []M) {
 	_, key := claudeCommandScope(cwd)
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.claudeCommands == nil {
-		p.claudeCommands = map[string]claudeCommandSnapshot{}
-	}
-	snapshot := p.claudeCommands[key]
-	snapshot.List = commands
-	snapshot.At = providerNow()
-	snapshot.retryAfter = time.Time{}
-	p.claudeCommands[key] = snapshot
+	snapshot := p.claudeCommandSnapshotLocked(key, false)
+	snapshot.List, snapshot.At, snapshot.retryAfter = commands, nowMS(), time.Time{}
 	_ = atomicJSON(p.claudeCommandCacheFile(key), snapshot)
 }
 
@@ -111,52 +122,40 @@ func (p *nativeProvider) listClaudeCommands(ctx context.Context, rec *Record) ([
 	}
 	path, key := claudeCommandScope(cwd)
 	p.mu.Lock()
-	if p.claudeCommands == nil {
-		p.claudeCommands = map[string]claudeCommandSnapshot{}
-	}
-	snapshot, loaded := p.claudeCommands[key]
-	if !loaded {
-		if data, err := os.ReadFile(p.claudeCommandCacheFile(key)); err == nil {
-			_ = json.Unmarshal(data, &snapshot)
-		}
-	}
+	snapshot := p.claudeCommandSnapshotLocked(key, true)
+	commands, at := snapshot.List, snapshot.At
 	now := time.Now()
-	if snapshot.At != 0 && now.Sub(time.UnixMilli(snapshot.At)) < 10*time.Minute || now.Before(snapshot.retryAfter) {
-		p.claudeCommands[key] = snapshot
-		p.mu.Unlock()
-		return snapshot.List, nil
-	}
 	refresh := snapshot.refresh
-	if refresh == nil {
+	switch {
+	case at != 0 && now.Sub(time.UnixMilli(at)) < 10*time.Minute || now.Before(snapshot.retryAfter):
+		refresh = nil
+	case refresh == nil:
 		refresh = &claudeCommandProbe{done: make(chan struct{})}
 		snapshot.refresh = refresh
-		p.claudeCommands[key] = snapshot
 		go func() {
 			probeCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
-			_, err := p.probeClaude(probeCtx, path)
+			_, err := p.probeClaude(probeCtx, path, false)
 			p.mu.Lock()
 			defer p.mu.Unlock()
-			current := p.claudeCommands[key]
-			current.refresh = nil
-			if err != nil || current.At == snapshot.At {
-				current.retryAfter = time.Now().Add(30 * time.Second)
+			snapshot.refresh = nil
+			if err != nil || snapshot.At == at {
+				snapshot.retryAfter = time.Now().Add(30 * time.Second)
 			}
-			p.claudeCommands[key] = current
 			refresh.err = err
 			close(refresh.done)
 		}()
 	}
 	p.mu.Unlock()
-	if snapshot.At != 0 {
-		return snapshot.List, nil
+	if at != 0 || refresh == nil {
+		return commands, nil
 	}
 	select {
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	case <-refresh.done:
 		p.mu.Lock()
-		commands := p.claudeCommands[key].List
+		commands := snapshot.List
 		p.mu.Unlock()
 		return commands, refresh.err
 	}

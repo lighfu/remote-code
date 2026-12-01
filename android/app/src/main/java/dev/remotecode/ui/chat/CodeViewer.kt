@@ -4,7 +4,6 @@ import dev.remotecode.R
 import dev.remotecode.i18n.appString
 import androidx.compose.ui.res.stringResource
 
-import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -13,6 +12,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
@@ -21,22 +21,22 @@ import androidx.compose.material.icons.automirrored.rounded.WrapText
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.FormatQuote
-import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.remotecode.RemoteCodeApp
@@ -47,16 +47,51 @@ import dev.remotecode.data.ConnectionIdentity
 import dev.remotecode.data.connectionIdentity
 import dev.remotecode.data.codeQuoteFromLines
 import dev.remotecode.data.isProjectMarkdown
-import dev.remotecode.ui.common.AppDropdownMenu
+import dev.remotecode.ui.common.FileViewerMenu
 import dev.remotecode.ui.files.ProjectMarkdownPreview
 import dev.remotecode.ui.theme.CodeScale
 import dev.remotecode.ui.theme.Extra
 import dev.remotecode.ui.theme.Mono
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 private const val MAX_LINE_CHARS = 2000
+
+// Keep long lines selectable by wrapping before Android's text layout width limit.
+internal val Density.maxCodeLayoutWidth get() = 16_000.toDp()
+
+@Composable
+internal fun codeTextStyle(compact: Boolean = false, lineHeight: Int = if (compact) 18 else 20) = MaterialTheme.typography.bodySmall.copy(
+    fontFamily = Mono, fontSize = (if (compact) 12 else 13).sp * CodeScale,
+    lineHeight = lineHeight.sp * CodeScale,
+)
+
+@Composable
+internal fun codeChangeTint(mark: Char?) = when (mark) {
+    '+' -> Extra.colors.diffAdd
+    '-', '−' -> Extra.colors.diffRemove
+    '±' -> MaterialTheme.colorScheme.tertiary
+    else -> null
+}
+
+@Composable
+internal fun CodeWrapToggle(wrap: Boolean, scope: CoroutineScope, enabled: Boolean = true, label: Int = R.string.chat_code_viewer_018, accent: Boolean = false) {
+    IconToggleButton(checked = wrap, enabled = enabled, onCheckedChange = { on ->
+        scope.launch { RemoteCodeApp.instance.repository.settingsStore.setCodeWrap(on) }
+    }) {
+        Icon(Icons.AutoMirrored.Rounded.WrapText, stringResource(label, if (wrap) "ON" else "OFF"),
+            tint = if (wrap && accent) MaterialTheme.colorScheme.primary else LocalContentColor.current)
+    }
+}
+
+@Composable
+internal fun rememberHighlightedSource(text: String, language: CodeLanguage, resetKey: Any? = null): List<CodeLine>? {
+    var lines by remember(resetKey) { mutableStateOf<List<CodeLine>?>(null) }
+    LaunchedEffect(text, language, resetKey) { lines = withContext(Dispatchers.Default) { highlightCode(text, language) } }
+    return lines
+}
 
 val LocalProjectEditor = staticCompositionLocalOf<((String, String) -> Unit)?> { null }
 
@@ -70,19 +105,9 @@ internal fun CodeViewerContent(info: LinkFileInfo, sessionId: String, onDismiss:
     val settings by repo.settings.collectAsState()
     val wrapLines = settings?.codeWrap ?: true
     val language = remember(info.path) { codeLanguage(info.path) }
-    var lines by remember(info) { mutableStateOf<List<CodeLine>?>(null) }
+    val lines = rememberHighlightedSource(info.text.orEmpty(), language, resetKey = info)
     val scope = rememberCoroutineScope()
-    val context = LocalContext.current
-    var saving by remember { mutableStateOf(false) }
-    fun download() {
-        saving = true
-        scope.launch {
-            val result = runCatching { saveRemoteToDownloads(info, sessionId, sourceServer) }
-            saving = false
-            Toast.makeText(context, result.fold({ appString(R.string.chat_code_viewer_015, info.name) },
-                { appString(R.string.chat_code_viewer_014, it.message) }), Toast.LENGTH_LONG).show()
-        }
-    }
+    val (saving, download) = rememberRemoteDownload(info, sessionId, sourceServer)
     val quoteHandler = LocalCodeQuote.current
     var selecting by remember(info) { mutableStateOf(false) }
     var anchor by remember(info) { mutableStateOf<Int?>(null) }
@@ -111,9 +136,6 @@ internal fun CodeViewerContent(info: LinkFileInfo, sessionId: String, onDismiss:
         handler(sessionId, expected, value)
         onDismiss()
     }
-    LaunchedEffect(info) {
-        lines = withContext(Dispatchers.Default) { highlightCode(info.text.orEmpty(), language) }
-    }
     Surface(Modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize().systemBarsPadding()) {
             Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -125,37 +147,17 @@ internal fun CodeViewerContent(info: LinkFileInfo, sessionId: String, onDismiss:
                 if (isProjectMarkdown(info.name)) IconButton(onClick = { markdownPreview = !markdownPreview; selecting = false; selected = null; anchor = null }) {
                     Icon(Icons.Rounded.Visibility, if (markdownPreview) stringResource(R.string.chat_code_viewer_020) else stringResource(R.string.chat_code_viewer_019), tint = if (markdownPreview) MaterialTheme.colorScheme.primary else LocalContentColor.current)
                 }
-                if (!markdownPreview) IconToggleButton(checked = wrapLines, onCheckedChange = { on -> scope.launch { repo.settingsStore.setCodeWrap(on) } }) {
-                    Icon(Icons.AutoMirrored.Rounded.WrapText, stringResource(R.string.chat_code_viewer_018, if (wrapLines) "ON" else "OFF"), tint = if (wrapLines) MaterialTheme.colorScheme.primary else LocalContentColor.current)
-                }
+                if (!markdownPreview) CodeWrapToggle(wrapLines, scope, accent = true)
                 if (canQuote) IconButton(onClick = { selecting = !selecting; markdownPreview = false; anchor = null; selected = null; quoteError = null }) {
                     Icon(Icons.Rounded.FormatQuote, stringResource(R.string.chat_code_viewer_017), tint = if (selecting) MaterialTheme.colorScheme.primary else LocalContentColor.current)
                 }
                 if (onEdit != null) IconButton(onClick = onEdit, enabled = !saving) { Icon(Icons.Rounded.Edit, stringResource(R.string.chat_code_viewer_016)) }
                 if (saving || onViewHex == null) {
-                    IconButton(onClick = ::download, enabled = !saving) {
+                    IconButton(onClick = download, enabled = !saving) {
                         if (saving) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
                         else Icon(Icons.Rounded.Download, stringResource(R.string.chat_code_viewer_013))
                     }
-                } else {
-                    var more by remember(info.path) { mutableStateOf(false) }
-                    Box {
-                        IconButton(onClick = { more = true }) {
-                            Icon(Icons.Rounded.MoreVert, stringResource(R.string.chat_more))
-                        }
-                        AppDropdownMenu(expanded = more, onDismissRequest = { more = false }) {
-                            DropdownMenuItem(text = { Text(stringResource(R.string.chat_code_viewer_013)) },
-                                leadingIcon = { Icon(Icons.Rounded.Download, null) }, onClick = {
-                                    more = false
-                                    download()
-                                })
-                            DropdownMenuItem(text = { Text(stringResource(R.string.file_view_as_hex)) }, onClick = {
-                                more = false
-                                onViewHex()
-                            })
-                        }
-                    }
-                }
+                } else FileViewerMenu(onViewHex, menuKey = info.path, onDownload = download)
             }
             Text(info.path, Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
                 style = MaterialTheme.typography.labelSmall, maxLines = 2, overflow = TextOverflow.Ellipsis,
@@ -183,11 +185,10 @@ internal fun CodeViewerContent(info: LinkFileInfo, sessionId: String, onDismiss:
                 Text(stringResource(R.string.chat_code_viewer_006), Modifier.padding(horizontal = 16.dp, vertical = 4.dp), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             HorizontalDivider()
-            val loaded = lines
             if (markdownPreview) ProjectMarkdownPreview(info.text.orEmpty(), info.path, sessionId, Modifier.weight(1f), expectedServer = sourceServer)
-            else if (loaded == null) Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { LoadingIndicator() }
-            else if (loaded.isEmpty()) Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text(stringResource(R.string.chat_code_viewer_005)) }
-            else SourceCode(loaded, info.line, Modifier.weight(1f), selecting, selected, if (canQuote) ::selectLine else null, wrapLines, changes)
+            else if (lines == null) Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { LoadingIndicator() }
+            else if (lines.isEmpty()) Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text(stringResource(R.string.chat_code_viewer_005)) }
+            else SourceCode(lines, info.line, Modifier.weight(1f), selecting, selected, if (canQuote) ::selectLine else null, wrapLines, changes)
         }
     }
     showDiff?.let { (origin, staged) -> GitDiffDialog(sessionId, origin.file.path, staged, source, origin.cwd) { showDiff = null } }
@@ -198,67 +199,88 @@ internal fun CodeViewerContent(info: LinkFileInfo, sessionId: String, onDismiss:
 }
 
 @Composable
-private fun SourceCode(lines: List<CodeLine>, target: Int?, modifier: Modifier = Modifier, selecting: Boolean = false, selected: IntRange? = null, onSelectLine: ((Int) -> Unit)? = null, wrapLines: Boolean = true, changes: FileChanges? = null) {
+internal fun SourceCode(
+    lines: List<CodeLine>,
+    target: Int? = null,
+    modifier: Modifier = Modifier,
+    selecting: Boolean = false,
+    selected: IntRange? = null,
+    onSelectLine: ((Int) -> Unit)? = null,
+    wrapLines: Boolean = true,
+    changes: FileChanges? = null,
+    editorPreview: Boolean = false,
+) {
     val list = rememberLazyListState()
     val horizontal = rememberScrollState()
     var renderedWrap by remember { mutableStateOf(wrapLines) }
     val wrapAnchor = remember(wrapLines) { list.firstVisibleItemIndex }
-    LaunchedEffect(lines, target) { if (target != null) list.scrollToItem((target - 4).coerceIn(0, lines.lastIndex)) }
+    LaunchedEffect(lines, target) {
+        if (target != null && lines.isNotEmpty()) list.scrollToItem((target - 4).coerceIn(0, lines.lastIndex))
+    }
     LaunchedEffect(wrapLines) {
         if (renderedWrap != wrapLines) {
-            list.scrollToItem(wrapAnchor.coerceIn(0, lines.lastIndex))
+            if (lines.isNotEmpty()) list.scrollToItem(wrapAnchor.coerceIn(0, lines.lastIndex))
             renderedWrap = wrapLines
         }
     }
-    val style = MaterialTheme.typography.bodySmall.copy(fontFamily = Mono, fontSize = 13.sp * CodeScale, lineHeight = 20.sp * CodeScale)
+    val style = codeTextStyle()
     val measurer = rememberTextMeasurer()
     val density = LocalDensity.current
     val charWidth = with(density) { measurer.measure("M", style).size.width.toDp() }
-    val longest = remember(lines, wrapLines) {
-        if (wrapLines) 0 else lines.maxOf { line ->
-            (0 until minOf(line.text.length, MAX_LINE_CHARS)).sumOf { index ->
-                when { line.text[index] == '\t' -> 4; line.text[index] >= '\u2e80' -> 2; else -> 1 }
-            }
-        }
+    val limit = if (editorPreview) 4000 else MAX_LINE_CHARS
+    val longest = remember(lines, wrapLines, limit) {
+        if (wrapLines) 0 else lines.maxOfOrNull { codeColumns(it.text, tabWidth = 4, limit = limit) } ?: 0
     }
-    val gutter = charWidth * (lines.size.toString().length + if (changes == null) 2 else 4) + 12.dp
-    val palette = Extra.colors
-    fun changeAt(index: Int) = if (changes?.file?.untracked == true) SourceChange.Added else changes?.markers?.get(index + 1)
+    val digits = lines.size.toString().length
+    val gutter = if (editorPreview) with(density) { measurer.measure("9".repeat(digits), style).size.width.toDp() } + 20.dp
+        else charWidth * (digits + if (changes == null) 2 else 4) + 12.dp
+    fun markAt(index: Int) = if (changes?.file?.untracked == true) SourceChange.Added.sign else changes?.markers?.get(index + 1)?.sign
     Row(modifier.fillMaxWidth()) {
         BoxWithConstraints(Modifier.weight(1f).fillMaxHeight()) {
-            val maxLayout = with(density) { 16_000.toDp() }
-            val contentWidth = if (wrapLines) maxWidth else maxOf(maxWidth, minOf(maxLayout, charWidth * (longest + 5) + gutter + 24.dp))
-            SelectionContainer {
+            val maxLayout = density.maxCodeLayoutWidth
+            val contentWidth = when {
+                wrapLines -> maxWidth
+                editorPreview -> with(density) {
+                    maxOf(maxWidth.toPx(), (longest + 8) * style.fontSize.toPx()).coerceAtMost(100_000f).toDp()
+                }
+                else -> maxOf(maxWidth, minOf(maxLayout, charWidth * (longest + 5) + gutter + 24.dp))
+            }
+            val rows: @Composable () -> Unit = {
                 Box(Modifier.fillMaxSize().then(if (wrapLines) Modifier else Modifier.horizontalScroll(horizontal))) {
                     LazyColumn(state = list, modifier = Modifier.width(contentWidth).fillMaxHeight(), contentPadding = PaddingValues(vertical = 8.dp)) {
                         itemsIndexed(lines) { index, line ->
-                            val focused = target == index + 1
-                            val chosen = selected?.contains(index + 1) == true
-                            val mark = changeAt(index)
-                            val changeColor = when (mark) {
-                                SourceChange.Added -> palette.diffAdd
-                                SourceChange.Removed -> palette.diffRemove
-                                SourceChange.Modified -> MaterialTheme.colorScheme.tertiary
-                                null -> null
-                            }
-                            Row(Modifier.fillMaxWidth().background(when {
+                            val lineNumber = index + 1
+                            val focused = target == lineNumber
+                            val chosen = selected?.contains(lineNumber) == true
+                            val mark = markAt(index)
+                            val changeColor = codeChangeTint(mark)
+                            val background = when {
                                 chosen -> MaterialTheme.colorScheme.secondaryContainer
                                 focused -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f)
                                 changeColor != null -> changeColor.copy(alpha = 0.12f)
                                 else -> Color.Transparent
-                            })
-                                .then(if (selecting && onSelectLine != null) Modifier.clickable { onSelectLine(index + 1) } else Modifier)) {
-                                val lineNumber = if (changes == null) "${index + 1}" else "${index + 1} ${mark?.sign ?: " "}"
-                                Text(lineNumber, Modifier.width(gutter).then(if (onSelectLine != null && !selecting) Modifier.clickable(onClickLabel = stringResource(R.string.chat_code_viewer_004, index + 1)) { onSelectLine(index + 1) } else Modifier).padding(end = 12.dp), style = style, textAlign = TextAlign.End, color = changeColor ?: if (chosen) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
-                                Text(coloredLine(line), Modifier.weight(1f).padding(end = 16.dp), style = style, softWrap = wrapLines || contentWidth >= maxLayout)
+                            }
+                            val rowClick = if (selecting && onSelectLine != null) {
+                                Modifier.clickable { onSelectLine(lineNumber) }
+                            } else Modifier
+                            Row(Modifier.fillMaxWidth().background(background).then(rowClick)) {
+                                val number = if (changes == null) lineNumber.toString() else "$lineNumber ${mark ?: ' '}"
+                                val numberClick = if (onSelectLine != null && !selecting) {
+                                    Modifier.clickable(onClickLabel = stringResource(R.string.chat_code_viewer_004, lineNumber)) { onSelectLine(lineNumber) }
+                                } else Modifier
+                                Text(number, Modifier.width(gutter).then(numberClick).padding(end = if (editorPreview) 10.dp else 12.dp),
+                                    style = style, textAlign = TextAlign.End, color = changeColor ?: if (chosen) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
+                                val code = if (editorPreview && !wrapLines) Modifier else Modifier.weight(1f)
+                                Text(coloredLine(line, limit), code.padding(end = if (editorPreview) 12.dp else 16.dp),
+                                    style = style, softWrap = wrapLines || !editorPreview && contentWidth >= maxLayout)
                             }
                         }
                     }
                 }
             }
+            if (editorPreview) rows() else SelectionContainer { rows() }
         }
-        CodeMinimap(lines, list, stringResource(R.string.code_navigation_minimap), Modifier.fillMaxHeight(),
-            markAt = { index -> changeAt(index)?.let { if (it == SourceChange.Removed) '-' else it.sign.single() } }) { it }
+        CodeMinimap(lines, list, markAt = ::markAt) { it }
     }
 }
 
@@ -273,50 +295,69 @@ internal fun codeInkColors(): List<Color> {
     return if (surface.red + surface.green + surface.blue < 1.5f) darkCodeInk else lightCodeInk
 }
 
+private fun AnnotatedString.Builder.appendCodeLine(line: CodeLine, colors: List<Color>, limit: Int = MAX_LINE_CHARS) {
+    val offset = length
+    val shown = line.text.take(limit)
+    append(shown)
+    for (token in line.tokens) {
+        if (token.start >= shown.length) break
+        addStyle(SpanStyle(color = colors[token.ink.ordinal]), offset + token.start, offset + token.end.coerceAtMost(shown.length))
+    }
+    if (line.text.length > limit) append(" …")
+}
+
 @Composable
 internal fun coloredLine(line: CodeLine, limit: Int = MAX_LINE_CHARS): AnnotatedString {
     val colors = codeInkColors()
-    return remember(line, colors, limit) {
-        buildAnnotatedString {
-            val shown = line.text.take(limit)
-            append(shown)
-            for (token in line.tokens) {
-                if (token.start >= shown.length) break
-                addStyle(SpanStyle(color = colors[token.ink.ordinal]), token.start, token.end.coerceAtMost(shown.length))
-            }
-            if (line.text.length > limit) append(" …")
-        }
-    }
+    return remember(line, colors, limit) { buildAnnotatedString { appendCodeLine(line, colors, limit) } }
 }
 
 /** ANSI 色を構文色より優先する。 */
 @Composable
 fun highlightedCode(text: String, language: CodeLanguage? = null): AnnotatedString {
     val terminal = remember(text) { terminalText(text) }
-    val selected = remember(terminal.text, language) { language ?: outputCodeLanguage(terminal.text) }
-    val lines = remember(terminal.text, selected) { highlightCode(terminal.text, selected) }
-    return buildAnnotatedString {
-        lines.forEachIndexed { index, line ->
-            if (index > 0) append('\n')
-            append(coloredLine(line, Int.MAX_VALUE))
+    val lines = remember(terminal.text, language) { highlightCode(terminal.text, language ?: outputCodeLanguage(terminal.text)) }
+    val colors = codeInkColors()
+    return remember(lines, terminal.spans, colors) { styledTerminalText(lines, terminal.spans, colors) }
+}
+
+private fun styledTerminalText(lines: List<CodeLine>, spans: List<TerminalSpan>, colors: List<Color>) = buildAnnotatedString {
+    lines.forEachIndexed { index, line ->
+        if (index > 0) append('\n')
+        appendCodeLine(line, colors, Int.MAX_VALUE)
+    }
+    for (span in spans) {
+        val end = span.end.coerceAtMost(length)
+        if (span.start >= end) continue
+        addStyle(SpanStyle(
+            color = span.foreground?.let { Color(0xFF000000L or it.toLong()) } ?: Color.Unspecified,
+            background = span.background?.let { Color(0xFF000000L or it.toLong()) } ?: Color.Unspecified,
+            fontWeight = if (span.bold) FontWeight.Bold else null,
+        ), span.start, end)
+    }
+}
+
+@Composable
+private fun EntryCodeSurface(modifier: Modifier = Modifier.fillMaxWidth(), content: @Composable () -> Unit) =
+    Surface(color = MaterialTheme.colorScheme.surfaceContainerHighest, shape = RoundedCornerShape(12.dp), modifier = modifier, content = content)
+
+@Composable
+internal fun ScrollableEntryCode(text: AnnotatedString, style: TextStyle, wrapLines: Boolean, maxHeight: Int, selection: Boolean = false) {
+    EntryCodeSurface(if (selection) Modifier.fillMaxWidth() else Modifier) {
+        val content: @Composable () -> Unit = {
+            val width = if (selection) Modifier else Modifier.fillMaxWidth()
+            Text(text, style = style, softWrap = wrapLines, modifier = width.heightIn(max = maxHeight.dp)
+                .verticalScroll(rememberScrollState())
+                .then(if (wrapLines) Modifier else Modifier.horizontalScroll(rememberScrollState())).padding(10.dp))
         }
-        for (span in terminal.spans) {
-            val end = span.end.coerceAtMost(length)
-            if (span.start >= end) continue
-            addStyle(SpanStyle(
-                color = span.foreground?.let { Color(0xFF000000L or it.toLong()) } ?: Color.Unspecified,
-                background = span.background?.let { Color(0xFF000000L or it.toLong()) } ?: Color.Unspecified,
-                fontWeight = if (span.bold) FontWeight.Bold else null,
-            ), span.start, end)
-        }
+        if (selection) ChatSelectionContainer { content() } else content()
     }
 }
 
 /** 横スクロールを全行で共有する。 */
 @Composable
 fun DiffBlock(text: String, maxHeight: Int = 360, maxLines: Int = Int.MAX_VALUE, path: String = "", wrapLines: Boolean = false) {
-    Surface(color = MaterialTheme.colorScheme.surfaceContainerHighest, shape = androidx.compose.foundation.shape.RoundedCornerShape(12.dp),
-        modifier = Modifier.fillMaxWidth()) {
+    EntryCodeSurface {
         DiffCodeRows(text, path, wrapLines, Modifier.heightIn(max = maxHeight.dp).padding(vertical = 6.dp), maxLines)
     }
 }
@@ -324,17 +365,14 @@ fun DiffBlock(text: String, maxHeight: Int = 360, maxLines: Int = Int.MAX_VALUE,
 @Composable
 fun NumberedCodeBlock(text: String, path: String, maxLines: Int = Int.MAX_VALUE, wrapLines: Boolean = false) {
     val lines = remember(text, path) { highlightCode(text, codeLanguage(path)) }
+    val colors = codeInkColors()
     val annotated = buildAnnotatedString {
         lines.take(maxLines).forEachIndexed { index, line ->
             if (index > 0) append('\n')
             append((index + 1).toString().padStart(lines.size.toString().length)); append("  ")
-            append(coloredLine(line))
+            appendCodeLine(line, colors)
         }
         if (lines.size > maxLines) append(appString(R.string.chat_code_viewer_001, lines.size - maxLines))
     }
-    Surface(color = MaterialTheme.colorScheme.surfaceContainerHighest, shape = androidx.compose.foundation.shape.RoundedCornerShape(12.dp)) {
-        Text(annotated, style = MaterialTheme.typography.bodySmall.copy(fontFamily = Mono, fontSize = 12.sp * CodeScale, lineHeight = 18.sp * CodeScale), softWrap = wrapLines,
-            modifier = Modifier.fillMaxWidth().heightIn(max = 360.dp).verticalScroll(rememberScrollState())
-                .then(if (wrapLines) Modifier else Modifier.horizontalScroll(rememberScrollState())).padding(10.dp))
-    }
+    ScrollableEntryCode(annotated, codeTextStyle(compact = true), wrapLines, maxHeight = 360)
 }

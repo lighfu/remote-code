@@ -6,13 +6,14 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
-import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.put
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString
+
+internal val DesktopInput.isMotionCommand: Boolean
+    get() = type == "moveBy" || type == "cursorDragMove" || type == "cursorScroll"
 
 internal class DesktopMotionStream(
     factory: WebSocket.Factory,
@@ -37,11 +38,7 @@ internal class DesktopMotionStream(
     init {
         val connection = factory.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
-                synchronized(lock) {
-                    if (failure != null) return
-                    socket = webSocket
-                    opened = true
-                }
+                attach(webSocket, open = true)
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) = receive(text)
@@ -58,15 +55,18 @@ internal class DesktopMotionStream(
                     else IOException("Desktop motion connection failed", t))
             }
         })
-        val disconnected = synchronized(lock) {
-            if (failure == null) socket = connection
-            failure != null
-        }
-        if (disconnected) connection.cancel()
+        if (!attach(connection)) connection.cancel()
+    }
+
+    private fun attach(connection: WebSocket, open: Boolean = false): Boolean = synchronized(lock) {
+        if (failure != null) return false
+        socket = connection
+        opened = opened || open
+        true
     }
 
     suspend fun send(display: String, layout: String, input: DesktopInput, frameAt: Long?): Long? {
-        require(input.type in MotionTypes)
+        require(input.isMotionCommand)
         require(frameAt != null && frameAt > 0)
         validateTarget()
         // Enqueue before the first suspension. An earlier caller can wait for its reply while
@@ -76,24 +76,14 @@ internal class DesktopMotionStream(
             val connection = socket?.takeIf { opened } ?: throw IOException("Desktop motion connection is not open")
             if (pending.size >= MaxPending) throw IOException("Too many desktop motions waiting for replies")
             val request = Pending(++sequence)
-            val payload = buildJsonObject {
-                for ((key, value) in input.payload(display, layout, frameAt)) put(key, value)
-                put("sequence", request.sequence)
-            }
+            val payload = input.payload(display, layout, frameAt, request.sequence)
             pending.addLast(request)
             request.reply to connection.send(payload.toString())
         }
-        if (!sent) {
-            val error = IOException("Desktop motion connection rejected a write")
-            fail(error)
-            throw error
-        }
+        if (!sent) failSend(IOException("Desktop motion connection rejected a write"))
         val revision = try {
-            withTimeoutOrNull(AckTimeoutMs) { ack.await() } ?: run {
-                val error = SocketTimeoutException("Desktop motion reply timed out")
-                fail(error)
-                throw error
-            }
+            withTimeoutOrNull(AckTimeoutMs) { ack.await() }
+                ?: failSend(SocketTimeoutException("Desktop motion reply timed out"))
         } catch (e: CancellationException) {
             close()
             throw e
@@ -108,21 +98,22 @@ internal class DesktopMotionStream(
         try {
             checkTarget()
         } catch (e: ApiException) {
-            fail(e)
-            throw e
+            failSend(e)
         }
     }
 
+    private fun failSend(error: Exception): Nothing {
+        fail(error)
+        throw error
+    }
+
     private fun receive(text: String) {
-        val reply = text.takeIf { it.length <= MaxReplyChars }
-            ?.let { runCatching { AppJson.decodeFromString<Reply>(it) }.getOrNull() }
-        val revision = reply?.revision
-        val status = reply?.status
-        if (reply == null || (status == null && (revision == null || revision < 0 || reply.error != null)) ||
-            (status != null && (status !in 400..599 || revision != null))) {
-            fail(invalidReply())
-            return
-        }
+        val reply = text.takeIf { it.length <= MaxReplyChars }?.decodeJsonOrNull<Reply>()
+            ?: return fail(invalidReply())
+        val revision = reply.revision
+        val status = reply.status
+        if ((status == null && (revision == null || revision < 0 || reply.error != null)) ||
+            (status != null && (status !in 400..599 || revision != null))) return fail(invalidReply())
         val request = synchronized(lock) {
             if (failure != null) return
             val first = pending.firstOrNull()?.takeIf { it.sequence == reply.sequence }
@@ -156,6 +147,5 @@ internal class DesktopMotionStream(
         const val MaxPending = 8
         private const val AckTimeoutMs = 3_000L
         private const val MaxReplyChars = 4096
-        private val MotionTypes = setOf("moveBy", "cursorDragMove", "cursorScroll")
     }
 }

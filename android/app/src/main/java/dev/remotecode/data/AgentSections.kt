@@ -8,7 +8,7 @@ private val activeAgentStatuses = setOf(
 )
 internal enum class AgentWorkflowState { ACTIVE, COMPLETED, FAILED, CANCELLED, UNKNOWN }
 
-internal fun agentState(status: String?, streaming: Boolean, ok: Boolean? = null): AgentWorkflowState {
+internal val Entry.agentState: AgentWorkflowState get() {
     val value = status?.trim()?.lowercase(Locale.ROOT)?.replace('-', '_')
     return when (value) {
         "done", "completed", "complete", "succeeded", "success" -> AgentWorkflowState.COMPLETED
@@ -25,12 +25,6 @@ internal fun agentState(status: String?, streaming: Boolean, ok: Boolean? = null
 
 internal val Entry.isAgentTool: Boolean get() = kind == "tool" && (tool == "Agent" || tool == "Task")
 
-internal fun isActiveAgent(status: String?, streaming: Boolean = false, ok: Boolean? = null): Boolean =
-    agentState(status, streaming, ok) == AgentWorkflowState.ACTIVE
+internal val Entry.isActiveAgent: Boolean get() = agentState == AgentWorkflowState.ACTIVE
 
-internal data class AgentSections(val active: List<Entry>, val completed: List<Entry>)
-
-internal fun agentSections(agents: List<Entry>): AgentSections {
-    val (active, completed) = agents.asReversed().partition { isActiveAgent(it.status, it.streaming, it.ok) }
-    return AgentSections(active, completed)
-}
+internal fun agentSections(agents: List<Entry>) = agents.asReversed().partition(Entry::isActiveAgent)

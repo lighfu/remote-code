@@ -1,5 +1,6 @@
 package dev.remotecode.ui.chat
 
+import dev.remotecode.ui.common.UiRead
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -12,10 +13,9 @@ import dev.remotecode.RemoteCodeApp
 import dev.remotecode.data.ConnState
 import dev.remotecode.data.ServerConfig
 import dev.remotecode.data.SessionDetailField
-import dev.remotecode.data.connectionIdentity
+import dev.remotecode.data.readOrNull
 import dev.remotecode.data.refreshOnChanges
 import dev.remotecode.i18n.appString
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
@@ -23,8 +23,7 @@ import kotlinx.coroutines.flow.merge
 
 internal class LiveSessionDetail<T> {
     var detail by mutableStateOf<T?>(null)
-    var error by mutableStateOf<String?>(null)
-    var loading by mutableStateOf(true)
+    val reader = UiRead(initiallyLoading = true) { it.message ?: appString(R.string.chat_context_sheet_030) }
     val requests = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
     fun refresh() { requests.tryEmit(Unit) }
 }
@@ -47,30 +46,22 @@ internal fun <T> rememberLiveSessionDetail(
     val state = remember(sessionId, field, server, cwd) { LiveSessionDetail<T>() }
     LaunchedEffect(state, foreground, connection is ConnState.Connected) {
         if (!foreground) return@LaunchedEffect
-        val target = repo.api.server?.takeIf { it.connectionIdentity() == server }
+        val reader = state.reader
+        val target = repo.serverAt(server)
         if (target == null) {
-            state.error = appString(R.string.core_server_not_configured)
-            state.loading = false
+            reader.error = appString(R.string.core_server_not_configured)
+            reader.loading = false
             return@LaunchedEffect
         }
         var firstRead = true
         merge(repo.detailChanges(sessionId, field), state.requests).refreshOnChanges({ intervalMs }) {
-            state.loading = true
-            try {
+            reader.load(clearError = false) {
                 if (firstRead && state.detail == null && cached != null) {
-                    try { state.detail = cached(target) }
-                    catch (e: CancellationException) { throw e }
-                    catch (_: Exception) { /* The fresh read below also works without a saved breakdown. */ }
+                    state.detail = readOrNull { cached(target) }
                 }
                 firstRead = false
                 state.detail = read(target)
-                state.error = null
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                state.error = e.message ?: appString(R.string.chat_context_sheet_030)
-            } finally {
-                state.loading = false
+                reader.error = null
             }
         }
     }

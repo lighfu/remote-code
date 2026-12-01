@@ -10,6 +10,18 @@ import java.util.concurrent.atomic.AtomicReference
 import okhttp3.Headers
 import okio.BufferedSource
 
+internal fun BufferedSource.readDesktopFrameBytes(length: Long): ByteArray =
+    if (length < 0) readByteArray() else ByteArray(length.toInt()).also { readFully(it) }
+
+internal fun BufferedSource.fitsDesktopFrameLength(length: Long, limit: Long, allowUnknown: Boolean = false): Boolean =
+    if (length >= 0) length <= limit else allowUnknown && !request(limit + 1)
+
+private const val desktopHeaderPrefix = "X-Remote-Code-Desktop-"
+internal const val desktopImageMediaType = "image"
+
+internal fun Headers.desktopCursorRevision(): Long? =
+    this[desktopHeaderPrefix + "Cursor-Revision"]?.toLongOrNull()?.takeIf { it >= 0 }
+
 internal data class DesktopCursor(val position: DesktopPoint? = null, val embedded: Boolean = false, val revision: Long? = null)
 
 internal data class FrameHeaders(
@@ -20,32 +32,25 @@ internal data class FrameHeaders(
     val captureMs: Long?,
     val frameAt: Long?,
     val paused: Boolean = false,
+    val validatedAtMs: Long = 0, // Local elapsed time, independent of the PC's capture timestamp.
 ) {
-    companion object {
-        fun read(headers: Headers): FrameHeaders {
-            val prefix = "X-Remote-Code-Desktop-"
-            val layout = headers[prefix + "Layout"]?.takeIf { it.isNotBlank() } ?: throw IOException("Missing desktop layout")
-            val revision = headers[prefix + "Cursor-Revision"]?.toLongOrNull()?.takeIf { it >= 0 }
-            fun point(value: String): DesktopPoint {
-                val xy = value.split(',', limit = 2).map { it.toDoubleOrNull()?.takeIf { n -> n in 0.0..1.0 } }
-                val x = xy.firstOrNull()
-                val y = xy.getOrNull(1)
-                if (x == null || y == null) throw IOException("Invalid desktop cursor")
-                return DesktopPoint(x, y)
-            }
-            val cursor = when (val value = headers[prefix + "Cursor"]) {
-                null, "embedded" -> DesktopCursor(headers[prefix + "Cursor-Position"]?.let(::point), embedded = true, revision = revision)
-                "hidden" -> DesktopCursor(revision = revision)
-                else -> DesktopCursor(point(value), revision = revision)
-            }
-            return FrameHeaders(layout, headers[prefix + "Capture"] ?: "gdi", headers["ETag"], cursor,
-                headers[prefix + "Frame-Ms"]?.toDoubleOrNull()?.takeIf { it.isFinite() && it >= 0 }?.toLong(),
-                headers[prefix + "Frame-At"]?.toLongOrNull()?.takeIf { it > 0 },
-                paused = headers[prefix + "Paused"] == "1")
-        }
-    }
+    fun validates(previous: FrameHeaders?, validator: String? = etag) = validator != null && validator == previous?.etag && layout == previous.layout
+}
 
-    fun validates(previous: FrameHeaders?) = previous != null && etag != null && etag == previous.etag && layout == previous.layout
+internal fun Headers.desktopFrameHeaders(validatedAtMs: Long = 0): FrameHeaders {
+    val layout = this[desktopHeaderPrefix + "Layout"]?.takeIf { it.isNotBlank() } ?: throw IOException("Missing desktop layout")
+    val revision = desktopCursorRevision()
+    fun coordinate(value: String) = value.toDoubleOrNull()?.takeIf { it in 0.0..1.0 } ?: throw IOException("Invalid desktop cursor")
+    fun point(value: String) = DesktopPoint(coordinate(value.substringBefore(',')), coordinate(value.substringAfter(',', "")))
+    val cursor = when (val mode = this[desktopHeaderPrefix + "Cursor"]) {
+        null, "embedded" -> DesktopCursor(this[desktopHeaderPrefix + "Cursor-Position"]?.let(::point), embedded = true, revision = revision)
+        "hidden" -> DesktopCursor(revision = revision)
+        else -> DesktopCursor(point(mode), revision = revision)
+    }
+    return FrameHeaders(layout, this[desktopHeaderPrefix + "Capture"] ?: "gdi", this["ETag"], cursor,
+        this[desktopHeaderPrefix + "Frame-Ms"]?.toDoubleOrNull()?.takeIf { it.isFinite() && it >= 0 }?.toLong(),
+        this[desktopHeaderPrefix + "Frame-At"]?.toLongOrNull()?.takeIf { it > 0 },
+        paused = this[desktopHeaderPrefix + "Paused"] == "1", validatedAtMs = validatedAtMs)
 }
 
 internal data class DesktopFrame(
@@ -65,9 +70,9 @@ internal fun supportsFrameDimensions(width: Int, height: Int, native: Boolean): 
     return width in 1..edge && height in 1..edge && width.toLong() * height <= 32L * 1024 * 1024
 }
 
-internal fun frameByteLimit(native: Boolean, codec: String): Long {
+internal fun DesktopCapture.byteLimit(): Long {
     val limitMiB = when {
-        native -> 132L  // Includes row filters and PNG framing for 32 M pixels at 4 bytes/pixel.
+        resolution == DesktopResolution.Native -> 132L  // Includes row filters and PNG framing for 32 M pixels at 4 bytes/pixel.
         codec == "png" -> 32L
         else -> 12L
     }
@@ -75,15 +80,14 @@ internal fun frameByteLimit(native: Boolean, codec: String): Long {
 }
 
 internal data class EncodedDesktopFrame(
-    val bytes: ByteArray, val headers: FrameHeaders, val receivedAtMs: Long,
+    val bytes: ByteArray, val headers: FrameHeaders,
     val regions: List<DesktopRegion> = emptyList(), val baseETag: String? = null,
     val receivedPayloadBytes: Long = bytes.size.toLong(),
 ) {
     // Both packets have already passed wire ETag validation. An independent keyframe or
     // a patch replacing every affected pixel makes decoding the older packet redundant.
     fun replacedBy(next: EncodedDesktopFrame): EncodedDesktopFrame? = when {
-        bytes === next.bytes -> copy(headers = next.headers, receivedAtMs = next.receivedAtMs,
-            receivedPayloadBytes = next.receivedPayloadBytes)
+        bytes === next.bytes -> copy(headers = next.headers, receivedPayloadBytes = next.receivedPayloadBytes)
         next.regions.isEmpty() -> next
         regions.isNotEmpty() && next.baseETag == headers.etag && next.headers.layout == headers.layout &&
             regions.all { old -> next.regions.any { it.covers(old) } } -> next.copy(baseETag = baseETag)
@@ -112,16 +116,14 @@ internal fun <T> allocateDesktopFrame(strings: AppStringResolver, block: () -> T
     throw ApiException(strings.text(R.string.desktop_frame_too_large))
 }
 
-internal fun decodeDesktopFrame(
-    bytes: ByteArray, headers: FrameHeaders, codec: String, resolution: DesktopResolution, strings: AppStringResolver,
+internal fun DesktopCapture.decodeFrame(
+    bytes: ByteArray, headers: FrameHeaders, strings: AppStringResolver,
     regions: List<DesktopRegion> = emptyList(), previous: DesktopImage? = null, receivedPayloadBytes: Long = bytes.size.toLong(),
-    decodeColor: DesktopDecodeColor = DesktopDecodeColor.Auto,
-    compression: DesktopCompression? = null,
 ): DesktopFrame {
     val start = System.nanoTime()
     val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
-    if (options.outMimeType != "image/$codec" || options.outWidth <= 0 || options.outHeight <= 0)
+    if (options.outMimeType != "$desktopImageMediaType/$codec" || options.outWidth <= 0 || options.outHeight <= 0)
         throw ApiException(strings.text(R.string.desktop_invalid_frame))
     val highColor = decodeColor.uses32Bit(codec, resolution)
     val pixelBytes = options.outWidth.toLong() * options.outHeight * if (highColor) 4 else 2
@@ -161,29 +163,27 @@ internal class DesktopFrameReader(
             builder.add(line.substringBefore(':'), line.substringAfter(':').trim())
         }
         val headers = builder.build()
-        val meta = FrameHeaders.read(headers)
-        val prefix = "X-Remote-Code-Desktop-"
-        val regions = DesktopRegion.parse(headers[prefix + "Region"], headers[prefix + "Regions"])
-        val baseETag = headers[prefix + "Base-ETag"]
+        val meta = headers.desktopFrameHeaders()
+        val regions = DesktopRegion.parse(headers[desktopHeaderPrefix + "Region"], headers[desktopHeaderPrefix + "Regions"])
+        val baseETag = headers[desktopHeaderPrefix + "Base-ETag"]
         if (regions.isNotEmpty()) {
-            val old = previous?.headers
-            if (!allowRegions || old == null || baseETag.isNullOrBlank() || old.etag != baseETag ||
-                meta.etag.isNullOrBlank() || meta.etag == baseETag || meta.layout != old.layout)
+            if (!allowRegions || baseETag.isNullOrBlank() || !meta.validates(previous?.headers, baseETag) ||
+                meta.etag.isNullOrBlank() || meta.etag == baseETag)
                 throw IOException("Desktop patch requires its preceding image")
         } else if (baseETag != null) throw IOException("Unexpected desktop patch validator")
         val length = headers["Content-Length"]?.toLongOrNull() ?: throw IOException("Missing desktop frame length")
-        if (length !in 0..limit) throw IOException("Invalid desktop frame length")
+        if (!source.fitsDesktopFrameLength(length, limit)) throw IOException("Invalid desktop frame length")
         if (meta.paused && length != 0L) throw IOException("Paused desktop stream included an image")
         if (previous?.headers?.paused == true && !meta.paused && (length == 0L || regions.isNotEmpty()))
             throw IOException("Desktop stream resumed without a full image")
         val receivedAt = now()
         val bytes = when {
-            length > 0 && headers["Content-Type"] == "image/$codec" -> ByteArray(length.toInt()).also { source.readFully(it) }
+            length > 0 && headers["Content-Type"] == "$desktopImageMediaType/$codec" -> source.readDesktopFrameBytes(length)
             length == 0L && regions.isEmpty() && headers["Content-Type"] == "application/octet-stream" && meta.validates(previous?.headers) -> previous!!.bytes
             else -> throw IOException("Invalid desktop frame")
         }
         val total = (previous?.receivedPayloadBytes ?: 0L) + length
         if (length > 0) onPayloadBytes(length.toInt())
-        return EncodedDesktopFrame(bytes, meta, receivedAt, regions, baseETag, total).also { previous = it }
+        return EncodedDesktopFrame(bytes, meta.copy(validatedAtMs = receivedAt), regions, baseETag, total).also { previous = it }
     }
 }

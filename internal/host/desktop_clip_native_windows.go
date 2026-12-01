@@ -70,14 +70,8 @@ func (ids clipPrivacyIDs) allowsTransfer() bool {
 	if size, _, _ := clipSize.Call(block); size < 4 {
 		return false
 	}
-	address, _, _ := clipLock.Call(block)
-	if address == 0 {
-		return false
-	}
-	defer clipUnlock.Call(block)
 	var allow uint32
-	clipCopy.Call(uintptr(unsafe.Pointer(&allow)), address, 4)
-	return allow == 1
+	return copyClipboardMemory(block, unsafe.Pointer(&allow), 4, false) && allow == 1
 }
 
 func clipboardSequence() uint32 {
@@ -98,6 +92,20 @@ func openDesktopClipboard(owner uintptr) error {
 	return errors.New("Windows clipboard is busy")
 }
 
+func copyClipboardMemory(block uintptr, data unsafe.Pointer, size uintptr, write bool) bool {
+	address, _, _ := clipLock.Call(block)
+	if address == 0 {
+		return false
+	}
+	defer clipUnlock.Call(block)
+	if write {
+		clipCopy.Call(address, uintptr(data), size)
+	} else {
+		clipCopy.Call(uintptr(data), address, size)
+	}
+	return true
+}
+
 // Global blocks may include allocator padding. Only bytes before the first
 // UTF-16 terminator are text. Each normalized LF can occupy two Windows units.
 func readClipboardBlock(block uintptr) (*string, bool, error) {
@@ -105,13 +113,10 @@ func readClipboardBlock(block uintptr) (*string, bool, error) {
 	if size < 2 {
 		return nil, false, errors.New("Invalid Windows clipboard text")
 	}
-	address, _, _ := clipLock.Call(block)
-	if address == 0 {
+	units := make([]uint16, min(size/2, 2*desktopClipboardLimit+1))
+	if !copyClipboardMemory(block, unsafe.Pointer(&units[0]), uintptr(len(units)*2), false) {
 		return nil, false, errors.New("Windows clipboard text could not be locked")
 	}
-	defer clipUnlock.Call(block)
-	units := make([]uint16, min(size/2, 2*desktopClipboardLimit+1))
-	clipCopy.Call(uintptr(unsafe.Pointer(&units[0])), address, uintptr(len(units)*2))
 	end := slices.Index(units, uint16(0))
 	if end < 0 {
 		if len(units) > 2*desktopClipboardLimit {
@@ -127,42 +132,39 @@ func readClipboardBlock(block uintptr) (*string, bool, error) {
 }
 
 func desktopClipboardRead(after *uint32) (desktopClip, error) {
-	leave, err := enterInteractiveDesktop()
-	if err != nil {
-		return desktopClip{}, err
-	}
-	defer leave()
-	result := desktopClip{Sequence: clipboardSequence()}
-	if after == nil || *after == result.Sequence {
-		return result, nil
-	}
-	privacy, err := clipPrivacyFormats()
-	if err != nil {
-		return desktopClip{}, err
-	}
-	if err = openDesktopClipboard(0); err != nil {
-		return desktopClip{}, err
-	}
-	defer clipClose.Call()
-	result.Sequence = clipboardSequence()
-	if *after == result.Sequence {
-		return result, nil
-	}
-	if !privacy.allowsTransfer() {
+	return withInteractiveDesktop(func() (desktopClip, error) {
+		result := desktopClip{Sequence: clipboardSequence()}
+		if after == nil || *after == result.Sequence {
+			return result, nil
+		}
+		privacy, err := clipPrivacyFormats()
+		if err != nil {
+			return desktopClip{}, err
+		}
+		if err = openDesktopClipboard(0); err != nil {
+			return desktopClip{}, err
+		}
+		defer clipClose.Call()
 		result.Sequence = clipboardSequence()
-		return result, nil
-	}
-	if available, _, _ := clipHasFormat.Call(cfUnicodeText); available == 0 {
-		return result, nil
-	}
-	block, _, _ := clipGet.Call(cfUnicodeText)
-	if block == 0 {
-		return desktopClip{}, errors.New("Windows clipboard text is unavailable")
-	}
-	result.Text, result.TooLarge, err = readClipboardBlock(block)
-	// GetClipboardData can cause a delayed-rendering owner to advance the revision.
-	result.Sequence = clipboardSequence()
-	return result, err
+		if *after == result.Sequence {
+			return result, nil
+		}
+		if !privacy.allowsTransfer() {
+			result.Sequence = clipboardSequence()
+			return result, nil
+		}
+		if available, _, _ := clipHasFormat.Call(cfUnicodeText); available == 0 {
+			return result, nil
+		}
+		block, _, _ := clipGet.Call(cfUnicodeText)
+		if block == 0 {
+			return desktopClip{}, errors.New("Windows clipboard text is unavailable")
+		}
+		result.Text, result.TooLarge, err = readClipboardBlock(block)
+		// GetClipboardData can cause a delayed-rendering owner to advance the revision.
+		result.Sequence = clipboardSequence()
+		return result, err
+	}, nil)
 }
 
 func makeClipboardBlock(text string) (uintptr, error) {
@@ -179,13 +181,10 @@ func makeClipboardBlock(text string) (uintptr, error) {
 	if block == 0 {
 		return 0, errors.New("Windows could not allocate clipboard memory")
 	}
-	address, _, _ := clipLock.Call(block)
-	if address == 0 {
+	if !copyClipboardMemory(block, unsafe.Pointer(&units[0]), size, true) {
 		clipFree.Call(block)
 		return 0, errors.New("Windows could not lock clipboard memory")
 	}
-	clipCopy.Call(address, uintptr(unsafe.Pointer(&units[0])), size)
-	clipUnlock.Call(block)
 	return block, nil
 }
 
@@ -203,56 +202,53 @@ func newClipboardWindow() (uintptr, error) {
 }
 
 func desktopClipboardWrite(expected uint32, text string) (desktopClip, error) {
-	leave, err := enterInteractiveDesktop()
-	if err != nil {
-		return desktopClip{}, err
-	}
-	defer leave()
-	block, err := makeClipboardBlock(text)
-	if err != nil {
-		return desktopClip{}, err
-	}
-	defer func() {
-		if block != 0 {
-			clipFree.Call(block)
+	return withInteractiveDesktop(func() (desktopClip, error) {
+		block, err := makeClipboardBlock(text)
+		if err != nil {
+			return desktopClip{}, err
 		}
-	}()
-	window, err := newClipboardWindow()
-	if err != nil {
-		return desktopClip{}, err
-	}
-	defer clipDestroyWindow.Call(window)
-	if err = openDesktopClipboard(window); err != nil {
-		return desktopClip{}, err
-	}
-	open := true
-	defer func() {
-		if open {
-			clipClose.Call()
+		defer func() {
+			if block != 0 {
+				clipFree.Call(block)
+			}
+		}()
+		window, err := newClipboardWindow()
+		if err != nil {
+			return desktopClip{}, err
 		}
-	}()
-	if clipboardSequence() != expected {
-		return desktopClip{}, &HTTPError{http.StatusConflict, "Windows clipboard changed"}
-	}
-	if ok, _, _ := clipEmpty.Call(); ok == 0 {
-		return desktopClip{}, errors.New("Could not open Windows clipboard for writing")
-	}
-	if ok, _, _ := clipSet.Call(cfUnicodeText, block); ok == 0 {
-		return desktopClip{}, errors.New("Could not write Windows clipboard text")
-	}
-	block = 0 // Windows now owns the movable memory.
-	// Windows synthesizes formats on close and advances the sequence again.
-	// Reacquire the lock and verify ownership before acknowledging that revision.
-	if ok, _, _ := clipClose.Call(); ok == 0 {
-		return desktopClip{}, errors.New("Could not finish updating the Windows clipboard")
-	}
-	open = false
-	if err = openDesktopClipboard(window); err != nil {
-		return desktopClip{}, &HTTPError{http.StatusConflict, "Windows clipboard changed"}
-	}
-	open = true
-	if owner, _, _ := clipOwner.Call(); owner != window {
-		return desktopClip{}, &HTTPError{http.StatusConflict, "Windows clipboard changed"}
-	}
-	return desktopClip{Sequence: clipboardSequence()}, nil
+		defer clipDestroyWindow.Call(window)
+		if err = openDesktopClipboard(window); err != nil {
+			return desktopClip{}, err
+		}
+		open := true
+		defer func() {
+			if open {
+				clipClose.Call()
+			}
+		}()
+		if clipboardSequence() != expected {
+			return desktopClip{}, &HTTPError{http.StatusConflict, "Windows clipboard changed"}
+		}
+		if ok, _, _ := clipEmpty.Call(); ok == 0 {
+			return desktopClip{}, errors.New("Could not open Windows clipboard for writing")
+		}
+		if ok, _, _ := clipSet.Call(cfUnicodeText, block); ok == 0 {
+			return desktopClip{}, errors.New("Could not write Windows clipboard text")
+		}
+		block = 0 // Windows now owns the movable memory.
+		// Windows synthesizes formats on close and advances the sequence again.
+		// Reacquire the lock and verify ownership before acknowledging that revision.
+		if ok, _, _ := clipClose.Call(); ok == 0 {
+			return desktopClip{}, errors.New("Could not finish updating the Windows clipboard")
+		}
+		open = false
+		if err = openDesktopClipboard(window); err != nil {
+			return desktopClip{}, &HTTPError{http.StatusConflict, "Windows clipboard changed"}
+		}
+		open = true
+		if owner, _, _ := clipOwner.Call(); owner != window {
+			return desktopClip{}, &HTTPError{http.StatusConflict, "Windows clipboard changed"}
+		}
+		return desktopClip{Sequence: clipboardSequence()}, nil
+	}, nil)
 }

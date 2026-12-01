@@ -1,5 +1,7 @@
 package dev.remotecode.ui.settings
 
+import dev.remotecode.ui.common.BackScaffold
+import dev.remotecode.ui.common.UiRead
 import dev.remotecode.R
 
 import dev.remotecode.i18n.appString
@@ -24,7 +26,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.AccountTree
 import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.Bolt
@@ -44,14 +45,11 @@ import androidx.compose.material.icons.rounded.WifiOff
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -86,17 +84,17 @@ import dev.remotecode.data.resolveSelection
 import dev.remotecode.data.routeLabel
 import dev.remotecode.data.routesFor
 import dev.remotecode.ui.common.BrandIcon
-import kotlinx.coroutines.CancellationException
 import java.text.DateFormat
 import java.util.Date
 
-private data class ControlPurpose(val id: String, val label: String, val icon: ImageVector)
+private data class ControlChoice(val id: String, val label: String, val icon: ImageVector)
+private data class ControlPathFilter(val providerId: String? = null, val modeId: String? = null, val purpose: String = "operate")
 
-private val controlPurposes: List<ControlPurpose> get() = listOf(
-    ControlPurpose("operate", appString(R.string.screen_control_paths_001), Icons.Rounded.Bolt),
-    ControlPurpose("history", appString(R.string.screen_control_paths_002), Icons.Rounded.Description),
-    ControlPurpose("usage", appString(R.string.screen_control_paths_003), Icons.Rounded.AccountTree),
-    ControlPurpose("auth", appString(R.string.screen_control_paths_004), Icons.Rounded.Lock),
+private val controlPurposes get() = listOf(
+    ControlChoice("operate", appString(R.string.screen_control_paths_001), Icons.Rounded.Bolt),
+    ControlChoice("history", appString(R.string.screen_control_paths_002), Icons.Rounded.Description),
+    ControlChoice("usage", appString(R.string.screen_control_paths_003), Icons.Rounded.AccountTree),
+    ControlChoice("auth", appString(R.string.screen_control_paths_004), Icons.Rounded.Lock),
 )
 
 @Composable
@@ -110,55 +108,41 @@ fun ControlPathsScreen(onBack: () -> Unit) {
     val connected = connection == ConnState.Connected
     // 接続先の切替時に旧 PC の情報を破棄する。
     var snapshot by remember(identity) { mutableStateOf<ControlPathsSnapshot?>(null) }
-    var loading by remember(identity) { mutableStateOf(false) }
-    var error by remember(identity) { mutableStateOf<String?>(null) }
+    val read = remember(identity) {
+        UiRead { e ->
+            appString(when ((e as? ApiException)?.code) {
+                404 -> R.string.screen_control_paths_005
+                401 -> R.string.screen_control_paths_006
+                else -> R.string.screen_control_paths_007
+            })
+        }
+    }
     var refresh by remember { mutableIntStateOf(0) }
-    var providerId by remember(identity) { mutableStateOf<String?>(null) }
-    var modeId by remember(identity) { mutableStateOf<String?>(null) }
-    var purposeId by remember(identity) { mutableStateOf("operate") }
+    var filter by remember(identity) { mutableStateOf(ControlPathFilter()) }
 
     LaunchedEffect(identity, connected, refresh) {
         if (identity == null || !connected) {
-            loading = false
+            read.loading = false
             return@LaunchedEffect
         }
-        loading = true
-        error = null
-        try {
+        read.load {
             val value = repo.api.controlPaths()
             if (repo.settings.value?.server?.connectionIdentity() == identity) snapshot = value
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            error = when {
-                e is ApiException && e.code == 404 -> appString(R.string.screen_control_paths_005)
-                e is ApiException && e.code == 401 -> appString(R.string.screen_control_paths_006)
-                else -> appString(R.string.screen_control_paths_007)
-            }
-        } finally {
-            loading = false
         }
     }
 
-    val selection = snapshot?.resolveSelection(providerId, modeId)
-    val provider = snapshot?.providers?.find { it.id == selection?.providerId }
-    val mode = provider?.modes?.find { it.id == selection?.modeId }
-    val routes = provider?.routesFor(selection?.modeId, purposeId).orEmpty()
+    val selection = snapshot?.resolveSelection(filter.providerId, filter.modeId)
+    val provider = selection?.provider
+    val mode = selection?.mode
+    val routes = provider?.routesFor(mode?.id, filter.purpose).orEmpty()
+    val loading = read.loading
 
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = { Text(stringResource(R.string.screen_control_paths_008)) },
-                navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, stringResource(R.string.screen_control_paths_009)) } },
-                actions = {
-                    IconButton(onClick = { refresh++ }, enabled = connected && !loading) {
-                        if (loading) CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
-                        else Icon(Icons.Rounded.Refresh, stringResource(R.string.screen_control_paths_010))
-                    }
-                },
-            )
-        },
-    ) { padding ->
+    BackScaffold(R.string.screen_control_paths_008, onBack, R.string.screen_control_paths_009, actions = {
+        IconButton(onClick = { refresh++ }, enabled = connected && !loading) {
+            if (loading) CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
+            else Icon(Icons.Rounded.Refresh, stringResource(R.string.screen_control_paths_010))
+        }
+    }) { padding ->
         LazyColumn(
             modifier = Modifier.fillMaxSize().padding(padding),
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
@@ -184,7 +168,7 @@ fun ControlPathsScreen(onBack: () -> Unit) {
                     Icons.Rounded.WifiOff,
                 )
             }
-            error?.let { message -> item { ControlNotice(message, isError = true) } }
+            read.error?.let { message -> item { ControlNotice(message, isError = true) } }
             if (loading && snapshot == null) item {
                 Row(Modifier.fillMaxWidth().padding(16.dp), horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
                     CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
@@ -192,37 +176,37 @@ fun ControlPathsScreen(onBack: () -> Unit) {
                     Text(stringResource(R.string.screen_control_paths_016), style = MaterialTheme.typography.bodyMedium)
                 }
             }
-            snapshot?.let { catalog ->
-                if (catalog.providers.isEmpty()) item { ControlNotice(appString(R.string.screen_control_paths_017)) }
-                else item {
-                    ControlProviderTabs(catalog.providers, selection?.providerId) { selected ->
-                        providerId = selected
-                        modeId = null
+            val catalog = snapshot
+            if (catalog != null) item {
+                if (catalog.providers.isEmpty()) ControlNotice(appString(R.string.screen_control_paths_017))
+                else {
+                    ControlProviderTabs(catalog.providers, provider?.id) { selected ->
+                        filter = filter.copy(providerId = selected, modeId = null)
                     }
                 }
             }
             provider?.let { selectedProvider ->
                 if (selectedProvider.modes.isNotEmpty()) item {
-                    ControlModeSelector(selectedProvider.modes, mode) { modeId = it }
+                    ControlModeSelector(selectedProvider.modes, mode) { filter = filter.copy(modeId = it) }
                 }
                 item {
-                    ControlPurposeSelector(purposeId) { purposeId = it }
+                    ChoiceChips(controlPurposes, { filter.purpose == it.id }, { it.label },
+                        icon = { it.icon }, verticalArrangement = Arrangement.spacedBy(0.dp),
+                    ) {
+                        filter = filter.copy(purpose = it.id)
+                    }
                 }
                 if (routes.isEmpty()) item {
                     ControlNotice(appString(R.string.screen_control_paths_018))
                 }
-                itemsIndexed(routes, key = { index, flow -> "${selectedProvider.id}/${selection?.modeId}/$purposeId/$index/${flow.id}" }) { _, flow ->
+                itemsIndexed(routes, key = { index, flow -> "${selectedProvider.id}/${mode?.id}/${filter.purpose}/$index/${flow.id}" }) { _, flow ->
                     ControlRouteDiagram(flow)
                 }
                 if (selectedProvider.notes.isNotEmpty()) item {
                     ControlNotes(selectedProvider.notes, appString(R.string.screen_control_paths_019))
                 }
                 item {
-                    Text(
-                        stringResource(R.string.screen_control_paths_020),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                    Hint(stringResource(R.string.screen_control_paths_020), Modifier)
                 }
             }
             item { Spacer(Modifier.height(12.dp)) }
@@ -251,7 +235,7 @@ private fun ControlConnectionCard(connection: ConnState, route: String?, host: S
             Text(status, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
             if (connected) {
                 val protocol = if (route?.startsWith("https://") == true) "HTTPS / WSS" else "HTTP / WebSocket"
-                Text(stringResource(R.string.screen_control_paths_026, protocol), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Hint(stringResource(R.string.screen_control_paths_026, protocol), Modifier)
             }
         }
     }
@@ -282,16 +266,10 @@ private fun ControlProviderTabs(providers: List<ControlProvider>, selectedId: St
 private fun ControlModeSelector(modes: List<ControlMode>, selected: ControlMode?, onSelect: (String) -> Unit) {
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text(stringResource(R.string.screen_control_paths_027), style = MaterialTheme.typography.titleSmall, modifier = Modifier.semantics { heading() })
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(0.dp)) {
-            modes.forEach { mode ->
-                FilterChip(
-                    selected = mode.id == selected?.id,
-                    onClick = { onSelect(mode.id) },
-                    label = { Text(localizedControlPathText(mode.label)) },
-                    leadingIcon = { Icon(if (mode.availability == "readOnly") Icons.Rounded.Description else Icons.Rounded.AccountTree, null, Modifier.size(18.dp)) },
-                )
-            }
-        }
+        ChoiceChips(modes, { selected?.id == it.id }, { localizedControlPathText(it.label) },
+            icon = { if (it.availability == "readOnly") Icons.Rounded.Description else Icons.Rounded.AccountTree },
+            verticalArrangement = Arrangement.spacedBy(0.dp),
+        ) { onSelect(it.id) }
         selected?.let { mode ->
             Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)) {
                 Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -302,21 +280,6 @@ private fun ControlModeSelector(modes: List<ControlMode>, selected: ControlMode?
                     if (mode.description.isNotBlank()) Text(localizedControlPathText(mode.description), style = MaterialTheme.typography.bodyMedium)
                 }
             }
-        }
-    }
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun ControlPurposeSelector(selected: String, onSelect: (String) -> Unit) {
-    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(0.dp)) {
-        controlPurposes.forEach { purpose ->
-            FilterChip(
-                selected = selected == purpose.id,
-                onClick = { onSelect(purpose.id) },
-                label = { Text(purpose.label) },
-                leadingIcon = { Icon(purpose.icon, null, Modifier.size(18.dp)) },
-            )
         }
     }
 }
@@ -395,7 +358,7 @@ private fun ControlNotes(notes: List<String>, title: String? = null) {
         notes.forEach { note ->
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Icon(Icons.Rounded.Info, null, Modifier.padding(top = 2.dp).size(16.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                Text(localizedControlPathText(note), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f))
+                Hint(localizedControlPathText(note), Modifier.weight(1f))
             }
         }
     }
@@ -416,10 +379,9 @@ private fun ControlNotice(message: String, icon: ImageVector = Icons.Rounded.Inf
 
 private fun controlStepIcon(kind: String): ImageVector = when (kind) {
     "app" -> Icons.Rounded.Smartphone
-    "host" -> Icons.Rounded.Computer
+    "host", "desktop" -> Icons.Rounded.Computer
     "sdk" -> Icons.Rounded.Code
     "cli" -> Icons.Rounded.Terminal
-    "desktop" -> Icons.Rounded.Computer
     "file" -> Icons.Rounded.Folder
     "cloud" -> Icons.Rounded.Cloud
     "auth" -> Icons.Rounded.Lock

@@ -1,5 +1,7 @@
 package dev.remotecode.ui.chat
 
+import dev.remotecode.ui.common.rememberPreviewRead
+import dev.remotecode.ui.common.TextButtonDialog
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -28,7 +30,6 @@ import dev.remotecode.data.LinkFileInfo
 import dev.remotecode.data.ServerConfig
 import dev.remotecode.data.connectionIdentity
 import dev.remotecode.ui.theme.Mono
-import kotlinx.coroutines.CancellationException
 
 @Composable
 internal fun HexViewer(file: LinkFileInfo, sessionId: String, server: ServerConfig, onReload: () -> Unit) {
@@ -48,19 +49,11 @@ internal fun HexViewer(file: LinkFileInfo, sessionId: String, server: ServerConf
     var etag by remember(file, server) { mutableStateOf<String?>(null) }
     val page = hexPageStart(address)
     val count = minOf(HEX_PAGE_BYTES.toLong(), file.size - page).toInt()
-    var data by remember(file, server, page) { mutableStateOf<ByteArray?>(null) }
-    var error by remember(file, server, page) { mutableStateOf<String?>(null) }
     val failureText = stringResource(R.string.chat_link_sheet_013)
-    LaunchedEffect(file, server, page) {
-        try {
-            val result = repo.api.fileHexPage(file.path, sessionId, page, count, file.size, server, etag)
-            etag = result.etag
-            data = result.bytes
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            error = e.localizedMessage ?: failureText
-        }
+    val preview = rememberPreviewRead(file, server, page, failure = { it.localizedMessage ?: failureText }) {
+        val result = repo.api.fileHexPage(file.path, sessionId, page, count, file.size, server, etag)
+        etag = result.etag
+        result.bytes
     }
     val digits = maxOf(8, (file.size - 1).toString(16).length)
     Column(Modifier.fillMaxSize()) {
@@ -78,10 +71,10 @@ internal fun HexViewer(file: LinkFileInfo, sessionId: String, server: ServerConf
             }
         }
         HorizontalDivider()
-        val loaded = data
+        val loaded = preview.value
         when {
-            error != null -> Column(Modifier.padding(16.dp)) {
-                Text(error.orEmpty(), color = MaterialTheme.colorScheme.error)
+            preview.error != null -> Column(Modifier.padding(16.dp)) {
+                Text(preview.error, color = MaterialTheme.colorScheme.error)
                 TextButton(onClick = onReload) { Text(stringResource(R.string.hex_reload)) }
             }
             loaded == null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
@@ -136,16 +129,17 @@ internal fun HexViewer(file: LinkFileInfo, sessionId: String, server: ServerConf
     if (showJump) {
         var input by rememberSaveable { mutableStateOf("") }
         val target = parseHexOffset(input, file.size)
-        AlertDialog(onDismissRequest = { showJump = false }, title = { Text(stringResource(R.string.hex_jump)) },
-            text = {
-                OutlinedTextField(value = input, onValueChange = { input = it }, singleLine = true,
-                    label = { Text(stringResource(R.string.hex_offset)) },
-                    supportingText = { Text(stringResource(R.string.hex_offset_hint, "0x" + hexAddress(file.size - 1, 1))) },
-                    isError = input.isNotBlank() && target == null)
-            },
-            confirmButton = { TextButton(enabled = target != null, onClick = {
+        TextButtonDialog(
+            onDismiss = { showJump = false }, title = stringResource(R.string.hex_jump),
+            confirmLabel = R.string.hex_jump, dismissLabel = R.string.cross_session_cancel,
+            enabled = target != null, onConfirm = {
                 if (target != null) { address = target; jumpNumber++; showJump = false }
-            }) { Text(stringResource(R.string.hex_jump)) } },
-            dismissButton = { TextButton(onClick = { showJump = false }) { Text(stringResource(R.string.cross_session_cancel)) } })
+            },
+        ) {
+            OutlinedTextField(value = input, onValueChange = { input = it }, singleLine = true,
+                label = { Text(stringResource(R.string.hex_offset)) },
+                supportingText = { Text(stringResource(R.string.hex_offset_hint, "0x" + hexAddress(file.size - 1, 1))) },
+                isError = input.isNotBlank() && target == null)
+        }
     }
 }

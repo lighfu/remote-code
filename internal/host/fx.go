@@ -7,7 +7,6 @@ import (
 	"io"
 	"math"
 	"net/http"
-	"os"
 	"path/filepath"
 	"sync"
 	"time"
@@ -32,37 +31,29 @@ func fxValidRate(rate float64) bool {
 }
 
 func (f *fxRates) restore(data string) {
-	raw, err := os.ReadFile(filepath.Join(data, "fx-usdjpy.json"))
-	if err != nil {
-		return
-	}
-	var saved fxQuote
-	if json.Unmarshal(raw, &saved) == nil && fxValidRate(saved.Rate) && !saved.At.IsZero() && !saved.At.After(time.Now()) {
+	saved, err := readJSONFile[fxQuote](filepath.Join(data, "fx-usdjpy.json"))
+	if err == nil && fxValidRate(saved.Rate) && !saved.At.IsZero() && !saved.At.After(time.Now()) {
 		f.quote = saved
 	}
 }
 
-func (f *fxRates) usdJpy(fallback float64) float64 {
+// Read the legacy JPY number and the rates table from the same quote.
+func (f *fxRates) usdSnapshot(fallback float64) (float64, map[string]float64) {
 	f.mu.RLock()
-	defer f.mu.RUnlock()
-	if f.quote.Rate > 0 {
-		return f.quote.Rate
+	quote := f.quote
+	f.mu.RUnlock()
+	if quote.Rate > 0 {
+		fallback = quote.Rate
 	}
-	return fallback
-}
-
-// Published tables are immutable. Older caches contain a JPY quote only.
-func (f *fxRates) usdRates() map[string]float64 {
-	f.mu.RLock()
-	defer f.mu.RUnlock()
-	if len(f.quote.Rates) != 0 {
-		return f.quote.Rates
+	if len(quote.Rates) != 0 {
+		return fallback, quote.Rates
 	}
+	// Older caches contain only a JPY quote.
 	rates := map[string]float64{"USD": 1}
-	if fxValidRate(f.quote.Rate) {
-		rates["JPY"] = f.quote.Rate
+	if fxValidRate(quote.Rate) {
+		rates["JPY"] = quote.Rate
 	}
-	return rates
+	return fallback, rates
 }
 
 func (f *fxRates) refreshLoop(ctx context.Context, data string) {
@@ -82,12 +73,8 @@ func (f *fxRates) refreshLoop(ctx context.Context, data string) {
 				delay = fxLifetime
 			}
 		}
-		timer := time.NewTimer(delay)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
+		if !waitForRetry(ctx, delay) {
 			return
-		case <-timer.C:
 		}
 	}
 }

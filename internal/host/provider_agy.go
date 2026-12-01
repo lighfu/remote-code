@@ -1,9 +1,9 @@
 package host
 
 import (
+	"cmp"
 	"context"
 	"fmt"
-	"math"
 	"regexp"
 	"slices"
 	"strconv"
@@ -15,6 +15,7 @@ const agyQuestionMethod = "agy/ask_question"
 
 var agyQuestionTitle = regexp.MustCompile(`\bask_question\b`)
 var agyWindowsPath = regexp.MustCompile(`^/[A-Za-z]:`)
+var agyModelSuffix = regexp.MustCompile(`-(low|medium|high|xhigh)$`)
 
 func agyToolName(kind, title string) string {
 	switch kind {
@@ -73,35 +74,49 @@ func agyDiff(oldText, newText string) string {
 	if newCount == 0 {
 		newLine--
 	}
-	diff := []string{fmt.Sprintf("@@ -%d,%d +%d,%d @@", oldLine, oldCount, newLine, newCount)}
-	for _, line := range before[first:start] {
-		diff = append(diff, " "+line)
-	}
-	for _, line := range before[start:endBefore] {
-		diff = append(diff, "-"+line)
-	}
-	for _, line := range after[start:endAfter] {
-		diff = append(diff, "+"+line)
-	}
-	for _, line := range before[endBefore : endBefore+tail] {
-		diff = append(diff, " "+line)
-	}
+	var diff strings.Builder
+	fmt.Fprintf(&diff, "@@ -%d,%d +%d,%d @@", oldLine, oldCount, newLine, newCount)
+	appendDiffLines(&diff, " ", slices.Values(before[first:start]))
+	appendDiffLines(&diff, "-", slices.Values(before[start:endBefore]))
+	appendDiffLines(&diff, "+", slices.Values(after[start:endAfter]))
+	appendDiffLines(&diff, " ", slices.Values(before[endBefore:endBefore+tail]))
 	if strings.HasSuffix(oldText, "\n") != strings.HasSuffix(newText, "\n") {
-		diff = append(diff, `\ newline at EOF changed`)
+		diff.WriteString("\n\\ newline at EOF changed")
 	}
-	return strings.Join(diff, "\n")
+	return diff.String()
 }
 
 func (p *nativeProvider) closeAgyStreams(sid string, r *nativeSession) {
 	r.mu.Lock()
-	text, thought := r.text, r.thought
-	r.text, r.thought = "", ""
-	r.mu.Unlock()
-	for _, id := range []string{text, thought} {
-		if id != "" {
-			p.store.Patch(sid, id, M{"streaming": false})
+	defer r.mu.Unlock()
+	p.endAgyStream(sid, &r.text)
+	p.endAgyStream(sid, &r.thought)
+}
+
+func (p *nativeProvider) endAgyStream(sid string, stream *string) {
+	if *stream != "" {
+		p.store.Patch(sid, *stream, M{"streaming": false})
+		*stream = ""
+	}
+}
+
+func (p *nativeProvider) appendAgyStream(sid string, r *nativeSession, text string, thinking bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	stream, previous, kind := &r.text, &r.thought, "assistant"
+	if thinking {
+		stream, previous, kind = previous, stream, "thinking"
+	}
+	if *stream == "" {
+		if thinking {
+			p.endAgyStream(sid, previous)
+		}
+		*stream = S(p.store.Add(sid, M{"kind": kind, "text": "", "streaming": true}), "id")
+		if !thinking {
+			p.endAgyStream(sid, previous)
 		}
 	}
+	p.store.Delta(sid, *stream, "text", text)
 }
 
 func (p *nativeProvider) sendAgyPrompt(sid string, r *nativeSession, input []any) {
@@ -138,77 +153,36 @@ func (p *nativeProvider) sendAgyPrompt(sid string, r *nativeSession, input []any
 }
 
 func (p *nativeProvider) addAgyQuestion(sid, id string, input M) bool {
-	questions := providerQuestionRows(input, false)
+	questions := providerQuestionRows(input, false, "text")
 	if len(questions) == 0 {
 		return false
-	}
-	for i, row := range providerRows(input["questions"]) {
-		options, _ := row["options"].([]any)
-		display := providerRows(questions[i]["options"])
-		for j, option := range options {
-			if S(display[j], "label") == "" {
-				display[j]["label"] = S(providerMap(option), "text")
-			}
-		}
 	}
 	if p.store.hasEntry(sid, id) {
 		return true
 	}
 	requestID := NewID()
-	q := nativePending{sid: sid, entry: id, method: agyQuestionMethod, input: input}
-	p.mu.Lock()
-	p.pending[requestID] = q
-	p.mu.Unlock()
-	p.store.Add(sid, M{"id": id, "kind": "question", "requestId": requestID, "questions": questions, "status": "pending"})
-	p.refreshPendingState(sid)
+	p.addPending(requestID, nativePending{sid: sid, method: agyQuestionMethod, input: input}, M{"id": id, "kind": "question", "requestId": requestID, "questions": questions, "status": "pending"})
 	return true
 }
 
 func (p *nativeProvider) dismissAgyQuestions(sid string) {
 	p.mu.Lock()
-	var resolved []string
-	for id, q := range p.pending {
-		if q.sid == sid && q.method == agyQuestionMethod {
-			delete(p.pending, id)
-			resolved = append(resolved, q.entry)
-		}
-	}
-	p.mu.Unlock()
-	for _, id := range resolved {
-		p.store.Patch(sid, id, M{"status": "resolved"})
-	}
-	if len(resolved) > 0 {
-		p.refreshPendingState(sid)
+	defer p.mu.Unlock()
+	changed := p.closePendingLocked(func(q nativePending) bool {
+		return q.sid == sid && q.method == agyQuestionMethod
+	}, "resolved", "")
+	if changed {
+		p.publishPendingLocked(sid, M{})
 	}
 }
 
-func agyQuestionAnswer(input, answers M) string {
-	questions := providerQuestionRows(input, false)
-	var parts []string
-	for _, question := range questions {
-		answer := strings.TrimSpace(providerAnswerText(answers[S(question, "id")]))
-		if answer == "" {
-			continue
-		}
-		if len(questions) > 1 {
-			answer = S(question, "question") + ": " + answer
-		}
-		parts = append(parts, answer)
-	}
-	return strings.Join(parts, "\n")
-}
-
-func (p *nativeProvider) respondAgyQuestion(q nativePending, cancelled bool, answers M, pending int) error {
-	answer := agyQuestionAnswer(q.input, answers)
+func (p *nativeProvider) respondAgyQuestion(q nativePending, cancelled bool, answers M) error {
+	answer := formatProviderAnswer(providerQuestionRows(q.input, false), answers, true)
 	status, activity := "cancelled", "idle"
 	if !cancelled && answer != "" {
 		status, activity = "resolved", "running"
 	}
-	if pending > 0 {
-		activity = "waiting"
-	}
-	p.store.Patch(q.sid, q.entry, M{"status": status, "answers": answers})
-	p.store.Update(q.sid, M{"pending": pending, "status": activity}, false)
+	p.applyPendingAnswer(q, M{"status": status, "answers": answers}, M{"status": activity})
 	if status != "resolved" {
 		return nil
 	}
@@ -223,10 +197,10 @@ func (p *nativeProvider) respondAgyQuestion(q nativePending, cancelled bool, ans
 		if p.session(q.sid) != r {
 			return
 		}
-		if rec := p.store.Get(q.sid); rec != nil {
+		if rec := p.store.infoRecord(q.sid); rec != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
-			if err := p.send(ctx, rec, M{"text": answer}); err != nil {
+			if err := p.submitTurn(ctx, rec, "send", M{"text": answer}); err != nil {
 				p.failed(q.sid, err)
 			}
 		}
@@ -236,25 +210,24 @@ func (p *nativeProvider) respondAgyQuestion(q nativePending, cancelled bool, ans
 
 func (p *nativeProvider) agyMessage(msg M) {
 	params := providerMap(msg["params"])
-	sid := p.providerSID(S(params, "sessionId"))
+	external := S(params, "sessionId")
+	sid := p.providerSID(external)
 	method := S(msg, "method")
-	p.mu.Lock()
-	w := p.rpc
-	p.mu.Unlock()
-	if msg["id"] != nil {
+	if id := msg["id"]; id != nil {
+		w := p.currentRPC()
 		if w == nil {
 			return
 		}
 		if method == "session/request_permission" {
 			if sid == "" {
-				_ = w.reply(msg["id"], M{"outcome": M{"outcome": "cancelled"}})
+				_ = w.reply(id, M{"outcome": M{"outcome": "cancelled"}})
 				return
 			}
 			tc := providerMap(params["toolCall"])
-			p.addPermission(sid, w, msg["id"], method, params, agyToolName(S(tc, "kind"), S(tc, "title")), providerMap(tc["rawInput"]))
+			p.addPermission(sid, w, id, method, params, agyToolName(S(tc, "kind"), S(tc, "title")), providerMap(tc["rawInput"]))
 			return
 		}
-		_ = w.write(M{"jsonrpc": "2.0", "id": msg["id"], "error": M{"code": -32601, "message": "Unsupported request: " + method}})
+		_ = w.write(M{"jsonrpc": "2.0", "id": id, "error": M{"code": -32601, "message": "Unsupported request: " + method}})
 		return
 	}
 	if method != "session/update" {
@@ -296,29 +269,7 @@ func (p *nativeProvider) agyMessage(msg M) {
 			p.store.Add(sid, M{"kind": "user", "text": text, "title": "From PC"})
 			return
 		}
-		id := r.TextID()
-		kind := "assistant"
-		if typ == "agent_thought_chunk" {
-			id = r.ThoughtID()
-			kind = "thinking"
-			if id == "" && r.TextID() != "" {
-				p.closeAgyStreams(sid, r)
-			}
-		}
-		if id == "" {
-			entry := p.store.Add(sid, M{"kind": kind, "text": "", "streaming": true})
-			id = S(entry, "id")
-			if kind == "thinking" {
-				r.SetThoughtID(id)
-			} else {
-				r.SetTextID(id)
-				if r.ThoughtID() != "" {
-					p.store.Patch(sid, r.ThoughtID(), M{"streaming": false})
-					r.SetThoughtID("")
-				}
-			}
-		}
-		p.store.Delta(sid, id, "text", text)
+		p.appendAgyStream(sid, r, text, typ == "agent_thought_chunk")
 	case "tool_call", "tool_call_update":
 		id := S(u, "toolCallId")
 		if id == "" {
@@ -327,10 +278,7 @@ func (p *nativeProvider) agyMessage(msg M) {
 		if typ == "tool_call" {
 			p.closeAgyStreams(sid, r)
 			if S(u, "name") == "ask_question" || agyQuestionTitle.MatchString(S(u, "title")) {
-				input := providerMap(u["rawInput"])
-				if len(input) == 0 {
-					input = providerMap(u["args"])
-				}
+				input := firstProviderMap(u["rawInput"], u["args"])
 				if p.addAgyQuestion(sid, id, input) {
 					r.SetParent("agyQuestion:"+id, id)
 					return
@@ -340,30 +288,18 @@ func (p *nativeProvider) agyMessage(msg M) {
 		if r.Parent("agyQuestion:"+id) != "" {
 			return
 		}
-		entry := M{"id": id, "kind": "tool"}
-		if state := S(u, "status"); state != "" {
-			entry["status"] = providerStatus(state)
+		status := S(u, "status")
+		if status != "" {
+			status = providerStatus(status)
 		} else if typ == "tool_call" {
-			entry["status"] = "running"
+			status = "running"
 		}
 		title := S(u, "title")
-		name := S(u, "name")
-		if name == "" {
-			name = title
-		}
-		if typ == "tool_call" {
-			entry["title"] = title
-			entry["tool"] = agyToolName(S(u, "kind"), title)
-			entry["detail"] = providerPretty(u["rawInput"])
-		}
+		raw := providerMap(u["rawInput"])
+		description, agent := describeAgyAgent(cmp.Or(S(u, "name"), title), raw, false)
+		entry := agyToolEntry(id, agyToolName(S(u, "kind"), title), title, status, u["rawInput"], typ == "tool_call", description, agent)
 		if title != "" {
 			entry["text"] = title
-		}
-		raw := providerMap(u["rawInput"])
-		if strings.Contains(strings.ToLower(name), "invoke_subagent") || raw["Prompt"] != nil && raw["Role"] != nil {
-			entry["tool"] = "Agent"
-			entry["title"] = S(raw, "Role")
-			entry["detail"] = S(raw, "Prompt")
 		}
 		artifact := providerMap(raw["ArtifactMetadata"])
 		if len(artifact) > 0 {
@@ -422,21 +358,19 @@ func (p *nativeProvider) agyMessage(msg M) {
 		for _, item := range providerRows(u["entries"]) {
 			items = append(items, M{"content": S(item, "content"), "status": S(item, "status")})
 		}
-		p.store.Update(sid, M{"plan": M{"items": items, "updatedAt": providerNow()}}, false)
+		p.store.Update(sid, M{"plan": M{"items": items, "updatedAt": nowMS()}}, false)
 	case "current_mode_update":
 		if mode := S(u, "currentModeId"); mode != "" {
-			p.updateAgyConfig(sid, r, M{"mode": mode}, true)
+			p.applyAgyConfig(sid, r, M{"mode": mode}, true, nil)
 		}
 	case "config_option_update", "config_options_update":
-		r.rememberAgyModeConfig(u)
-		if patch := agyConfigValues(u); len(patch) > 0 {
-			p.updateAgyConfig(sid, r, patch, false)
+		if patch := r.rememberAgyModeConfig(u); len(patch) > 0 {
+			p.applyAgyConfig(sid, r, patch, false, nil)
 		}
 	case "usage_update":
-		p.store.recordAgyUsage(sid, S(params, "sessionId"), u)
+		p.store.recordAgyUsage(sid, external, u)
 	case "session_info_update":
-		rec := p.store.Get(sid)
-		if rec != nil && !B(rec.Info, "titlePinned") && S(u, "title") != "" {
+		if rec := p.store.infoRecord(sid); rec != nil && !B(rec.Info, "titlePinned") && S(u, "title") != "" {
 			p.store.Update(sid, M{"title": u["title"]}, false)
 		}
 	}
@@ -451,32 +385,28 @@ func (s *Store) recordAgyUsage(sid, external string, u M) {
 	if !(hasUsage && window > 0) && !hasCost {
 		return
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	rec := s.records[sid]
-	if s.closed || rec == nil || S(rec.Info, "provider") != "antigravity" || S(rec.Info, "externalId") != external {
-		return
-	}
-	var changed detailChange
-	if hasUsage && window > 0 {
-		previous := providerMap(rec.Info["context"])
-		if N(previous, "used") != used || N(previous, "max") != window {
-			changed = detailUsage
-			rec.noteContextMeasurement()
+	s.editRecord(sid, func(rec *Record) {
+		if s.closed || S(rec.Info, "provider") != "antigravity" || S(rec.Info, "externalId") != external {
+			return
 		}
-		rec.Info["context"] = M{"used": used, "max": window, "percent": math.Round(100 * used / window)}
-	}
-	if hasCost {
-		stats := providerMap(rec.Info["stats"])
-		if stats["costUsd"] == nil || N(stats, "costUsd") != usd {
-			changed = detailUsage
+		var changed detailChange
+		if hasUsage && window > 0 {
+			if rec.measureContext(used, window) {
+				changed = detailUsage
+			}
+			rec.Info["context"] = providerContextSummary(used, window)
 		}
-		stats["costUsd"], stats["costSource"], stats["partial"] = usd, "provider", false
-		rec.Info["stats"] = stats
-	}
-	s.dirty[sid] = true
-	s.emitLocked(M{"type": "session", "session": rec.Info})
-	s.noteSessionDetails(sid, changed)
+		if hasCost {
+			stats := providerMap(rec.Info["stats"])
+			if stats["costUsd"] == nil || N(stats, "costUsd") != usd {
+				changed = detailUsage
+			}
+			stats["costUsd"], stats["costSource"], stats["partial"] = usd, "provider", false
+			rec.Info["stats"] = stats
+		}
+		s.publishSessionLocked(sid, rec.Info)
+		s.noteSessionDetails(sid, changed)
+	})
 }
 
 func (p *nativeProvider) listAgyCommands(rec *Record) []M {
@@ -507,65 +437,55 @@ func agyModelUnset(model string) bool {
 	return model == "" || strings.EqualFold(model, "default")
 }
 
-func agyModeOption(response M) M {
-	for _, option := range providerRows(response["configOptions"]) {
-		if S(option, "id") != "" && (S(option, "category") == "mode" || S(option, "id") == "mode") {
-			return option
-		}
-	}
-	return nil
+var agyModelSettings = [...]struct{ field, configID string }{{"model", "model"}, {"effort", "thought_level"}}
+
+func requestAgyConfig(ctx context.Context, w *providerWire, external, configID, value string) (M, error) {
+	return w.request(ctx, "session/set_config_option", M{"sessionId": external, "configId": configID, "value": value})
 }
 
-func (r *nativeSession) rememberAgyModeConfig(response M) {
-	if id := S(agyModeOption(response), "id"); id != "" {
-		r.mu.Lock()
-		r.agyModeConfigID = id
-		r.mu.Unlock()
-	}
-}
-
-func (p *nativeProvider) updateAgyConfig(sid string, r *nativeSession, patch M, legacy bool) {
+// Replies cannot overwrite a configuration notification received in the meantime.
+func (p *nativeProvider) applyAgyConfig(sid string, r *nativeSession, patch M, legacy bool, revision *uint64) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.sessions[sid] != r {
-		return
+		return false
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if legacy && r.agyModeConfigID != "" {
-		return
+	if legacy && r.agyModeConfigID != "" || revision != nil && *revision != r.agyModeRevision {
+		return true
 	}
-	if S(patch, "mode") != "" {
+	if revision == nil && S(patch, "mode") != "" {
 		r.agyModeRevision++
 	}
 	p.store.Update(sid, patch, false)
+	return true
 }
 
-func agyConfigValues(response M) M {
+func (r *nativeSession) rememberAgyModeConfig(response M) M {
 	patch := M{}
+	var modeID, mode string
 	for _, option := range providerRows(response["configOptions"]) {
-		value := S(option, "currentValue")
-		if value == "" {
-			continue
+		id, value := S(option, "id"), S(option, "currentValue")
+		if modeID == "" && id != "" && (S(option, "category") == "mode" || id == "mode") {
+			modeID, mode = id, value
 		}
-		switch S(option, "id") {
-		case "model":
-			if !agyModelUnset(value) {
-				patch["model"] = value
+		for _, setting := range agyModelSettings {
+			if id == setting.configID && value != "" && (setting.field != "model" || !agyModelUnset(value)) {
+				patch[setting.field] = value
 			}
-		case "thought_level":
-			patch["effort"] = value
 		}
 	}
 	if model := S(providerMap(response["models"]), "currentModelId"); patch["model"] == nil && !agyModelUnset(model) {
 		patch["model"] = model
 	}
-	mode := S(agyModeOption(response), "currentValue")
-	if mode == "" {
-		mode = S(providerMap(response["modes"]), "currentModeId")
-	}
-	if mode != "" {
+	if mode := cmp.Or(mode, S(providerMap(response["modes"]), "currentModeId")); mode != "" {
 		patch["mode"] = mode
+	}
+	if modeID != "" {
+		r.mu.Lock()
+		r.agyModeConfigID = modeID
+		r.mu.Unlock()
 	}
 	return patch
 }
@@ -604,16 +524,15 @@ func (p *nativeProvider) setAgyMode(ctx context.Context, sid string, r *nativeSe
 	r.mu.Unlock()
 	confirmed := mode
 	if configID != "" {
-		response, err := w.request(ctx, "session/set_config_option", M{"sessionId": external, "configId": configID, "value": mode})
+		response, err := requestAgyConfig(ctx, w, external, configID, mode)
 		if err != nil {
 			return fmt.Errorf("Change Antigravity permissions: %w", err)
 		}
+		options := providerRows(response["configOptions"])
+		found := slices.IndexFunc(options, func(option M) bool { return S(option, "id") == configID })
 		confirmed = ""
-		for _, option := range providerRows(response["configOptions"]) {
-			if S(option, "id") == configID {
-				confirmed = S(option, "currentValue")
-				break
-			}
+		if found >= 0 {
+			confirmed = S(options[found], "currentValue")
 		}
 		if confirmed == "" {
 			return fmt.Errorf("Antigravity did not confirm the permission change")
@@ -621,16 +540,9 @@ func (p *nativeProvider) setAgyMode(ctx context.Context, sid string, r *nativeSe
 	} else if _, err := w.request(ctx, "session/set_mode", M{"sessionId": external, "modeId": mode}); err != nil {
 		return fmt.Errorf("Change Antigravity permissions: %w", err)
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.sessions[sid] != r {
+	if !p.applyAgyConfig(sid, r, M{"mode": confirmed}, false, &revision) {
 		return fmt.Errorf("Antigravity conversation is no longer connected")
 	}
-	r.mu.Lock()
-	if r.agyModeRevision == revision {
-		p.store.Update(sid, M{"mode": confirmed}, false)
-	}
-	r.mu.Unlock()
 	if confirmed != mode {
 		return fmt.Errorf("Antigravity kept permission mode %q instead of %q", confirmed, mode)
 	}
@@ -638,21 +550,29 @@ func (p *nativeProvider) setAgyMode(ctx context.Context, sid string, r *nativeSe
 }
 
 func (p *nativeProvider) initializeAgySession(ctx context.Context, rec *Record, r *nativeSession, response M) error {
-	r.rememberAgyModeConfig(response)
-	current := agyConfigValues(response)
+	current := r.rememberAgyModeConfig(response)
 	p.store.fillAgyConfig(rec, current)
 	if mode := S(rec.Info, "mode"); mode != "" && mode != S(current, "mode") {
 		if err := p.setAgyMode(ctx, S(rec.Info, "id"), r, mode); err != nil {
 			return err
 		}
 	}
-	for _, setting := range []struct{ field, configID string }{{"model", "model"}, {"effort", "thought_level"}} {
-		value := S(rec.Info, setting.field)
+	return r.applyAgyModelSettings(ctx, rec.Info, current)
+}
+
+// Startup reapplies saved settings best-effort. An explicit change reports
+// errors and may ask ACP to change to the literal "default" model.
+func (r *nativeSession) applyAgyModelSettings(ctx context.Context, desired, current M) error {
+	for _, setting := range agyModelSettings {
+		value := S(desired, setting.field)
+		if value == "" || current != nil && (agyModelUnset(value) || value == S(current, setting.field)) {
+			continue
+		}
 		if setting.field == "model" && S(current, "effort") != "" && value == S(current, "model")+"-"+S(current, "effort") {
 			continue
 		}
-		if !agyModelUnset(value) && value != S(current, setting.field) {
-			_, _ = r.Wire().request(ctx, "session/set_config_option", M{"sessionId": r.External(), "configId": setting.configID, "value": value})
+		if _, err := requestAgyConfig(ctx, r.Wire(), r.External(), setting.configID, value); err != nil && current == nil {
+			return err
 		}
 	}
 	return nil
@@ -662,25 +582,20 @@ func (s *Store) fillAgyConfig(source *Record, defaults M) {
 	if len(defaults) == 0 {
 		return
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	id := S(source.Info, "id")
-	r := s.records[id]
-	if s.closed || r == nil || S(r.Info, "provider") != "antigravity" || S(r.Info, "externalId") != S(source.Info, "externalId") {
-		return
-	}
-	changed := false
-	for key, value := range defaults {
-		current := S(r.Info, key)
-		if current == "" || key == "model" && agyModelUnset(current) {
-			r.Info[key] = value
-			changed = true
+	s.updateCurrentSource(source, "antigravity", func(id string, r *Record) bool {
+		changed := false
+		for key, value := range defaults {
+			current := S(r.Info, key)
+			if current == "" || key == "model" && agyModelUnset(current) {
+				r.Info[key] = value
+				changed = true
+			}
 		}
-	}
-	if changed {
-		s.dirty[id] = true
-		s.emitLocked(M{"type": "session", "session": r.Info})
-	}
+		if changed {
+			s.publishSessionLocked(id, r.Info)
+		}
+		return changed
+	})
 }
 
 func (p *nativeProvider) agyModels(ctx context.Context) ([]M, error) {
@@ -692,60 +607,57 @@ func (p *nativeProvider) agyModels(ctx context.Context) ([]M, error) {
 	if err != nil {
 		return nil, fmt.Errorf("Read Antigravity models: %w", err)
 	}
-	rows := []M{}
-	suffix := regexp.MustCompile(`-(low|medium|high|xhigh)$`)
-	groups := map[string][]string{}
-	labels := map[string]string{}
-	ids := []string{}
-	for _, line := range strings.Split(string(out), "\n") {
+	rows := agyModelRows(string(out))
+	if len(rows) == 0 {
+		return nil, fmt.Errorf("Antigravity returned no models")
+	}
+	return rows, nil
+}
+
+func agyModelRows(text string) []M {
+	type modelGroup struct {
+		id, label string
+		efforts   []string
+	}
+	positions := map[string]int{}
+	var groups []modelGroup
+	for line := range strings.SplitSeq(text, "\n") {
 		cols := strings.Split(strings.TrimSpace(line), "\t")
 		if len(cols) < 2 {
 			continue
 		}
-		id := strings.TrimSpace(cols[0])
-		label := strings.TrimSpace(cols[1])
-		match := suffix.FindStringSubmatch(id)
-		base := suffix.ReplaceAllString(id, "")
-		if _, ok := groups[base]; !ok {
-			ids = append(ids, base)
+		id, effort := strings.TrimSpace(cols[0]), ""
+		if match := agyModelSuffix.FindStringSubmatchIndex(id); match != nil {
+			id, effort = id[:match[0]], id[match[2]:match[3]]
 		}
-		if len(match) > 1 {
-			groups[base] = append(groups[base], match[1])
-		} else {
-			groups[base] = append(groups[base], "")
+		index, ok := positions[id]
+		if !ok {
+			index = len(groups)
+			positions[id] = index
+			groups = append(groups, modelGroup{id: id})
 		}
-		labels[base], _ = splitAgyModel(label)
+		group := &groups[index]
+		group.label, _ = splitAgyModel(strings.TrimSpace(cols[1]))
+		group.efforts = append(group.efforts, effort)
 	}
-	for _, base := range ids {
-		efforts := groups[base]
-		id := base
-		if len(efforts) == 1 && efforts[0] != "" {
-			id += "-" + efforts[0]
-		}
+	rows := make([]M, 0, len(groups))
+	levels := []string{"low", "medium", "high", "xhigh"}
+	for _, group := range groups {
+		id, efforts := group.id, group.efforts
 		actual := []string{}
 		if len(efforts) > 1 {
-			for _, level := range []string{"low", "medium", "high", "xhigh"} {
-				for _, e := range efforts {
-					if e == level {
-						actual = append(actual, e)
-					}
-				}
-			}
+			actual = slices.DeleteFunc(efforts, func(effort string) bool { return effort == "" })
+			slices.SortFunc(actual, func(a, b string) int { return cmp.Compare(slices.Index(levels, a), slices.Index(levels, b)) })
+		} else if efforts[0] != "" {
+			id += "-" + efforts[0]
 		}
-		rows = append(rows, M{"id": id, "label": labels[base], "description": "", "efforts": actual, "isDefault": false})
+		rows = append(rows, M{"id": id, "label": group.label, "description": "", "efforts": actual, "isDefault": false})
 	}
-	if len(rows) == 0 {
-		return nil, fmt.Errorf("Antigravity returned no models")
-	}
-	p.mu.Lock()
-	p.models = rows
-	p.mu.Unlock()
-	p.saveCache("models", rows)
-	return rows, nil
+	return rows
 }
 func parseAgyUsage(text string) M {
 	windows := []M{}
-	for _, line := range strings.Split(text, "\n") {
+	for line := range strings.SplitSeq(text, "\n") {
 		cols := strings.Split(strings.TrimSpace(line), "\t")
 		if len(cols) < 3 || !strings.Contains(cols[2], "%") {
 			continue
@@ -772,7 +684,7 @@ func parseAgyUsage(text string) M {
 		}
 		windows = append(windows, row)
 	}
-	result := M{"windows": windows, "at": providerNow()}
+	result := M{"windows": windows, "at": nowMS()}
 	if len(windows) == 0 {
 		result["error"] = "Failed to read usage stats"
 	}

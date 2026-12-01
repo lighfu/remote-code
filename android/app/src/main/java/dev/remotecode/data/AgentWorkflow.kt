@@ -47,6 +47,27 @@ internal data class AgentWorkflowGroup(
 
 internal data class AgentWorkflow(val groups: List<AgentWorkflowGroup>, val counts: AgentWorkflowCounts)
 
+internal fun workflowEntries(stored: List<Entry>?, timeline: List<Entry>): List<Entry> {
+    if (stored == null) return timeline
+    val liveById = timeline.associateBy(Entry::id)
+    val storedIds = hashSetOf<String>()
+    val entries = stored.mapTo(ArrayList(stored.size)) { entry ->
+        storedIds.add(entry.id)
+        val live = liveById[entry.id] ?: return@mapTo entry
+        val newerActivity = !live.progress.isNullOrBlank() && (live.activityAt ?: 0) > (entry.activityAt ?: 0)
+        entry.copy(
+            detail = entry.detail?.takeIf(String::isNotBlank) ?: live.detail,
+            progress = entry.progress?.takeUnless { it.isBlank() || newerActivity } ?: live.progress,
+            output = entry.output?.takeIf(String::isNotBlank) ?: live.output,
+            activityAt = if (newerActivity) live.activityAt else entry.activityAt,
+        )
+    }
+    timeline.filterTo(entries) { it.id !in storedIds }
+    // Retain snapshot order until a timeline-only entry needs to be positioned.
+    if (entries.size > stored.size) entries.sortBy(Entry::ts)
+    return entries
+}
+
 internal fun agentWorkflow(entries: List<Entry>): AgentWorkflow {
     // Keep the timeline position of each entry, using the last copy for its latest status.
     val byId = entries.asSequence().filter { it.id.isNotBlank() }.associateBy(Entry::id)
@@ -64,13 +85,15 @@ internal fun agentWorkflow(entries: List<Entry>): AgentWorkflow {
         branch.add(entry)
     }
 
+    val total = IntArray(AgentWorkflowState.entries.size)
     val groups = rootsByPrompt.map { (prompt, roots) ->
-        val rows = flattenWorkflow(roots, children)
+        val counts = IntArray(total.size)
+        val rows = flattenWorkflow(roots, children, counts)
+        for (index in total.indices) total[index] += counts[index]
         val id = if (prompt != null) "prompt:$prompt" else "before-prompt"
-        AgentWorkflowGroup(id, prompt?.let(byId::get), workflowCounts(rows.asSequence()), rows)
+        AgentWorkflowGroup(id, prompt?.let(byId::get), counts.workflowCounts(), rows)
     }.asReversed()
-    val counts = workflowCounts(groups.asSequence().flatMap { it.rows(emptySet()).asSequence() })
-    return AgentWorkflow(groups, counts)
+    return AgentWorkflow(groups, total.workflowCounts())
 }
 
 private val WorkflowContainers = setOf("Workflow", "WorkflowPhase")
@@ -90,81 +113,54 @@ private fun workflowParents(byId: Map<String, Entry>, nodes: Map<String, Entry>)
         val trail = linkedSetOf<String>()
         var parent = entry.parent
         // An intermediate tool or message can still carry the enclosing agent ID.
-        while (parent != null && parent !in nodes) {
-            if (parent in nearest) {
-                parent = nearest[parent]
-                break
-            }
-            if (!trail.add(parent)) {
-                parent = null
-                break
-            }
+        while (parent != null && parent !in nodes && parent !in nearest && trail.add(parent)) {
             parent = byId[parent]?.parent
         }
+        if (parent != null) parent = if (parent in trail) null else nearest.getOrDefault(parent, parent)
         for (id in trail) nearest[id] = parent
         parent
     }
 
     // Keep each row reachable even when a malformed record links back to itself.
-    val visited = hashSetOf<String>()
+    val visitedFrom = hashMapOf<String, String>()
     for (id in parents.keys) {
-        val path = linkedSetOf<String>()
         var next: String? = id
-        while (next != null && next !in visited) {
-            if (!path.add(next)) {
-                parents[next] = null
-                break
-            }
-            next = parents[next]
-        }
-        visited.addAll(path)
+        while (next != null && visitedFrom.putIfAbsent(next, id) == null) next = parents[next]
+        if (next != null && visitedFrom[next] == id) parents[next] = null
     }
     return parents
 }
 
-private data class UnvisitedWorkflowNode(
-    val entry: Entry,
-    val rootId: String,
-    val depth: Int,
-    val hasNextSibling: Boolean,
-    val ancestorBranches: AgentWorkflowBranch?,
+private class WorkflowSiblings(
+    val entries: Iterator<Entry>, val rootId: String? = null, val depth: Int = 0,
+    val branches: AgentWorkflowBranch? = null,
 )
 
-private fun flattenWorkflow(roots: List<Entry>, children: Map<String, List<Entry>>): List<AgentWorkflowRow> = buildList {
-    val stack = ArrayDeque<UnvisitedWorkflowNode>()
-    for (index in roots.indices.reversed()) {
-        val root = roots[index]
-        stack.addLast(UnvisitedWorkflowNode(root, root.id, 0, index < roots.lastIndex, null))
-    }
+private fun flattenWorkflow(
+    roots: List<Entry>, children: Map<String, List<Entry>>, counts: IntArray,
+): List<AgentWorkflowRow> = buildList {
+    val stack = ArrayDeque(listOf(WorkflowSiblings(roots.iterator())))
     while (stack.isNotEmpty()) {
-        val (entry, root, depth, hasNextSibling, ancestorBranches) = stack.removeLast()
+        val level = stack.last()
+        val entry = level.entries.next()
+        val hasNextSibling = level.entries.hasNext()
+        if (!hasNextSibling) stack.removeLast()
+        val root = level.rootId ?: entry.id
         val descendants = children[entry.id].orEmpty()
-        add(AgentWorkflowRow(
-            entry, root, depth, descendants.size, agentState(entry.status, entry.streaming, entry.ok),
-            hasNextSibling, ancestorBranches,
-        ))
-        val childBranches = if (depth > 0 && hasNextSibling && descendants.isNotEmpty()) {
-            AgentWorkflowBranch(depth, ancestorBranches)
-        } else ancestorBranches
-        for (index in descendants.indices.reversed()) {
-            stack.addLast(UnvisitedWorkflowNode(
-                descendants[index], root, depth + 1, index < descendants.lastIndex, childBranches,
-            ))
-        }
+        val state = entry.agentState
+        if (entry.isAgentTool) counts[state.ordinal]++
+        add(AgentWorkflowRow(entry, root, level.depth, descendants.size, state, hasNextSibling, level.branches))
+        if (descendants.isEmpty()) continue
+        val branches = if (level.depth > 0 && hasNextSibling) AgentWorkflowBranch(level.depth, level.branches) else level.branches
+        stack.addLast(WorkflowSiblings(descendants.iterator(), root, level.depth + 1, branches))
     }
 }
 
-private fun workflowCounts(rows: Sequence<AgentWorkflowRow>): AgentWorkflowCounts {
-    val counts = IntArray(AgentWorkflowState.entries.size)
-    for (row in rows) {
-        if (row.entry.isAgentTool) counts[row.state.ordinal]++
-    }
-    return AgentWorkflowCounts(
-        total = counts.sum(),
-        active = counts[AgentWorkflowState.ACTIVE.ordinal],
-        completed = counts[AgentWorkflowState.COMPLETED.ordinal],
-        failed = counts[AgentWorkflowState.FAILED.ordinal],
-        cancelled = counts[AgentWorkflowState.CANCELLED.ordinal],
-        unknown = counts[AgentWorkflowState.UNKNOWN.ordinal],
-    )
-}
+private fun IntArray.workflowCounts() = AgentWorkflowCounts(
+    total = sum(),
+    active = this[AgentWorkflowState.ACTIVE.ordinal],
+    completed = this[AgentWorkflowState.COMPLETED.ordinal],
+    failed = this[AgentWorkflowState.FAILED.ordinal],
+    cancelled = this[AgentWorkflowState.CANCELLED.ordinal],
+    unknown = this[AgentWorkflowState.UNKNOWN.ordinal],
+)

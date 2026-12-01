@@ -77,9 +77,17 @@ internal fun validProjectEntryName(name: String): Boolean = name.trim().let {
     it.isNotEmpty() && it != "." && it != ".." && it.none { c -> c == '/' || c == '\\' || c.code < 32 }
 }
 
+internal fun validTextRange(start: Int, end: Int, length: Int): Boolean = start in 0..end && end <= length
+
+internal fun CharSequence.newlineCount(start: Int = 0, end: Int = length): Int {
+    var count = 0
+    for (index in start until end) if (this[index] == '\n') count++
+    return count
+}
+
 /** 末尾改行の後も空行として数える。 */
-internal fun projectLineStarts(text: String): IntArray {
-    val result = IntArray(text.count { it == '\n' } + 1)
+internal fun projectLineStarts(text: CharSequence): IntArray {
+    val result = IntArray(text.newlineCount() + 1)
     var line = 1
     text.forEachIndexed { index, c -> if (c == '\n') result[line++] = index + 1 }
     return result
@@ -87,15 +95,12 @@ internal fun projectLineStarts(text: String): IntArray {
 
 /** ネイティブレイアウトの上限を超える文書はビューアーへ回す。 */
 internal fun projectEditorFits(text: String, glyphWidthPx: Float, maxLineWidthPx: Float = 100_000f, maxLines: Int = 50_000): Boolean {
-    var lines = 1
-    var columns = 0
     val width = glyphWidthPx.coerceAtLeast(1f)
-    for (c in text) {
-        if (c == '\n') { lines++; columns = 0; if (lines > maxLines) return false }
-        else {
-            columns += when { c == '\t' -> 4; c.code >= 0x2e80 -> 2; else -> 1 }
-            if (columns * width > maxLineWidthPx) return false
-        }
-    }
-    return true
+    return ProjectLineLimits(maxLines).read(text, text.indices) { it.toInt() * width > maxLineWidthPx }
+}
+
+internal fun projectColumnWidth(char: Char): Int = when {
+    char == '\t' -> 4
+    char >= '\u2e80' -> 2
+    else -> 1
 }

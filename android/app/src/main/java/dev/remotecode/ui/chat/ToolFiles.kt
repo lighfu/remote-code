@@ -1,6 +1,7 @@
 package dev.remotecode.ui.chat
 
 import dev.remotecode.R
+import dev.remotecode.ui.common.TextButtonDialog
 import dev.remotecode.i18n.appString
 import androidx.compose.ui.res.stringResource
 
@@ -32,12 +33,8 @@ fun toolFiles(e: Entry): List<String> {
         if (headings.isNotEmpty()) return headings
     }
     if (e.tool !in EDIT_TOOLS && e.tool != "Read") return emptyList()
-    val title = e.title?.takeIf { it.isNotBlank() } ?: return emptyList()
-    if (e.tool == "fileChange") {
-        if (isFileChangeSummary(title)) return emptyList()
-        return listOf(fileChangePath(title)).filter { it.isNotBlank() }
-    }
-    return listOf(title)
+    val path = if (e.tool == "fileChange") e.title?.takeUnless(::isFileChangeSummary)?.let(::fileChangePath) else e.title
+    return listOfNotNull(path?.takeIf { it.isNotBlank() })
 }
 
 /** Count repeated edits to a known file once. Old entries can carry only a count. */
@@ -68,18 +65,15 @@ fun toolFileGesture(files: List<String>, onClick: () -> Unit): Modifier {
     val uriHandler = LocalUriHandler.current
     var choosing by remember { mutableStateOf(false) }
     val haptics = dev.remotecode.ui.common.rememberHaptics()
-    if (choosing) AlertDialog(
-        onDismissRequest = { choosing = false },
-        title = { Text(stringResource(R.string.chat_open_file)) },
-        text = {
-            Column(Modifier.verticalScroll(rememberScrollState())) {
-                files.forEach { file ->
-                    TextButton(onClick = { choosing = false; uriHandler.openUri(file) }, modifier = Modifier.fillMaxWidth()) { Text(file) }
-                }
+    if (choosing) TextButtonDialog(
+        onDismiss = { choosing = false }, title = stringResource(R.string.chat_open_file), confirmLabel = R.string.chat_close,
+    ) {
+        Column(Modifier.verticalScroll(rememberScrollState())) {
+            files.forEach { file ->
+                TextButton(onClick = { choosing = false; uriHandler.openUri(file) }, modifier = Modifier.fillMaxWidth()) { Text(file) }
             }
-        },
-        confirmButton = { TextButton(onClick = { choosing = false }) { Text(stringResource(R.string.chat_close)) } },
-    )
+        }
+    }
     return Modifier.combinedClickable(
         onClick = onClick,
         onLongClickLabel = if (files.isNotEmpty()) appString(R.string.chat_tool_files_001) else null,
@@ -101,16 +95,15 @@ fun EditPreview(e: Entry, maxLines: Int = Int.MAX_VALUE, wrapLines: Boolean = fa
     }
     if (!e.hasToolDetail) return
     val path = files.singleOrNull().orEmpty()
-    val snapshot = remember(e.tool, e.title, e.files, detail) {
-        e.tool == "fileChange" && isLegacyFileSnapshot(e.title, e.files, detail)
-    }
-    if (e.tool == "Write" || e.tool == "NotebookEdit" || snapshot) NumberedCodeBlock(detail, path, maxLines, wrapLines)
-    else {
-        val diff = remember(e.tool, e.title, e.files, detail) {
-            if (e.tool == "fileChange") fileChangePreviewDiff(e.title, e.files, detail) else detail
+    val patch = remember(e.tool, e.title, e.files, detail) {
+        when (e.tool) {
+            "Write", "NotebookEdit" -> null
+            "fileChange" -> if (isLegacyFileSnapshot(e.title, e.files, detail)) null else fileChangePreviewDiff(e.title, e.files, detail)
+            else -> detail
         }
-        DiffBlock(diff, maxLines = maxLines, path = path, wrapLines = wrapLines)
     }
+    if (patch == null) NumberedCodeBlock(detail, path, maxLines, wrapLines)
+    else DiffBlock(patch, maxLines = maxLines, path = path, wrapLines = wrapLines)
 }
 
 @Composable
@@ -120,7 +113,7 @@ private fun MultiFilePreview(e: Entry, files: List<String>, detail: String, maxL
     val sections = remember(files, detail) { fileChangeSections(files, detail) }
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
         for (file in files) key(e.id, file) {
-            val path = file.replace('\\', '/')
+            val (name, directory) = fileParts(file)
             val patch = sections[file]
             var expanded by rememberSaveable { mutableStateOf(file == files.first()) }
             val openLabel = stringResource(R.string.tool_changes_open_file, file)
@@ -149,8 +142,8 @@ private fun MultiFilePreview(e: Entry, files: List<String>, detail: String, maxL
                         null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.primary,
                     )
                     Column(Modifier.padding(start = 4.dp)) {
-                        Text(path.substringAfterLast('/'), style = MaterialTheme.typography.titleSmall)
-                        path.substringBeforeLast('/', "").takeIf { it.isNotEmpty() }?.let { directory ->
+                        Text(name, style = MaterialTheme.typography.titleSmall)
+                        if (directory.isNotEmpty()) {
                             Text(directory, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     }

@@ -5,15 +5,8 @@ internal class MetadataRefresh {
     private var generation = 0L
 
     @Synchronized
-    fun ticket(fresh: Boolean = false): Long {
-        if (fresh) generation++
-        return generation
-    }
+    fun ticket(fresh: Boolean = false): Long = if (fresh) ++generation else generation
 
     @Synchronized
-    fun publish(ticket: Long, apply: () -> Unit): Boolean {
-        if (ticket != generation) return false
-        apply()
-        return true
-    }
+    fun <T> publish(ticket: Long, apply: () -> T): T? = if (ticket == generation) apply() else null
 }

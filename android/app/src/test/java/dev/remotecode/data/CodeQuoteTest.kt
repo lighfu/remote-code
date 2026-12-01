@@ -48,6 +48,19 @@ class CodeQuoteTest {
         assertEquals("last", last.code)
     }
 
+    @Test fun bomSurrogatePairsAndSplitCrLfUseOriginalUtf16Offsets() {
+        val text = "\uFEFF😀\r\n漢\r"
+        val cr = text.indexOf('\r')
+        val lf = text.indexOf('\n')
+        val boundary = selection("/file", text, cr, lf)
+        assertEquals("\n", boundary.code)
+        assertEquals(1, boundary.endLine)
+        assertThrows(IllegalArgumentException::class.java) { selection("/file", text, lf, lf + 1) }
+        val whole = lines("/file", text, 1, 3)
+        assertEquals("\uFEFF😀\n漢\n", whole.code)
+        assertEquals(2, whole.endLine)
+    }
+
     @Test fun emptyStaleAndOversizedSelectionsFailWithoutTruncating() {
         assertThrows(IllegalArgumentException::class.java) { selection("/file", "abc", 1, 1) }
         assertThrows(IllegalArgumentException::class.java) { selection("/file", "abc", 0, 4) }

@@ -2,12 +2,15 @@ package host
 
 import (
 	"bufio"
+	"cmp"
 	"encoding/json"
 	"io"
+	"iter"
+	stdmaps "maps"
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -108,8 +111,8 @@ func readClaudeWorkflowRuns(sessionDir string) []claudeWorkflowRun {
 		if !entry.IsDir() || !claudeWorkflowRunID.MatchString(id) {
 			continue
 		}
-		journal := filepath.Join(journalDir, id, "journal.jsonl")
-		if info, err := root.Lstat(journal); err == nil && info.Mode().IsRegular() {
+		journal := claudeWorkflowAgentJournal(id)
+		if info := claudeWorkflowLogInfo(root, journal); info != nil {
 			file := files[id]
 			file.id, file.journal = id, journal
 			if dir, err := entry.Info(); err == nil {
@@ -121,15 +124,9 @@ func readClaudeWorkflowRuns(sessionDir string) []claudeWorkflowRun {
 			files[id] = file
 		}
 	}
-	ordered := make([]claudeWorkflowFiles, 0, len(files))
-	for _, file := range files {
-		ordered = append(ordered, file)
-	}
-	sort.Slice(ordered, func(i, j int) bool {
-		if ordered[i].updated.Equal(ordered[j].updated) {
-			return ordered[i].id < ordered[j].id
-		}
-		return ordered[i].updated.After(ordered[j].updated)
+	ordered := slices.Collect(stdmaps.Values(files))
+	slices.SortFunc(ordered, func(a, b claudeWorkflowFiles) int {
+		return cmp.Or(b.updated.Compare(a.updated), strings.Compare(a.id, b.id))
 	})
 	budget, now := int64(claudeWorkflowReadBudget), time.Now()
 	runs := make([]claudeWorkflowRun, 0, min(len(ordered), claudeWorkflowMaxRuns))
@@ -157,66 +154,78 @@ func claudeWorkflowReadDir(root *os.Root, path string) []os.DirEntry {
 	return entries
 }
 
-func claudeWorkflowOpen(root *os.Root, path string) (*os.File, int64) {
+func claudeWorkflowLogInfo(root *os.Root, path string) os.FileInfo {
 	if path == "" {
-		return nil, 0
+		return nil
 	}
-	if info, err := root.Lstat(path); err != nil || !info.Mode().IsRegular() {
-		return nil, 0
+	info, err := root.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return nil
+	}
+	return info
+}
+
+func claudeWorkflowLogInfoAt(sessionDir, path string) os.FileInfo {
+	root, err := os.OpenRoot(sessionDir)
+	if err != nil {
+		return nil
+	}
+	defer root.Close()
+	return claudeWorkflowLogInfo(root, path)
+}
+
+func claudeWorkflowOpen(root *os.Root, path string) (*os.File, os.FileInfo, error) {
+	if claudeWorkflowLogInfo(root, path) == nil {
+		return nil, nil, os.ErrNotExist
 	}
 	file, err := root.Open(path)
 	if err != nil {
-		return nil, 0
+		return nil, nil, os.ErrNotExist
 	}
 	info, err := file.Stat()
 	if err != nil || !info.Mode().IsRegular() {
 		file.Close()
-		return nil, 0
+		return nil, nil, os.ErrNotExist
 	}
-	return file, info.Size()
+	return file, info, nil
+}
+
+func openClaudeWorkflowLog(sessionDir, path string) (*os.File, os.FileInfo, error) {
+	if path == "" {
+		return nil, nil, os.ErrNotExist
+	}
+	root, err := os.OpenRoot(sessionDir)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer root.Close()
+	return claudeWorkflowOpen(root, path)
 }
 
 func readClaudeWorkflowRun(root *os.Root, files claudeWorkflowFiles, recent bool, budget *int64) (claudeWorkflowRun, bool) {
 	run := claudeWorkflowRun{ID: files.id, Status: "unknown"}
-	hasSummary := false
-	file, size := claudeWorkflowOpen(root, files.summary)
-	if file != nil {
-		limit := min(*budget, claudeWorkflowSummaryBytes)
-		if size <= limit {
-			data, err := io.ReadAll(io.LimitReader(file, limit))
-			*budget -= int64(len(data))
-			var summary claudeWorkflowSummary
-			if err == nil && json.Unmarshal(data, &summary) == nil && summary.ID == files.id {
-				run.TaskID = providerTruncate(summary.TaskID, 160)
-				run.Name = providerTruncate(summary.Name, 240)
-				run.Status = claudeWorkflowStatus(summary.Status)
-				run.StartedAt = claudeWorkflowTimestamp(summary.StartTime, summary.Timestamp)
-				run.Summary = claudeWorkflowText(summary.Summary, summary.Result, summary.Error)
-				run.AgentCount = max(0, summary.AgentCount)
-				for _, phase := range summary.Phases[:min(len(summary.Phases), claudeWorkflowMaxWorkers)] {
-					if phase.Title != "" {
-						run.Phases = append(run.Phases, claudeWorkflowPhase{providerTruncate(phase.Title, 240), providerTruncate(phase.Detail, 2000)})
-					}
-				}
-				hasSummary = true
+	hasSummary := readClaudeWorkflowFile(root, files.summary, budget, claudeWorkflowSummaryBytes, false, func(input io.Reader, _ bool) bool {
+		summary, err := decodeJSON[claudeWorkflowSummary](io.ReadAll(input))
+		if err != nil || summary.ID != files.id {
+			return false
+		}
+		run.TaskID = providerTruncate(summary.TaskID, 160)
+		run.Name = providerTruncate(summary.Name, 240)
+		run.Status = claudeWorkflowStatus(summary.Status)
+		run.StartedAt = claudeWorkflowTimestamp(summary.StartTime, summary.Timestamp)
+		run.Summary = claudeWorkflowText(summary.Summary, summary.Result, summary.Error)
+		run.AgentCount = max(0, summary.AgentCount)
+		for _, phase := range summary.Phases[:min(len(summary.Phases), claudeWorkflowMaxWorkers)] {
+			if phase.Title != "" {
+				run.Phases = append(run.Phases, claudeWorkflowPhase{providerTruncate(phase.Title, 240), providerTruncate(phase.Detail, 2000)})
 			}
 		}
-		file.Close()
-	}
-	journal, size := claudeWorkflowOpen(root, files.journal)
-	hasJournal := false
-	if journal != nil {
-		limit := min(*budget, claudeWorkflowJournalBytes)
-		if limit > 0 {
-			input := &io.LimitedReader{R: journal, N: limit}
-			hasJournal = readClaudeWorkflowEvents(input, &run)
-			*budget -= limit - input.N
-			if size > limit {
-				recent = false // The missing tail could have recorded an exit.
-			}
-		}
-		journal.Close()
-	}
+		return true
+	})
+	hasJournal := readClaudeWorkflowFile(root, files.journal, budget, claudeWorkflowJournalBytes, true, func(input io.Reader, truncated bool) bool {
+		recent = recent && !truncated // The missing tail could have recorded an exit.
+		return readClaudeWorkflowEvents(input, &run)
+	})
 	if run.StartedAt == 0 && !files.started.IsZero() {
 		// Journal rows have no timestamp. The run directory was written when its journal was created.
 		run.StartedAt = files.started.UnixMilli()
@@ -242,20 +251,37 @@ func readClaudeWorkflowRun(root *os.Root, files claudeWorkflowFiles, recent bool
 	return run, hasSummary || hasJournal
 }
 
+func readClaudeWorkflowFile(root *os.Root, path string, budget *int64, maximum int64, allowPartial bool, read func(io.Reader, bool) bool) bool {
+	file, info, _ := claudeWorkflowOpen(root, path)
+	if file == nil {
+		return false
+	}
+	defer file.Close()
+	limit := min(*budget, maximum)
+	truncated := info.Size() > limit
+	if limit <= 0 || truncated && !allowPartial {
+		return false
+	}
+	input := &io.LimitedReader{R: file, N: limit}
+	loaded := read(input, truncated)
+	*budget -= limit - input.N
+	return loaded
+}
+
 func readClaudeWorkflowEvents(input io.Reader, run *claudeWorkflowRun) bool {
 	byID, byKey := map[string]int{}, map[string]int{}
 	sawEvent := false
-	readClaudeWorkflowLines(input, func(line []byte) {
-		var event claudeWorkflowEvent
-		if json.Unmarshal(line, &event) != nil {
-			return
+	for line := range claudeWorkflowLines(input) {
+		event, err := decodeJSON[claudeWorkflowEvent](line, nil)
+		if err != nil {
+			continue
 		}
 		switch event.Type {
 		case "launched", "started", "result", "failed", "cancelled", "canceled", "killed":
-			sawEvent = true
 		default:
-			return
+			continue
 		}
+		sawEvent = true
 		if run.StartedAt == 0 {
 			run.StartedAt = claudeWorkflowTimestamp(event.StartTime, event.Timestamp, event.TS)
 		}
@@ -266,10 +292,10 @@ func readClaudeWorkflowEvents(input io.Reader, run *claudeWorkflowRun) bool {
 			if run.TaskID == "" {
 				run.TaskID = providerTruncate(event.TaskID, 160)
 			}
-			return
+			continue
 		}
 		if event.AgentID == "" && event.Key == "" || len(event.AgentID) > 160 || len(event.Key) > 240 {
-			return
+			continue
 		}
 		index, exists := byID[event.AgentID]
 		if !exists && event.Key != "" {
@@ -280,7 +306,7 @@ func readClaudeWorkflowEvents(input io.Reader, run *claudeWorkflowRun) bool {
 		}
 		if !exists {
 			if len(run.Workers) >= claudeWorkflowMaxWorkers {
-				return
+				continue
 			}
 			index = len(run.Workers)
 			run.Workers = append(run.Workers, claudeWorkflowWorker{ID: "key:" + event.Key, Status: "unknown"})
@@ -294,11 +320,7 @@ func readClaudeWorkflowEvents(input io.Reader, run *claudeWorkflowRun) bool {
 			byKey[event.Key] = index
 		}
 		if event.Label != "" || worker.Label == "" {
-			label := event.Label
-			if label == "" {
-				label = event.Key
-			}
-			worker.Label = providerTruncate(label, 240)
+			worker.Label = providerTruncate(cmp.Or(event.Label, event.Key), 240)
 		}
 		if event.Phase != "" {
 			worker.Phase = providerTruncate(event.Phase, 240)
@@ -306,71 +328,48 @@ func readClaudeWorkflowEvents(input io.Reader, run *claudeWorkflowRun) bool {
 		if stamp := claudeWorkflowTimestamp(event.Timestamp, event.TS); stamp > worker.ActivityAt {
 			worker.ActivityAt = stamp
 		}
-		switch event.Type {
-		case "started":
+		if event.Type == "started" {
 			if worker.Status == "unknown" {
 				worker.Status = "running"
 			}
-		case "result", "failed", "cancelled", "canceled", "killed":
+		} else {
 			worker.Status = claudeWorkflowStatus(event.Type)
 			if output := claudeWorkflowText(event.Result, event.Error); output != "" {
 				worker.Output = output
 			}
 		}
-	})
+	}
 	return sawEvent
 }
 
-func readClaudeWorkflowLines(input io.Reader, visit func([]byte)) {
-	reader := bufio.NewReaderSize(input, 32<<10)
-	var stored []byte
-	oversized := false
-	for {
-		part, more, err := reader.ReadLine()
-		if err != nil {
-			return
-		}
-		if len(stored)+len(part) > claudeWorkflowLineBytes {
-			oversized = true
-		}
-		if !oversized {
-			if !more && stored == nil {
-				visit(part)
-			} else {
-				stored = append(stored, part...)
-				if !more {
-					visit(stored)
-				}
+func claudeWorkflowLines(input io.Reader) iter.Seq[[]byte] {
+	return func(yield func([]byte) bool) {
+		reader := bufio.NewReaderSize(input, 32<<10)
+		for {
+			line, _, err := readLogLine(reader, claudeWorkflowLineBytes)
+			if err != nil || line != nil && !yield(line) {
+				return
 			}
-		}
-		if !more {
-			stored = nil
-			oversized = false
 		}
 	}
 }
 
 func claudeWorkflowStatus(status string) string {
-	switch strings.ToLower(strings.TrimSpace(status)) {
-	case "completed", "done", "succeeded", "result":
+	status = strings.ToLower(strings.TrimSpace(status))
+	switch status {
+	case "succeeded", "result":
 		return "done"
-	case "failed", "error":
-		return "error"
-	case "killed", "cancelled", "canceled", "stopped", "interrupted":
-		return "cancelled"
-	case "running", "started", "pending", "in_progress":
+	case "started", "pending", "in_progress":
 		return "running"
-	default:
+	case "success":
 		return "unknown"
 	}
+	return cmp.Or(claudeTaskStatus(status), "unknown")
 }
 
 func claudeWorkflowTimestamp(values ...json.RawMessage) int64 {
 	for _, value := range values {
-		var text string
-		if json.Unmarshal(value, &text) != nil {
-			text = string(value)
-		}
+		text := claudeWorkflowRawText(value)
 		if stamp, err := strconv.ParseInt(text, 10, 64); err == nil && stamp > 0 {
 			if stamp < 1e12 {
 				stamp *= 1000
@@ -386,16 +385,17 @@ func claudeWorkflowTimestamp(values ...json.RawMessage) int64 {
 
 func claudeWorkflowText(values ...json.RawMessage) string {
 	for _, value := range values {
-		if len(value) == 0 || string(value) == "null" {
-			continue
-		}
-		var text string
-		if json.Unmarshal(value, &text) != nil {
-			text = string(value)
-		}
-		if text = strings.TrimSpace(text); text != "" {
+		if text := strings.TrimSpace(claudeWorkflowRawText(value)); text != "" {
 			return providerTruncate(text, 4000)
 		}
 	}
 	return ""
+}
+
+func claudeWorkflowRawText(value json.RawMessage) string {
+	var text string
+	if json.Unmarshal(value, &text) != nil {
+		return string(value)
+	}
+	return text
 }

@@ -34,7 +34,7 @@ func TestDesktopNativeDisplayCoordinates(t *testing.T) {
 		{"primary", 1, 1, image.Pt(1919, 1079)},
 		{"all", 0, 0, image.Pt(-1080, -500)},
 	} {
-		events, err := desktopInputEvents(desktopInput{Type: "click", Display: test.id, X: test.x, Y: test.y}, displays)
+		events, err := desktopInputEvents(desktopInput{Type: "click", Display: test.id, X: test.x, Y: test.y}, displays, nil)
 		if err != nil || len(events) != 3 {
 			t.Fatalf("%+v: events=%v err=%v", test, events, err)
 		}
@@ -48,12 +48,12 @@ func TestDesktopNativeDisplayCoordinates(t *testing.T) {
 		{Type: "click", Display: "all", X: 1, Y: 0},
 		{Type: "drag", Display: "all", EndX: 1, EndY: 1},
 	} {
-		events, err := desktopInputEvents(input, displays)
+		events, err := desktopInputEvents(input, displays, nil)
 		if err == nil || len(events) != 0 {
 			t.Fatalf("pointer in monitor gap accepted: %v, %v", events, err)
 		}
 	}
-	if _, err := desktopInputEvents(desktopInput{Type: "key", Display: "unplugged", Key: "enter"}, displays); !errors.Is(err, errDesktopDisplayChanged) {
+	if _, err := desktopInputEvents(desktopInput{Type: "key", Display: "unplugged", Key: "enter"}, displays, nil); !errors.Is(err, errDesktopDisplayChanged) {
 		t.Fatalf("unplugged display: %v", err)
 	}
 }
@@ -79,9 +79,28 @@ func TestDesktopNativeInputEncoding(t *testing.T) {
 	if len(releases) != 2 || releases[0] != chord[2] || releases[1] != chord[3] || len(desktopPendingReleases(chord)) != 0 {
 		t.Fatalf("partial chord cleanup: %+v", releases)
 	}
-	events, err := desktopInputEvents(desktopInput{Type: "scroll", Display: "all", Delta: -2}, []desktopDisplay{{ID: "m", Width: 1000, Height: 500}})
+	events, err := desktopInputEvents(desktopInput{Type: "scroll", Display: "all", Delta: -2}, []desktopDisplay{{ID: "m", Width: 1000, Height: 500}}, nil)
 	if err != nil || len(events) != 2 || int32(events[1].mouse.data) != -240 {
 		t.Fatalf("wheel units: %+v, %v", events, err)
+	}
+}
+
+func TestDesktopCaptureGeometryClipsAndScalesOverlappingMonitors(t *testing.T) {
+	monitors := []desktopDisplay{
+		{ID: "left", X: -200, Y: 20, Width: 200, Height: 80},
+		{ID: "selected", X: -100, Width: 200, Height: 100},
+		{ID: "right", Width: 200, Height: 100},
+		{ID: "outside", X: 300, Width: 200, Height: 100},
+	}
+	geometry := desktopOutputGeometry(monitors, monitorRectangle(monitors[1]), image.Pt(100, 50))
+	if !geometry.covered || len(geometry.parts) != 3 {
+		t.Fatalf("unexpected desktop coverage: %+v", geometry)
+	}
+	for i, want := range []image.Rectangle{image.Rect(0, 10, 50, 50), image.Rect(0, 0, 100, 50), image.Rect(50, 0, 100, 50)} {
+		part := geometry.parts[i]
+		if part.display.ID != monitors[i].ID || part.source != monitorRectangle(monitors[i]).Intersect(geometry.target) || part.destination != want {
+			t.Fatalf("monitor %d: unexpected placement %+v, want destination %v", i, part, want)
+		}
 	}
 }
 
@@ -167,7 +186,7 @@ func TestDesktopExplicitJPEGQualityOnKeyframeAndPatch(t *testing.T) {
 				t.Fatalf("expected patch %v, got %v", area, frame.regions)
 			}
 			pixels := make([]byte, area.Dx()*area.Dy()*4)
-			copyDesktopRect(pixels, area.Dx()*4, image.Point{}, raw, width*4, area)
+			copyDesktopRect(pixels, area.Dx()*4, image.Point{}, raw, width*4, area, area.Dy())
 			expected, err := encodeDesktopPixels(pixels, area.Size(), desktopFrameOptions{codec: "jpeg", jpegQuality: quality}, true)
 			if err != nil || !bytes.Equal(frame.data, expected) {
 				t.Fatalf("the bitrate budget changed explicit JPEG quality %d on %v", quality, area)
@@ -333,9 +352,10 @@ func TestDesktopNativeCaptureFallback(t *testing.T) {
 	monitor := monitors[len(monitors)-1]
 	desktopDuplication.Lock()
 	resetDesktopDuplication()
-	prepareDesktopDuplication(desktopLayoutID(monitors))
-	desktopDuplication.retryAfter[monitor.ID] = time.Now().Add(time.Minute)
 	desktopDuplication.Unlock()
+	unlock := lockDesktopDuplication(desktopLayoutID(monitors))
+	desktopDuplication.retryAfter[monitor.ID] = time.Now().Add(time.Minute)
+	unlock()
 	t.Cleanup(func() {
 		desktopDuplication.Lock()
 		defer desktopDuplication.Unlock()
@@ -366,6 +386,8 @@ func TestDesktopDXGIRotation(t *testing.T) {
 		want     []byte
 	}{
 		{1, 3, 2, []byte{1, 2, 3, 4, 5, 6}},
+		{1, 3, 1, []byte{1, 2, 3}},
+		{1, 3, 3, []byte{1, 2, 3, 1, 2, 3, 4, 5, 6}},
 		{2, 2, 3, []byte{4, 1, 5, 2, 6, 3}},
 		{3, 3, 2, []byte{6, 5, 4, 3, 2, 1}},
 		{4, 2, 3, []byte{3, 6, 2, 5, 1, 4}},

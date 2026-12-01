@@ -1,6 +1,13 @@
 package dev.remotecode.ui.history
 
+import dev.remotecode.ui.common.BackScaffold
+import dev.remotecode.ui.common.ButtonIconLabel
+import dev.remotecode.ui.common.ConfirmationDialog
+import dev.remotecode.ui.common.UiSubmission
+import dev.remotecode.ui.common.runUiRequest
+import dev.remotecode.ui.common.UiRead
 import dev.remotecode.R
+import dev.remotecode.ui.common.ConnectedToggleGroup
 
 import dev.remotecode.i18n.appString
 import androidx.compose.ui.res.stringResource
@@ -20,10 +27,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Computer
-import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Folder
@@ -37,22 +42,12 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.ui.draw.clip
 import androidx.compose.material.icons.rounded.Terminal
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.ButtonGroupDefaults
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SegmentedListItem
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.ToggleButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -73,13 +68,18 @@ import dev.remotecode.data.HistoryItem
 import dev.remotecode.data.Providers
 import dev.remotecode.data.connectionIdentity
 import dev.remotecode.ui.common.ProviderBadge
+import dev.remotecode.ui.common.SegmentedRow
+import dev.remotecode.ui.sessions.SessionSearchField
 import dev.remotecode.ui.common.relativeTime
 import dev.remotecode.ui.common.shortPath
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 
-private enum class HistorySort(val label: String) { NEWEST(appString(R.string.screen_history_001)), OLDEST(appString(R.string.screen_history_002)), NAME(appString(R.string.screen_history_003)) }
+private enum class HistorySort(val label: String, val comparator: Comparator<HistoryItem>) {
+    NEWEST(appString(R.string.screen_history_001), compareByDescending(HistoryItem::updatedAt)),
+    OLDEST(appString(R.string.screen_history_002), compareBy(HistoryItem::updatedAt)),
+    NAME(appString(R.string.screen_history_003), compareBy { it.title.lowercase() }),
+}
 
 private const val AllHistory = "all"
 private val historyFilters = listOf(AllHistory) + Providers.all
@@ -96,41 +96,22 @@ internal suspend fun loadHistorySources(
     onError: (String, Exception) -> Unit,
 ) = coroutineScope {
     for (source in providers) launch {
-        val rows = try {
-            fetch(source)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            onError(source, e)
+        val rows = runUiRequest(onError = { error ->
+            onError(source, error)
             return@launch
-        }
+        }) { fetch(source) }
         onItems(rows.distinctBy { it.externalId }.map { it.copy(provider = source) })
     }
 }
 
-/** Claude のワークツリーは元プロジェクトにまとめる。 */
-private fun projectOf(cwd: String): String {
-    val p = cwd.replace('\\', '/').trimEnd('/')
-    val i = p.indexOf("/.claude/worktrees/")
-    return if (i > 0) p.substring(0, i) else p
-}
+private val HistoryItem.folder get() = cwd.replace('\\', '/').trimEnd('/')
 
-private fun List<HistoryItem>.sortedBy(sort: HistorySort): List<HistoryItem> = when (sort) {
-    HistorySort.NEWEST -> sortedByDescending { it.updatedAt }
-    HistorySort.OLDEST -> sortedBy { it.updatedAt }
-    HistorySort.NAME -> sortedBy { it.title.lowercase() }
-}
+/** Claude のワークツリーは元プロジェクトにまとめる。 */
+internal val HistoryItem.project get() = folder.let { path -> path.substringBefore("/.claude/worktrees/").ifEmpty { path } }
 
 @Composable
 fun HistoryScreen(onBack: () -> Unit, onOpen: (String) -> Unit, onOpenTerminal: (String) -> Unit) {
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = { Text(stringResource(R.string.screen_history_004)) },
-                navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, stringResource(R.string.screen_history_005)) } },
-            )
-        },
-    ) { pad -> HistoryContent(onOpen, onOpenTerminal, Modifier.padding(pad)) }
+    BackScaffold(R.string.screen_history_004, onBack, R.string.screen_history_005) { pad -> HistoryContent(onOpen, onOpenTerminal, Modifier.padding(pad)) }
 }
 
 @Composable
@@ -145,7 +126,7 @@ fun HistoryContent(
     val settings by repo.settings.collectAsState()
     val server = settings?.server
     val identity by repo.activeServerIdentity.collectAsState()
-    val expectedServer = repo.api.server?.takeIf { it.token == server?.token && it.connectionIdentity() == identity }
+    val expectedServer = repo.serverAt(identity)?.takeIf { it.token == server?.token }
     val openServerPicker = LocalOpenServerPicker.current
     val scope = rememberCoroutineScope()
     val context = androidx.compose.ui.platform.LocalContext.current
@@ -153,13 +134,12 @@ fun HistoryContent(
     val haptics = dev.remotecode.ui.common.rememberHaptics()
     var provider by rememberSaveable { mutableStateOf(prefs.getString("provider", null)?.takeIf { it in historyFilters } ?: Providers.CLAUDE) }
     var items by remember(provider, reloadKey, identity) { mutableStateOf<List<HistoryItem>>(emptyList()) }
-    var loading by remember(provider, reloadKey, identity) { mutableStateOf(true) }
-    var error by remember(provider, reloadKey, identity) { mutableStateOf<String?>(null) }
+    val historyRead = remember(provider, reloadKey, identity) { UiRead(initiallyLoading = true) { throw it } }
     var terminalError by remember(identity) { mutableStateOf<String?>(null) }
-    var openingClaudeSessions by remember(identity) { mutableStateOf(false) }
+    val openTerminal = remember(identity) { UiSubmission(scope) }
     var query by rememberSaveable { mutableStateOf("") }
     var confirm by remember { mutableStateOf<HistoryItem?>(null) }
-    var importing by remember { mutableStateOf(false) }
+    val importSession = remember { UiSubmission(scope) }
     var sort by remember { mutableStateOf(runCatching { HistorySort.valueOf(prefs.getString("sort", null) ?: "") }.getOrDefault(HistorySort.NEWEST)) }
     var grouped by remember { mutableStateOf(prefs.getBoolean("grouped", false)) }
     var liveOnly by remember { mutableStateOf(prefs.getBoolean("liveOnly", false)) }
@@ -171,255 +151,193 @@ fun HistoryContent(
         prefs.edit().putStringSet("collapsed", collapsed).apply()
     }
 
-    fun isActiveHost(): Boolean = server != null && repo.settings.value?.server?.token == server.token && repo.api.server?.token == server.token
-
+    fun isActiveHost(): Boolean = server != null && repo.activeHost(server.token) != null
+    fun busy() = importSession.running || openTerminal.running
     fun openClaudeSessions() {
-        val target = expectedServer ?: return
-        if (openingClaudeSessions || importing || !isActiveHost()) return
+        val target = expectedServer?.takeIf { !busy() && isActiveHost() } ?: return
         haptics.tick()
-        openingClaudeSessions = true
-        terminalError = null
-        scope.launch {
-            try {
-                val terminal = repo.api.openClaudeSessionList(target)
-                if (isActiveHost() && repo.api.server?.connectionIdentity() == target.connectionIdentity()) {
-                    onOpenTerminal(terminal.id)
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                terminalError = e.localizedMessage ?: e.javaClass.simpleName
-            } finally {
-                openingClaudeSessions = false
+        openTerminal.launch(
+            onStart = { terminalError = null },
+            onError = { terminalError = it.localizedMessage ?: it.javaClass.simpleName },
+        ) {
+            val terminal = repo.api.openClaudeSessionList(target)
+            if (isActiveHost() && repo.serverAt(target.connectionIdentity()) != null) {
+                onOpenTerminal(terminal.id)
             }
-        }
-    }
-
-    fun importHistory(h: HistoryItem) {
-        val target = expectedServer ?: return
-        if (importing || openingClaudeSessions || !isActiveHost()) return
-        importing = true
-        scope.launch {
-            val id = try {
-                repo.api.import(h.provider, h, expectedServer = target).id
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                if (h.sessionId == null) error = e.message
-                h.sessionId
-            } finally {
-                importing = false
-            }
-            if (id != null && isActiveHost()) onOpen(id)
         }
     }
 
     /** PC で開いている履歴は取り込み済みでも再取得する。 */
-    fun open(h: HistoryItem) {
-        if (!isActiveHost() || importing || openingClaudeSessions) return
+    fun openHistory(h: HistoryItem, confirmed: Boolean = false) {
+        if (!isActiveHost() || busy()) return
         val existing = h.sessionId
         when {
-            existing != null && h.live -> importHistory(h)
-            existing != null -> onOpen(existing)
-            else -> confirm = h
+            existing == null && !confirmed -> confirm = h
+            existing != null && !h.live -> onOpen(existing)
+            else -> {
+                val target = expectedServer ?: return
+                importSession.launch(
+                    onError = { error ->
+                        if (existing == null) historyRead.error = error.message
+                        existing
+                    },
+                    onResult = { id -> if (id != null && isActiveHost()) onOpen(id) },
+                ) { repo.api.import(h.provider, h, expectedServer = target).id }
+            }
         }
     }
 
     LaunchedEffect(provider, reloadKey, identity) {
         val target = expectedServer ?: return@LaunchedEffect
-        loadHistorySources(
-            if (provider == AllHistory) Providers.all else listOf(provider),
-            fetch = { source -> repo.api.history(source, expectedServer = target) },
-            onItems = { items = items + it },
-            onError = { source, e ->
-                val message = e.localizedMessage ?: e.javaClass.simpleName
-                error = listOfNotNull(error, "${Providers.label(source)}: $message").joinToString("\n")
-            },
-        )
-        loading = false
+        historyRead.load(clearError = false) {
+            loadHistorySources(
+                if (provider == AllHistory) Providers.all else listOf(provider),
+                fetch = { source -> repo.api.history(source, expectedServer = target) },
+                onItems = { items = items + it },
+                onError = { source, e ->
+                    val message = e.localizedMessage ?: e.javaClass.simpleName
+                    historyRead.error = listOfNotNull(historyRead.error, "${Providers.label(source)}: $message").joinToString("\n")
+                },
+            )
+        }
     }
 
     val shown = remember(items, query, liveOnly, sort) {
-        items.filter { query.isBlank() || it.title.contains(query, true) || it.cwd.contains(query, true) || it.preview.contains(query, true) }
-            .filter { !liveOnly || it.live }
-            .sortedBy(sort)
+        items.filter {
+            (!liveOnly || it.live) && (query.isBlank() || it.title.contains(query, true) || it.cwd.contains(query, true) || it.preview.contains(query, true))
+        }.sortedWith(sort.comparator)
     }
-    val groups = remember(shown, grouped, sort) {
-        if (!grouped) return@remember emptyList()
-        val g = shown.groupBy { projectOf(it.cwd) }.entries
-        when (sort) {
-            HistorySort.NEWEST -> g.sortedByDescending { e -> e.value.maxOf { it.updatedAt } }
-            HistorySort.OLDEST -> g.sortedBy { e -> e.value.minOf { it.updatedAt } }
-            HistorySort.NAME -> g.sortedBy { e -> e.key.substringAfterLast('/').lowercase() }
-        }
+    val sections = remember(shown, grouped, sort) {
+        // For date order, the first row in each group already has its earliest or latest time.
+        val groups: Map<String?, List<HistoryItem>> = if (grouped) shown.groupBy(HistoryItem::project) else mapOf(null to shown)
+        if (grouped && sort == HistorySort.NAME) groups.entries.sortedBy { it.key.orEmpty().substringAfterLast('/').lowercase() }
+        else groups.entries.toList()
     }
-    val visibleProjects = remember(groups) { groups.mapTo(mutableSetOf()) { it.key } }
+    val visibleProjects = remember(sections) { sections.mapNotNullTo(mutableSetOf()) { it.key } }
 
-    run {
-        Column(modifier.fillMaxSize()) {
-            Row(
-                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp),
-                horizontalArrangement = Arrangement.spacedBy(ButtonGroupDefaults.ConnectedSpaceBetween),
-            ) {
-                historyFilters.forEachIndexed { i, p ->
-                    ToggleButton(
-                        checked = provider == p,
-                        onCheckedChange = {
-                            if (p != provider) {
-                                haptics.tick()
-                                provider = p
-                                prefs.edit().putString("provider", p).apply()
-                            }
-                        },
-                        shapes = when (i) {
-                            0 -> ButtonGroupDefaults.connectedLeadingButtonShapes()
-                            historyFilters.lastIndex -> ButtonGroupDefaults.connectedTrailingButtonShapes()
-                            else -> ButtonGroupDefaults.connectedMiddleButtonShapes()
-                        },
-                        contentPadding = PaddingValues(horizontal = 8.dp),
-                    ) {
-                        if (p == AllHistory) Icon(Icons.Rounded.History, null, Modifier.size(18.dp))
-                        else dev.remotecode.ui.common.BrandIcon(p, 18.dp)
-                        Spacer(Modifier.size(4.dp))
-                        Text(if (p == AllHistory) stringResource(R.string.screen_net_log_046) else Providers.label(p), maxLines = 1)
-                    }
+    Column(modifier.fillMaxSize()) {
+        ConnectedToggleGroup(
+            historyFilters, selected = { provider == it },
+            onSelect = { next ->
+                if (next != provider) {
+                    haptics.tick()
+                    provider = next
+                    prefs.edit().putString("provider", next).apply()
+                }
+            },
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp),
+            buttonModifier = { Modifier },
+            padding = PaddingValues(horizontal = 8.dp),
+        ) { p ->
+            if (p == AllHistory) Icon(Icons.Rounded.History, null, Modifier.size(18.dp))
+            else dev.remotecode.ui.common.BrandIcon(p, 18.dp)
+            Spacer(Modifier.size(4.dp))
+            Text(if (p == AllHistory) stringResource(R.string.screen_net_log_046) else Providers.label(p), maxLines = 1)
+        }
+        val canListClaude = provider == Providers.CLAUDE || provider == AllHistory
+        if (server != null && (openServerPicker != null || canListClaude)) {
+            FlowRow(Modifier.fillMaxWidth().padding(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                if (openServerPicker != null) TextButton(onClick = openServerPicker, enabled = !busy()) {
+                    Icon(Icons.Rounded.Computer, null, Modifier.size(18.dp))
+                    Spacer(Modifier.size(6.dp))
+                    val name = server.pickerName { stringResource(R.string.server_picker_default_pc) }
+                    Text(stringResource(R.string.server_picker_current, name), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                if (canListClaude) TextButton(onClick = ::openClaudeSessions, enabled = expectedServer != null && !busy()) {
+                    if (openTerminal.running) LoadingIndicator(Modifier.size(18.dp))
+                    else Icon(Icons.Rounded.Terminal, null, Modifier.size(18.dp))
+                    Spacer(Modifier.size(6.dp))
+                    Text(stringResource(R.string.claude_history_other_sessions))
                 }
             }
-            val canListClaude = provider == Providers.CLAUDE || provider == AllHistory
-            if (server != null && (openServerPicker != null || canListClaude)) {
-                FlowRow(Modifier.fillMaxWidth().padding(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    if (openServerPicker != null) TextButton(onClick = openServerPicker, enabled = !importing && !openingClaudeSessions) {
-                        Icon(Icons.Rounded.Computer, null, Modifier.size(18.dp))
-                        Spacer(Modifier.size(6.dp))
-                        val name = server.name.ifBlank { server.pickerHost() ?: stringResource(R.string.server_picker_default_pc) }
-                        Text(stringResource(R.string.server_picker_current, name), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
-                    if (canListClaude) TextButton(onClick = ::openClaudeSessions, enabled = expectedServer != null && !importing && !openingClaudeSessions) {
-                        if (openingClaudeSessions) LoadingIndicator(Modifier.size(18.dp))
-                        else Icon(Icons.Rounded.Terminal, null, Modifier.size(18.dp))
-                        Spacer(Modifier.size(6.dp))
-                        Text(stringResource(R.string.claude_history_other_sessions))
-                    }
-                }
+        }
+        SessionSearchField(query, { query = it }, R.string.screen_history_006,
+            Modifier.padding(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 4.dp))
+        Row(
+            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            HistorySort.entries.forEach { s ->
+                FilterChip(
+                    selected = sort == s,
+                    onClick = { haptics.tick(); sort = s; save() },
+                    label = { Text(s.label) },
+                    leadingIcon = if (sort == s) ({ Icon(Icons.Rounded.SwapVert, null, Modifier.size(16.dp)) }) else null,
+                )
             }
-            OutlinedTextField(
-                value = query,
-                onValueChange = { query = it },
-                leadingIcon = { Icon(Icons.Rounded.Search, null) },
-                placeholder = { Text(stringResource(R.string.screen_history_006)) },
-                singleLine = true,
-                shape = MaterialTheme.shapes.extraLarge,
-                modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 4.dp),
+            FilterChip(
+                selected = grouped,
+                onClick = { haptics.toggle(!grouped); grouped = !grouped; save() },
+                label = { Text(stringResource(R.string.screen_history_007)) },
+                leadingIcon = { Icon(Icons.Rounded.Folder, null, Modifier.size(16.dp)) },
             )
-            Row(
-                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 4.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
+            FilterChip(
+                selected = liveOnly,
+                onClick = { haptics.toggle(!liveOnly); liveOnly = !liveOnly; save() },
+                label = { Text(stringResource(R.string.screen_history_008)) },
+            )
+        }
+        if (visibleProjects.isNotEmpty()) {
+            FlowRow(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End),
             ) {
-                HistorySort.entries.forEach { s ->
-                    FilterChip(
-                        selected = sort == s,
-                        onClick = { haptics.tick(); sort = s; save() },
-                        label = { Text(s.label) },
-                        leadingIcon = if (sort == s) ({ Icon(Icons.Rounded.SwapVert, null, Modifier.size(16.dp)) }) else null,
-                    )
-                }
-                FilterChip(
-                    selected = grouped,
-                    onClick = { haptics.toggle(!grouped); grouped = !grouped; save() },
-                    label = { Text(stringResource(R.string.screen_history_007)) },
-                    leadingIcon = { Icon(Icons.Rounded.Folder, null, Modifier.size(16.dp)) },
-                )
-                FilterChip(
-                    selected = liveOnly,
-                    onClick = { haptics.toggle(!liveOnly); liveOnly = !liveOnly; save() },
-                    label = { Text(stringResource(R.string.screen_history_008)) },
-                )
-            }
-            if (visibleProjects.isNotEmpty()) {
-                FlowRow(
-                    Modifier.fillMaxWidth().padding(horizontal = 16.dp),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End),
-                ) {
+                for (expand in listOf(true, false)) {
                     TextButton(
-                        onClick = { setExpanded(visibleProjects, true) },
-                        enabled = visibleProjects.any { it in collapsed },
+                        onClick = { setExpanded(visibleProjects, expand) },
+                        enabled = visibleProjects.any { (it in collapsed) == expand },
                     ) {
-                        Icon(Icons.Rounded.UnfoldMore, null, Modifier.size(18.dp))
-                        Spacer(Modifier.size(4.dp))
-                        Text(stringResource(R.string.history_expand_all))
-                    }
-                    TextButton(
-                        onClick = { setExpanded(visibleProjects, false) },
-                        enabled = visibleProjects.any { it !in collapsed },
-                    ) {
-                        Icon(Icons.Rounded.UnfoldLess, null, Modifier.size(18.dp))
-                        Spacer(Modifier.size(4.dp))
-                        Text(stringResource(R.string.history_collapse_all))
+                        val icon = if (expand) Icons.Rounded.UnfoldMore else Icons.Rounded.UnfoldLess
+                        ButtonIconLabel(icon, stringResource(if (expand) R.string.history_expand_all else R.string.history_collapse_all), spacing = 4.dp)
                     }
                 }
             }
-            Box(Modifier.fillMaxSize()) {
-                val listState = key(provider) { rememberLazyListState() }
-                // On return, measuring just the headers would reset a restored scroll position.
-                val hasSavedScroll = remember(listState, reloadKey) {
-                    listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 0
-                }
-                val restoringScroll = loading && hasSavedScroll
-                if (!restoringScroll) LazyColumn(
-                    state = listState,
-                    contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 6.dp, bottom = 24.dp),
-                    verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap),
-                ) {
-                    header?.invoke(this)
-                    terminalError?.let { item { Text(it, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(16.dp)) } }
-                    error?.let { item { Text(it, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(16.dp)) } }
-                    if (grouped) {
-                        groups.forEach { (project, list) ->
-                            val open = project !in collapsed
-                            item(key = "group:$project") {
-                                ProjectHeader(project, list, open) {
-                                    setExpanded(setOf(project), !open)
-                                }
-                            }
-                            if (open) {
-                                itemsIndexed(list, key = { _, h -> h.listKey }) { i, h ->
-                                    HistoryRow(h, i, list.size, showFolder = projectOf(h.cwd) != h.cwd.replace('\\', '/').trimEnd('/'), showProvider = provider == AllHistory) { open(h) }
-                                }
-                            }
-                        }
-                    } else {
-                        itemsIndexed(shown, key = { _, h -> h.listKey }) { i, h ->
-                            HistoryRow(h, i, shown.size, showFolder = true, showProvider = provider == AllHistory) { open(h) }
-                        }
-                    }
-                    if (!loading && shown.isEmpty() && error == null) {
-                        item { Text(stringResource(R.string.screen_history_009), modifier = Modifier.padding(24.dp), color = MaterialTheme.colorScheme.onSurfaceVariant) }
-                    }
-                }
-                if (restoringScroll || (loading && items.isEmpty()) || importing) LoadingIndicator(Modifier.align(Alignment.Center))
+        }
+        Box(Modifier.fillMaxSize()) {
+            val listState = key(provider) { rememberLazyListState() }
+            // On return, measuring just the headers would reset a restored scroll position.
+            val hasSavedScroll = remember(listState, reloadKey) {
+                listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 0
             }
+            val restoringScroll = historyRead.loading && hasSavedScroll
+            if (!restoringScroll) LazyColumn(
+                state = listState,
+                contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 6.dp, bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap),
+            ) {
+                header?.invoke(this)
+                listOfNotNull(terminalError, historyRead.error).forEach { message ->
+                    item { Text(message, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(16.dp)) }
+                }
+                sections.forEach { (project, list) ->
+                    val expanded = project == null || project !in collapsed
+                    if (project != null) item(key = "group:$project") {
+                        ProjectHeader(project, list, expanded) { setExpanded(setOf(project), !expanded) }
+                    }
+                    if (expanded) itemsIndexed(list, key = { _, h -> h.listKey }) { i, h ->
+                        HistoryRow(h, i, list.size, showFolder = project != h.folder, showProvider = provider == AllHistory) { openHistory(h) }
+                    }
+                }
+                if (!historyRead.loading && shown.isEmpty() && historyRead.error == null) {
+                    item { Text(stringResource(R.string.screen_history_009), modifier = Modifier.padding(24.dp), color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                }
+            }
+            if (restoringScroll || (historyRead.loading && items.isEmpty()) || importSession.running) LoadingIndicator(Modifier.align(Alignment.Center))
         }
     }
 
     confirm?.let { h ->
-        AlertDialog(modifier = dev.remotecode.ui.common.hapticArea(), 
-            onDismissRequest = { confirm = null },
-            title = { Text(if (h.live) appString(R.string.screen_history_010) else appString(R.string.screen_history_011)) },
-            text = {
-                Text(
-                    if (h.live) appString(R.string.screen_history_012, h.title)
-                    else appString(R.string.screen_history_013, h.title),
-                )
+        ConfirmationDialog(
+            appString(if (h.live) R.string.screen_history_010 else R.string.screen_history_011),
+            stringResource(R.string.screen_history_014),
+            stringResource(R.string.screen_history_015),
+            onDismiss = { confirm = null },
+            onConfirm = {
+                confirm = null
+                openHistory(h, confirmed = true)
             },
-            confirmButton = {
-                Button(onClick = {
-                    confirm = null
-                    importHistory(h)
-                }) { Text(stringResource(R.string.screen_history_014)) }
-            },
-            dismissButton = { TextButton(onClick = { confirm = null }) { Text(stringResource(R.string.screen_history_015)) } },
-        )
+        ) { Text(appString(if (h.live) R.string.screen_history_012 else R.string.screen_history_013, h.title)) }
     }
 }
 
@@ -452,11 +370,9 @@ private fun ProjectHeader(project: String, list: List<HistoryItem>, open: Boolea
 }
 
 @Composable
-private fun HistoryRow(h: HistoryItem, index: Int, count: Int, showFolder: Boolean, showProvider: Boolean, onClick: () -> Unit) {
-    SegmentedListItem(
-        onClick = onClick,
-        shapes = ListItemDefaults.segmentedShapes(index = index, count = count),
-        colors = ListItemDefaults.segmentedColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+private fun HistoryRow(h: HistoryItem, index: Int, count: Int, showFolder: Boolean, showProvider: Boolean, onClick: () -> Unit) =
+    SegmentedRow(
+        h.title, index, count, onClick, titleLines = 2,
         leadingContent = { ProviderBadge(h.provider, running = h.running, waiting = false, size = 40.dp) },
         overlineContent = {
             Text(
@@ -470,5 +386,4 @@ private fun HistoryRow(h: HistoryItem, index: Int, count: Int, showFolder: Boole
             if (h.sessionId != null) Text(stringResource(R.string.screen_history_020), color = MaterialTheme.colorScheme.primary)
             else if (h.preview.isNotBlank() && h.preview != h.title) Text(h.preview, maxLines = 1, overflow = TextOverflow.Ellipsis)
         },
-    ) { Text(h.title, maxLines = 2, overflow = TextOverflow.Ellipsis) }
-}
+    )

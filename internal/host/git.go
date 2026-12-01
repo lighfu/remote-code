@@ -2,6 +2,7 @@ package host
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -32,10 +33,7 @@ func (b *gitBuffer) Write(p []byte) (int, error) {
 	n := len(p)
 	remaining := b.max - b.data.Len()
 	if remaining > 0 {
-		if remaining > n {
-			remaining = n
-		}
-		_, _ = b.data.Write(p[:remaining])
+		_, _ = b.data.Write(p[:min(n, remaining)])
 	}
 	if n > remaining {
 		b.overflow = true
@@ -45,17 +43,14 @@ func (b *gitBuffer) Write(p []byte) (int, error) {
 func gitRun(cwd, input string, timeout time.Duration, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "git", append(append([]string{}, gitBase...), args...)...)
+	cmd := HostCommand(ctx, "git", slices.Concat(gitBase, args)...)
 	cmd.Dir = cwd
-	fileHideCommand(cmd)
-	env := []string{}
+	cmd.WaitDelay = 2 * time.Second // Bound output draining after Git exits.
 	removed := map[string]bool{"GIT_DIR": true, "GIT_WORK_TREE": true, "GIT_INDEX_FILE": true, "GIT_OBJECT_DIRECTORY": true, "GIT_ALTERNATE_OBJECT_DIRECTORIES": true, "GIT_COMMON_DIR": true, "GIT_PREFIX": true, "GIT_TERMINAL_PROMPT": true, "GCM_INTERACTIVE": true, "GIT_OPTIONAL_LOCKS": true, "GIT_PAGER": true, "LC_ALL": true}
-	for _, v := range os.Environ() {
-		key := strings.SplitN(v, "=", 2)[0]
-		if !removed[key] {
-			env = append(env, v)
-		}
-	}
+	env := slices.DeleteFunc(os.Environ(), func(v string) bool {
+		key, _, _ := strings.Cut(v, "=")
+		return removed[key]
+	})
 	cmd.Env = append(env, "GIT_TERMINAL_PROMPT=0", "GCM_INTERACTIVE=Never", "GIT_OPTIONAL_LOCKS=0", "GIT_PAGER=cat", "LC_ALL=C")
 	if os.Getenv("GIT_SSH_COMMAND") == "" {
 		cmd.Env = append(cmd.Env, "GIT_SSH_COMMAND=ssh -oBatchMode=yes")
@@ -66,7 +61,7 @@ func gitRun(cwd, input string, timeout time.Duration, args ...string) (string, e
 	cmd.Stderr = stderr
 	cmd.Stdin = strings.NewReader(input)
 	err := cmd.Run()
-	if ctx.Err() != nil {
+	if ctx.Err() != nil || errors.Is(err, exec.ErrWaitDelay) {
 		return "", fileProblem(504, "Git operation timed out. Please check the results before trying again.")
 	}
 	if out.overflow {
@@ -78,15 +73,19 @@ func gitRun(cwd, input string, timeout time.Duration, args ...string) (string, e
 		}
 		message := strings.TrimSpace(stderr.data.String())
 		if message == "" {
-			message = strings.TrimSpace(out.data.String())
+			message = cmp.Or(strings.TrimSpace(out.data.String()), err.Error())
 		}
-		if message == "" {
-			message = err.Error()
-		}
-		message = gitSanitize(message)
-		return "", fileProblem(409, message)
+		return "", fileProblem(409, gitSanitize(message))
 	}
 	return out.data.String(), nil
+}
+
+func gitRunDiff(root string, staged bool, args ...string) (string, error) {
+	flags := []string{"diff", "--no-ext-diff", "--no-textconv", "--find-renames"}
+	if staged {
+		flags = append(flags, "--cached")
+	}
+	return gitRun(root, "", 12*time.Second, append(flags, args...)...)
 }
 
 var gitCredentials = regexp.MustCompile(`(https?://)[^\s/@]+@`)
@@ -95,28 +94,23 @@ var gitDrivePrefix = regexp.MustCompile(`^[A-Za-z]:`)
 
 func gitSanitize(message string) string {
 	message = gitCredentials.ReplaceAllString(gitANSI.ReplaceAllString(message, ""), "${1}***@")
-	if len(message) > 4000 {
-		message = message[:4000]
-	}
-	return message
+	return message[:min(len(message), 4000)]
 }
-func gitRoot(cwd string) (string, error) {
+func gitRoot(cwd, missing string) (string, error) {
 	if st, err := os.Stat(cwd); err != nil || !st.IsDir() {
 		return "", fileProblem(404, "Workspace folder not found.")
 	}
 	out, err := gitRun(cwd, "", 12*time.Second, "rev-parse", "--show-toplevel")
-	if err != nil {
-		if strings.Contains(err.Error(), "not a git repository") || strings.Contains(err.Error(), "must be run in a work tree") {
-			return "", nil
-		}
+	var root string
+	switch {
+	case err == nil:
+		root, err = filepath.EvalSymlinks(strings.TrimRight(out, "\r\n"))
+	case strings.Contains(err.Error(), "not a git repository"), strings.Contains(err.Error(), "must be run in a work tree"):
+		err = nil
+	default:
 		return "", err
 	}
-	return filepath.EvalSymlinks(strings.TrimRight(out, "\r\n"))
-}
-
-func gitRequiredRoot(cwd, missing string) (string, error) {
-	root, err := gitRoot(cwd)
-	if err == nil && root == "" {
+	if err == nil && root == "" && missing != "" {
 		err = fileProblem(http.StatusNotFound, missing)
 	}
 	return root, err
@@ -124,11 +118,18 @@ func gitRequiredRoot(cwd, missing string) (string, error) {
 
 const gitNoRepo = "This folder is not managed by Git."
 const gitNoChanges = "No modified files found. Please refresh and check again."
+const gitUntrackedPreviewLimit = 256 * 1024
 
 func gitEmpty() M {
 	return M{"isRepo": false, "ahead": 0, "behind": 0, "files": []M{}, "changedFiles": 0, "additions": 0, "deletions": 0, "stagedFiles": 0, "unstagedFiles": 0, "untrackedFiles": 0, "conflictedFiles": 0, "lineStatsPartial": false, "remotes": []M{}, "at": time.Now().UnixMilli()}
 }
-func gitParseStatus(text, root string) M {
+
+type gitWorktreeStatus struct {
+	info    M
+	changed map[string]M // First porcelain row for each literal path.
+}
+
+func gitParseStatus(text, root string) (gitWorktreeStatus, error) {
 	result := gitEmpty()
 	result["isRepo"] = true
 	result["root"] = root
@@ -136,124 +137,144 @@ func gitParseStatus(text, root string) M {
 	result["detached"] = false
 	entries := strings.Split(text, "\x00")
 	files := []M{}
+	changed := map[string]M{}
+	counts := [...]struct{ flag, total string }{
+		{"staged", "stagedFiles"}, {"unstaged", "unstagedFiles"}, {"untracked", "untrackedFiles"}, {"conflict", "conflictedFiles"},
+	}
 	for i := 0; i < len(entries); i++ {
 		entry := entries[i]
+		var file M
 		switch {
-		case strings.HasPrefix(entry, "# branch.head "):
-			name := strings.TrimPrefix(entry, "# branch.head ")
-			result["detached"] = name == "(detached)"
-			if name != "(detached)" {
-				result["branch"] = name
+		case strings.HasPrefix(entry, "# branch."):
+			key, value, found := strings.Cut(entry[len("# branch."):], " ")
+			switch {
+			case !found:
+				continue
+			case key == "head":
+				result["detached"] = value == "(detached)"
+				if value != "(detached)" {
+					result["branch"] = value
+				}
+			case key == "oid" && value != "(initial)":
+				result["head"] = value
+			case key == "upstream":
+				result["upstream"] = value
+			case key == "ab":
+				var ahead, behind int
+				fmt.Sscanf(entry, "# branch.ab +%d -%d", &ahead, &behind)
+				result["ahead"], result["behind"] = ahead, behind
 			}
-		case strings.HasPrefix(entry, "# branch.oid "):
-			head := strings.TrimPrefix(entry, "# branch.oid ")
-			if head != "(initial)" {
-				result["head"] = head
-			}
-		case strings.HasPrefix(entry, "# branch.upstream "):
-			result["upstream"] = strings.TrimPrefix(entry, "# branch.upstream ")
-		case strings.HasPrefix(entry, "# branch.ab "):
-			var ahead, behind int
-			fmt.Sscanf(entry, "# branch.ab +%d -%d", &ahead, &behind)
-			result["ahead"] = ahead
-			result["behind"] = behind
+			continue
 		case strings.HasPrefix(entry, "? "):
-			files = append(files, M{"path": entry[2:], "indexStatus": "?", "worktreeStatus": "?", "staged": false, "unstaged": false, "untracked": true, "conflict": false, "additions": 0, "deletions": 0, "binary": false})
-		case len(entry) > 2 && (entry[0] == '1' || entry[0] == '2' || entry[0] == 'u'):
-			count := 9
-			if entry[0] == '2' {
-				count = 10
-			} else if entry[0] == 'u' {
-				count = 11
+			file = gitStatusFile(entry[2:], "??", false, true)
+		case len(entry) > 2:
+			count := gitStatusFieldCount[entry[0]]
+			if count == 0 {
+				continue
 			}
 			fields := strings.SplitN(entry, " ", count)
 			if len(fields) != count || len(fields[1]) != 2 {
 				continue
 			}
-			status := fields[1]
-			file := M{"path": fields[count-1], "indexStatus": status[:1], "worktreeStatus": status[1:], "staged": status[0] != '.', "unstaged": status[1] != '.', "untracked": false, "conflict": entry[0] == 'u', "additions": 0, "deletions": 0, "binary": false}
+			file = gitStatusFile(fields[count-1], fields[1], entry[0] == 'u', false)
 			if entry[0] == '2' && i+1 < len(entries) {
 				i++
 				file["originalPath"] = entries[i]
 			}
-			files = append(files, file)
-		}
-	}
-	result["files"] = files
-	return result
-}
-func gitNumstat(text string) map[string]M {
-	result := map[string]M{}
-	records := strings.Split(text, "\x00")
-	for i := 0; i < len(records); i++ {
-		parts := strings.SplitN(records[i], "\t", 3)
-		if len(parts) != 3 {
+		default:
 			continue
 		}
-		name := parts[2]
-		if name == "" && i+2 < len(records) {
-			i += 2
-			name = records[i]
+		if len(files) == 5000 {
+			return gitWorktreeStatus{}, fileProblem(413, "Changed files exceed 5000. Please reduce the scope of changes.")
 		}
-		if name == "" {
-			continue
+		files = append(files, file)
+		if path := S(file, "path"); changed[path] == nil {
+			changed[path] = file
 		}
-		v := result[name]
-		if v == nil {
-			v = M{"additions": 0, "deletions": 0, "binary": false}
+		for _, count := range counts {
+			if B(file, count.flag) {
+				result[count.total] = result[count.total].(int) + 1
+			}
 		}
-		a, _ := strconv.Atoi(parts[0])
-		d, _ := strconv.Atoi(parts[1])
-		v["additions"] = int(N(v, "additions")) + a
-		v["deletions"] = int(N(v, "deletions")) + d
-		v["binary"] = B(v, "binary") || parts[0] == "-" || parts[1] == "-"
-		result[name] = v
+	}
+	result["files"], result["changedFiles"] = files, len(files)
+	return gitWorktreeStatus{info: result, changed: changed}, nil
+}
+
+var gitStatusFieldCount = [256]int{'1': 9, '2': 10, 'u': 11}
+
+func gitStatusFile(path, status string, conflict, untracked bool) M {
+	return M{"path": path, "indexStatus": status[:1], "worktreeStatus": status[1:], "staged": !untracked && status[0] != '.', "unstaged": !untracked && status[1] != '.', "untracked": untracked, "conflict": conflict, "additions": 0, "deletions": 0, "binary": false}
+}
+
+type gitLineCounts struct {
+	additions, deletions int
+	binary               bool
+}
+
+func (counts gitLineCounts) with(other gitLineCounts) gitLineCounts {
+	return gitLineCounts{counts.additions + other.additions, counts.deletions + other.deletions, counts.binary || other.binary}
+}
+
+func gitNumstat(outputs ...string) map[string]gitLineCounts {
+	result := map[string]gitLineCounts{}
+	for _, text := range outputs {
+		records := strings.Split(text, "\x00")
+		for i := 0; i < len(records); i++ {
+			parts := strings.SplitN(records[i], "\t", 3)
+			if len(parts) != 3 {
+				continue
+			}
+			name := parts[2]
+			if name == "" && i+2 < len(records) {
+				i += 2
+				name = records[i]
+			}
+			if name == "" {
+				continue
+			}
+			a, _ := strconv.Atoi(parts[0])
+			d, _ := strconv.Atoi(parts[1])
+			result[name] = result[name].with(gitLineCounts{a, d, parts[0] == "-" || parts[1] == "-"})
+		}
 	}
 	return result
 }
-func gitFiles(status M) []M {
-	if v, ok := status["files"].([]M); ok {
-		return v
-	}
-	return []M{}
-}
-func gitWorking(root, path string, limit int) ([]byte, bool, error) {
+
+func gitWorking(root, path string, limit int) (content []byte, binary, truncated bool, err error) {
 	if err := gitPath(path); err != nil {
-		return nil, false, err
+		return nil, false, false, err
 	}
 	p := filepath.Join(root, filepath.FromSlash(path))
 	st, err := os.Lstat(p)
 	if err != nil {
-		return nil, false, err
+		return nil, false, false, err
 	}
 	if !st.Mode().IsRegular() {
-		return nil, false, fileProblem(400, "Only regular files can be displayed")
+		return nil, false, false, fileProblem(400, "Only regular files can be displayed")
 	}
 	real, err := filepath.EvalSymlinks(p)
 	if err != nil {
-		return nil, false, err
+		return nil, false, false, err
 	}
 	if !fileInside(root, real) {
-		return nil, false, fileProblem(403, "Files outside the repository cannot be displayed")
+		return nil, false, false, fileProblem(403, "Files outside the repository cannot be displayed")
 	}
-	f, err := os.Open(p)
+	changed := fileProblem(409, "The file changed while reading")
+	f, actual, err := openRegularFile(p, changed, nil)
 	if err != nil {
-		return nil, false, err
+		return nil, false, false, err
 	}
 	defer f.Close()
-	actual, err := f.Stat()
-	if err != nil {
-		return nil, false, err
-	}
 	if !os.SameFile(st, actual) {
-		return nil, false, fileProblem(409, "The file changed while reading")
+		return nil, false, false, changed
 	}
 	data := make([]byte, min(int(actual.Size()), limit))
 	n, err := f.Read(data)
 	if err != nil && n == 0 && actual.Size() > 0 {
-		return nil, false, err
+		return nil, false, false, err
 	}
-	return data[:n], actual.Size() > int64(limit), nil
+	return data[:n], bytes.IndexByte(data[:n], 0) >= 0, actual.Size() > int64(limit), nil
 }
 func gitLines(data []byte) int {
 	count := bytes.Count(data, []byte{'\n'})
@@ -279,7 +300,7 @@ func gitStatus(cwd string, force bool) (M, error) {
 	if err != errGitResolveRoot {
 		return status, err
 	}
-	root, err := gitRoot(cwd)
+	root, err := gitRoot(cwd, "")
 	if err != nil {
 		return nil, err
 	}
@@ -289,35 +310,12 @@ func gitStatus(cwd string, force bool) (M, error) {
 	return gitSnapshots.read(fileKey(root), force, func() (M, error) { return gitReadStatus(root, false) })
 }
 
-func gitReadPorcelain(root string) (M, error) {
+func gitReadPorcelain(root string) (gitWorktreeStatus, error) {
 	out, err := gitRun(root, "", 12*time.Second, "status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all")
 	if err != nil {
-		return nil, err
+		return gitWorktreeStatus{}, err
 	}
-	status := gitParseStatus(out, root)
-	files := gitFiles(status)
-	if len(files) > 5000 {
-		return nil, fileProblem(413, "Changed files exceed 5000. Please reduce the scope of changes.")
-	}
-	var staged, unstaged, untracked, conflicted int
-	for _, file := range files {
-		if B(file, "staged") {
-			staged++
-		}
-		if B(file, "unstaged") {
-			unstaged++
-		}
-		if B(file, "untracked") {
-			untracked++
-		}
-		if B(file, "conflict") {
-			conflicted++
-		}
-	}
-	status["changedFiles"] = len(files)
-	status["stagedFiles"], status["unstagedFiles"] = staged, unstaged
-	status["untrackedFiles"], status["conflictedFiles"] = untracked, conflicted
-	return status, nil
+	return gitParseStatus(out, root)
 }
 
 func gitReadStatus(root string, verifyRoot bool) (M, error) {
@@ -329,28 +327,23 @@ func gitReadStatus(root string, verifyRoot bool) (M, error) {
 	var rootErr error
 	if verifyRoot {
 		reads.Go(func() {
-			actualRoot, rootErr = gitRoot(root)
+			actualRoot, rootErr = gitRoot(root, "")
 			if rootErr == nil && (actualRoot == "" || fileKey(actualRoot) != fileKey(filepath.Clean(root))) {
 				rootErr = errGitResolveRoot
 			}
 		})
 	}
 	reads.Go(func() { remotes, remoteErr = gitRemotes(root) })
-	status, err := gitReadPorcelain(root)
+	worktree, err := gitReadPorcelain(root)
 	reads.Wait()
-	if rootErr != nil {
-		return nil, rootErr
-	}
-	if err != nil {
+	if err := cmp.Or(rootErr, err, remoteErr); err != nil {
 		return nil, err
 	}
-	if remoteErr != nil {
-		return nil, remoteErr
-	}
+	status := worktree.info
 	status["remotes"] = remotes
 	status["root"] = actualRoot
-	files := gitFiles(status)
-	var stats [2]map[string]M
+	files := maps(status["files"])
+	var outputs [2]string
 	var statErrors [2]error
 	reads.Go(func() {
 		for _, file := range files {
@@ -369,62 +362,43 @@ func gitReadStatus(root string, verifyRoot bool) (M, error) {
 		if N(status, count) == 0 {
 			continue
 		}
-		reads.Go(func() {
-			args := []string{"diff", "--numstat", "-z", "--no-ext-diff", "--no-textconv", "--find-renames"}
-			if i == 0 {
-				args = append(args, "--cached")
-			}
-			var out string
-			out, statErrors[i] = gitRun(root, "", 12*time.Second, args...)
-			if statErrors[i] == nil {
-				stats[i] = gitNumstat(out)
-			}
-		})
+		reads.Go(func() { outputs[i], statErrors[i] = gitRunDiff(root, i == 0, "--numstat", "-z") })
 	}
 	reads.Wait()
-	for _, err := range statErrors {
-		if err != nil {
-			return nil, err
-		}
+	if err := cmp.Or(statErrors[0], statErrors[1]); err != nil {
+		return nil, err
 	}
+	stats := gitNumstat(outputs[:]...)
 	budget, scanned := 2*1024*1024, 0
+	var totals gitLineCounts
+	partial := false
 	for _, file := range files {
-		for _, stat := range stats {
-			if v := stat[S(file, "path")]; v != nil {
-				file["additions"] = int(N(file, "additions") + N(v, "additions"))
-				file["deletions"] = int(N(file, "deletions") + N(v, "deletions"))
-				file["binary"] = B(file, "binary") || B(v, "binary")
-			}
-		}
-		if B(file, "untracked") {
-			if budget <= 0 || scanned >= 256 {
-				status["lineStatsPartial"] = true
-				file["lineStatsPartial"] = true
-				continue
-			}
+		path := S(file, "path")
+		lines := stats[path]
+		untracked := B(file, "untracked")
+		counted, truncated := !untracked, false
+		if untracked && budget > 0 && scanned < 256 {
 			scanned++
-			content, truncated, err := gitWorking(actualRoot, S(file, "path"), min(256*1024, budget))
-			if err != nil {
-				status["lineStatsPartial"] = true
-				file["lineStatsPartial"] = true
-				continue
-			}
-			budget -= len(content)
-			file["binary"] = bytes.IndexByte(content, 0) >= 0
-			if truncated {
-				status["lineStatsPartial"] = true
-				file["lineStatsPartial"] = true
-			} else if !B(file, "binary") {
-				file["additions"] = gitLines(content)
+			content, binary, clipped, err := gitWorking(actualRoot, path, min(gitUntrackedPreviewLimit, budget))
+			truncated = clipped
+			if counted = err == nil; counted {
+				budget -= len(content)
+				lines.binary = binary
+				if !truncated && !lines.binary {
+					lines.additions = gitLines(content)
+				}
 			}
 		}
-		if B(file, "conflict") || B(file, "binary") {
-			status["lineStatsPartial"] = true
+		file["additions"], file["deletions"], file["binary"] = lines.additions, lines.deletions, lines.binary
+		if !counted || truncated {
+			file["lineStatsPartial"], partial = true, true
 		}
-		for _, key := range []string{"additions", "deletions"} {
-			status[key] = int(N(status, key) + N(file, key))
+		if counted {
+			totals = totals.with(lines)
+			partial = partial || B(file, "conflict")
 		}
 	}
+	status["additions"], status["deletions"], status["lineStatsPartial"] = totals.additions, totals.deletions, partial || totals.binary
 	return status, nil
 }
 
@@ -441,13 +415,11 @@ func gitRemotes(root string) ([]M, error) {
 			continue
 		}
 		remote := M{"name": parts[0], "url": gitRemoteURL(parts[1])}
-		if at, ok := seen[parts[0]]; ok {
-			if parts[2] == "(push)" {
-				remotes[at] = remote
-			}
-		} else {
+		if at, ok := seen[parts[0]]; !ok {
 			seen[parts[0]] = len(remotes)
 			remotes = append(remotes, remote)
+		} else if parts[2] == "(push)" {
+			remotes[at] = remote
 		}
 	}
 	return remotes, nil
@@ -462,13 +434,10 @@ func gitRemoteURL(raw string) string {
 	return raw
 }
 func gitPath(path string) error {
-	if path == "" || path == "." || len(path) > 4096 || strings.ContainsRune(path, 0) || strings.HasPrefix(path, "/") || strings.HasPrefix(path, "\\") || filepath.IsAbs(path) || gitDrivePrefix.MatchString(path) {
+	if path == "" || path == "." || len(path) > 4096 || strings.ContainsRune(path, 0) ||
+		strings.HasPrefix(path, "/") || strings.HasPrefix(path, "\\") || filepath.IsAbs(path) ||
+		gitDrivePrefix.MatchString(path) || hasRestrictedPathComponent(path, true) {
 		return fileProblem(400, "Please specify a file within the repository.")
-	}
-	for _, part := range strings.FieldsFunc(path, func(r rune) bool { return r == '/' || r == '\\' }) {
-		if part == ".." || strings.EqualFold(part, ".git") {
-			return fileProblem(400, "Please specify a file within the repository.")
-		}
 	}
 	return nil
 }
@@ -476,79 +445,60 @@ func gitDiff(cwd, path string, staged bool) (M, error) {
 	if err := gitPath(path); err != nil {
 		return nil, err
 	}
-	root, err := gitRequiredRoot(cwd, gitNoChanges)
+	root, err := gitRoot(cwd, gitNoChanges)
 	if err != nil {
 		return nil, err
 	}
-	status, err := gitReadPorcelain(root)
+	worktree, err := gitReadPorcelain(root)
 	if err != nil {
 		return nil, err
 	}
-	files := gitFiles(status)
-	index := slices.IndexFunc(files, func(file M) bool { return S(file, "path") == path })
-	if index < 0 {
+	file := worktree.changed[path]
+	if file == nil {
 		return nil, fileProblem(http.StatusNotFound, gitNoChanges)
 	}
-	file := files[index]
 	result := M{"path": path, "staged": staged, "text": "", "binary": false, "truncated": false}
 	var text string
 	if B(file, "untracked") && !staged {
-		content, truncated, err := gitWorking(root, path, 256*1024)
+		content, binary, truncated, err := gitWorking(root, path, gitUntrackedPreviewLimit)
 		if err != nil {
 			return nil, err
 		}
 		result["truncated"] = truncated
-		result["binary"] = bytes.IndexByte(content, 0) >= 0
-		if B(result, "binary") {
-			result["text"] = "Binary file."
+		if binary {
+			result["binary"], result["text"] = true, "Binary file."
 			return result, nil
 		}
-		lines := strings.Split(string(content), "\n")
-		for i := range lines {
-			if i < len(lines)-1 || lines[i] != "" {
-				lines[i] = "+" + lines[i]
-			}
+		lines := strings.ReplaceAll("+"+string(content), "\n", "\n+")
+		if len(content) == 0 || content[len(content)-1] == '\n' {
+			lines = strings.TrimSuffix(lines, "+")
 		}
-		text = fmt.Sprintf("diff --git a/%s b/%s\nnew file\n--- /dev/null\n+++ b/%s\n@@ -0,0 +1,%d @@\n%s", path, path, path, gitLines(content), strings.Join(lines, "\n"))
+		text = fmt.Sprintf("diff --git a/%s b/%s\nnew file\n--- /dev/null\n+++ b/%s\n@@ -0,0 +1,%d @@\n%s", path, path, path, gitLines(content), lines)
 	} else {
-		args := []string{"diff"}
-		if staged {
-			args = append(args, "--cached")
-		}
-		args = append(args, "--no-ext-diff", "--no-textconv", "--no-color", "--find-renames", "--", path)
+		args := []string{"--no-color", "--", path}
 		if original := S(file, "originalPath"); original != "" {
 			args = append(args, original)
 		}
-		text, err = gitRun(root, "", 12*time.Second, args...)
+		text, err = gitRunDiff(root, staged, args...)
 		if err != nil {
 			return nil, err
 		}
 		result["binary"] = strings.Contains(text, "Binary files ") || strings.Contains(text, "GIT binary patch")
 	}
-	if len(text) > 512*1024 {
-		text = text[:512*1024]
-		result["truncated"] = true
-	}
-	rows := strings.Split(text, "\n")
-	if len(rows) > 2000 {
-		rows = rows[:2000]
-		result["truncated"] = true
-	}
+	byteLimit := min(len(text), 512*1024)
+	rows := strings.Split(text[:byteLimit], "\n")
+	truncated := B(result, "truncated") || byteLimit < len(text) || len(rows) > 2000
+	rows = rows[:min(len(rows), 2000)]
 	for i, row := range rows {
-		runes := []rune(row)
-		if len(runes) > 2000 {
+		if runes := []rune(row); len(runes) > 2000 {
 			rows[i] = string(runes[:1999]) + "…"
-			result["truncated"] = true
+			truncated = true
 		}
 	}
-	result["text"] = strings.Join(rows, "\n")
+	result["text"], result["truncated"] = strings.Join(rows, "\n"), truncated
 	return result, nil
 }
-func gitLog(cwd string) ([]M, error) {
-	root, err := gitRequiredRoot(cwd, gitNoRepo)
-	if err != nil {
-		return nil, err
-	}
+func gitLogAt(root string) ([]M, error) {
 	status, err := gitStatus(root, false)
 	if err != nil {
 		return nil, err
@@ -570,14 +520,6 @@ func gitLog(cwd string) ([]M, error) {
 	}
 	return result, nil
 }
-func gitBranches(cwd string) ([]M, error) {
-	root, err := gitRequiredRoot(cwd, gitNoRepo)
-	if err != nil {
-		return nil, err
-	}
-	return gitBranchesAt(root)
-}
-
 func gitBranchesAt(root string) ([]M, error) {
 	text, err := gitRun(root, "", 12*time.Second, "for-each-ref", "--format=%(refname)%00%(HEAD)", "refs/heads", "refs/remotes")
 	if err != nil {
@@ -585,42 +527,61 @@ func gitBranchesAt(root string) ([]M, error) {
 	}
 	result := []M{}
 	for _, line := range strings.Split(text, "\n") {
-		parts := strings.Split(line, "\x00")
-		if len(parts) != 2 || strings.HasSuffix(parts[0], "/HEAD") {
+		ref, head, ok := strings.Cut(line, "\x00")
+		if !ok || strings.ContainsRune(head, 0) || strings.HasSuffix(ref, "/HEAD") {
 			continue
 		}
-		remote := strings.HasPrefix(parts[0], "refs/remotes/")
-		name := strings.TrimPrefix(strings.TrimPrefix(parts[0], "refs/heads/"), "refs/remotes/")
-		result = append(result, M{"name": name, "current": parts[1] == "*", "remote": remote})
+		remote := strings.HasPrefix(ref, "refs/remotes/")
+		name := strings.TrimPrefix(strings.TrimPrefix(ref, "refs/heads/"), "refs/remotes/")
+		result = append(result, M{"name": name, "current": head == "*", "remote": remote})
 	}
 	return result, nil
 }
+
+type gitMutationSpec struct {
+	args    []string
+	message string
+	timeout time.Duration
+}
+
+const gitLocalTimeout = 12 * time.Second
+const gitLongTimeout = 45 * time.Second
+
+var gitMutations = map[string]gitMutationSpec{
+	"stage":    {[]string{"add", "--all"}, "Staged selected file(s).", gitLocalTimeout},
+	"unstage":  {[]string{"restore", "--staged", "--source=HEAD"}, "Unstaged selected file(s).", gitLocalTimeout},
+	"commit":   {[]string{"commit", "--file=-"}, "Committed.", gitLongTimeout},
+	"fetch":    {[]string{"fetch", "--all", "--no-recurse-submodules"}, "Fetched remote information.", gitLongTimeout},
+	"pull":     {[]string{"pull", "--ff-only", "--no-rebase", "--no-recurse-submodules"}, "Pulled.", gitLongTimeout},
+	"checkout": {[]string{"switch", "--no-guess"}, "Switched branch.", gitLocalTimeout},
+	"branch":   {[]string{"switch", "-c"}, "Created branch.", gitLocalTimeout},
+	"push":     {},
+}
+
 func gitMutation(cwd, action string, b M) (M, error) {
 	gitWrites.Lock()
 	defer gitWrites.Unlock()
-	root, err := gitRequiredRoot(cwd, gitNoRepo)
+	root, err := gitRoot(cwd, gitNoRepo)
 	if err != nil {
 		return nil, err
 	}
 	defer gitSnapshots.invalidate(fileKey(root))
-	status, err := gitReadPorcelain(root)
+	worktree, err := gitReadPorcelain(root)
 	if err != nil {
 		return nil, err
 	}
-	var args []string
-	var input, message string
-	timeout := 12 * time.Second
+	status := worktree.info
+	spec, known := gitMutations[action]
+	if !known {
+		return nil, fileProblem(400, "Unknown Git operation")
+	}
+	args := spec.args
+	var input string
 	switch action {
 	case "stage", "unstage":
 		raw, ok := b["paths"].([]any)
 		if !ok || len(raw) == 0 || len(raw) > 5000 {
 			return nil, fileProblem(400, "Please select a file to operate on")
-		}
-		files := gitFiles(status)
-		originals := make(map[string]string, len(files))
-		// Preserve the first porcelain entry if a path is reported more than once.
-		for _, file := range slices.Backward(files) {
-			originals[S(file, "path")] = S(file, "originalPath")
 		}
 		selected := make([]string, 0, len(raw))
 		seen := make(map[string]bool, len(raw))
@@ -632,31 +593,22 @@ func gitMutation(cwd, action string, b M) (M, error) {
 			if err = gitPath(path); err != nil {
 				return nil, err
 			}
-			original, found := originals[path]
-			if !found {
+			file := worktree.changed[path]
+			if file == nil {
 				return nil, fileProblem(409, "Selected modified file not found. Please refresh and check again.")
 			}
-			for _, p := range []string{path, original} {
-				if p == "" || seen[p] {
-					continue
-				}
-				if err = gitPath(p); err != nil {
+			if !seen[path] {
+				seen[path], selected = true, append(selected, path)
+			}
+			if original := S(file, "originalPath"); original != "" && !seen[original] {
+				if err = gitPath(original); err != nil {
 					return nil, err
 				}
-				seen[p] = true
-				selected = append(selected, p)
+				seen[original], selected = true, append(selected, original)
 			}
 		}
-		input = strings.Join(selected, "\x00") + "\x00"
-		message = "Unstaged selected file(s)."
-		switch {
-		case action == "stage":
-			args = []string{"add", "--all", "--pathspec-from-file=-", "--pathspec-file-nul"}
-			message = "Staged selected file(s)."
-		case S(status, "head") != "":
-			args = []string{"restore", "--staged", "--source=HEAD", "--pathspec-from-file=-", "--pathspec-file-nul"}
-		default:
-			format, err := gitRun(root, "", timeout, "rev-parse", "--show-object-format")
+		if action == "unstage" && S(status, "head") == "" {
+			format, err := gitRun(root, "", spec.timeout, "rev-parse", "--show-object-format")
 			if err != nil {
 				return nil, err
 			}
@@ -664,12 +616,12 @@ func gitMutation(cwd, action string, b M) (M, error) {
 			if strings.TrimSpace(format) == "sha256" {
 				zero = strings.Repeat("0", 64)
 			}
-			var indexInfo strings.Builder
-			for _, p := range selected {
-				indexInfo.WriteString("0 " + zero + "\t" + p + "\x00")
-			}
-			input = indexInfo.String()
+			prefix := "0 " + zero + "\t"
+			input = prefix + strings.Join(selected, "\x00"+prefix) + "\x00"
 			args = []string{"update-index", "-z", "--index-info"}
+		} else {
+			input = strings.Join(selected, "\x00") + "\x00"
+			args = slices.Concat(args, []string{"--pathspec-from-file=-", "--pathspec-file-nul"})
 		}
 	case "commit":
 		messageText := strings.TrimSpace(S(b, "message"))
@@ -685,14 +637,7 @@ func gitMutation(cwd, action string, b M) (M, error) {
 		if N(status, "stagedFiles") == 0 {
 			return nil, fileProblem(409, "Please stage changes before committing.")
 		}
-		args = []string{"commit", "--file=-"}
 		input = messageText + "\n"
-		timeout = 45 * time.Second
-		message = "Committed."
-	case "fetch":
-		args = []string{"fetch", "--all", "--no-recurse-submodules"}
-		timeout = 45 * time.Second
-		message = "Fetched remote information."
 	case "pull":
 		if B(status, "detached") || S(status, "upstream") == "" {
 			return nil, fileProblem(409, "Please select a branch with an upstream tracking branch.")
@@ -700,9 +645,6 @@ func gitMutation(cwd, action string, b M) (M, error) {
 		if N(status, "conflictedFiles") > 0 {
 			return nil, fileProblem(409, "Please resolve conflicts before pulling.")
 		}
-		args = []string{"pull", "--ff-only", "--no-rebase", "--no-recurse-submodules"}
-		timeout = 45 * time.Second
-		message = "Pulled."
 	case "checkout", "branch":
 		name := S(b, "branch")
 		if action == "branch" {
@@ -712,11 +654,9 @@ func gitMutation(cwd, action string, b M) (M, error) {
 			return nil, fileProblem(400, "Please specify a branch.")
 		}
 		if action == "branch" {
-			if _, err = gitRun(root, "", timeout, "check-ref-format", "--branch", name); err != nil {
+			if _, err = gitRun(root, "", spec.timeout, "check-ref-format", "--branch", name); err != nil {
 				return nil, err
 			}
-			args = []string{"switch", "-c", name}
-			message = "Created branch."
 		} else {
 			branches, err := gitBranchesAt(root)
 			if err != nil {
@@ -725,23 +665,22 @@ func gitMutation(cwd, action string, b M) (M, error) {
 			if !slices.ContainsFunc(branches, func(branch M) bool { return S(branch, "name") == name && !B(branch, "remote") }) {
 				return nil, fileProblem(400, "Please select a local branch.")
 			}
-			args = []string{"switch", "--no-guess", name}
-			message = "Switched branch."
 		}
+		args = slices.Concat(args, []string{name})
 	case "push":
 		return gitPush(root, status, b)
-	default:
-		return nil, fileProblem(400, "Unknown Git operation")
 	}
-	out, err := gitRun(root, input, timeout, args...)
+	out, err := gitRun(root, input, spec.timeout, args...)
 	if err != nil {
 		return nil, err
 	}
-	if strings.TrimSpace(out) != "" {
-		message = gitSanitize(strings.TrimSpace(out))
-	}
-	return M{"message": message}, nil
+	return gitMutationResult(out, spec.message), nil
 }
+
+func gitMutationResult(output, fallback string) M {
+	return M{"message": gitSanitize(cmp.Or(strings.TrimSpace(output), fallback))}
+}
+
 func gitConfig(root, key string) string {
 	out, err := gitRun(root, "", 12*time.Second, "config", "--get", key)
 	if err != nil {
@@ -760,35 +699,26 @@ func gitPush(root string, status, b M) (M, error) {
 	if N(status, "conflictedFiles") > 0 {
 		return nil, fileProblem(409, "Please resolve conflicts before pushing.")
 	}
-	if v, ok := b["setUpstream"]; ok {
-		if _, ok = v.(bool); !ok {
-			return nil, fileProblem(400, "Invalid tracking branch specified")
-		}
+	setUpstream, validUpstream := b["setUpstream"].(bool)
+	if _, provided := b["setUpstream"]; provided && !validUpstream {
+		return nil, fileProblem(400, "Invalid tracking branch specified")
 	}
 	configured := gitConfig(root, "branch."+branch+".remote")
 	merge := gitConfig(root, "branch."+branch+".merge")
-	remote := S(b, "remote")
-	if remote == "" {
-		remote = configured
-	}
-	valid := false
+	requestedRemote := S(b, "remote")
+	remote := cmp.Or(requestedRemote, configured)
 	remotes, err := gitRemotes(root)
 	if err != nil {
 		return nil, err
 	}
-	for _, v := range remotes {
-		if S(v, "name") == remote {
-			valid = true
-		}
-	}
-	if !valid {
+	if !slices.ContainsFunc(remotes, func(v M) bool { return S(v, "name") == remote }) {
 		return nil, fileProblem(409, "Select a remote destination and run the initial push.")
 	}
-	if !B(b, "setUpstream") && S(b, "remote") == "" && merge == "" {
+	if !setUpstream && requestedRemote == "" && merge == "" {
 		return nil, fileProblem(409, "No upstream tracking branch. Select a destination and run the initial push.")
 	}
 	target := "refs/heads/" + branch
-	if !B(b, "setUpstream") && remote == configured && strings.HasPrefix(merge, "refs/heads/") {
+	if !setUpstream && remote == configured && strings.HasPrefix(merge, "refs/heads/") {
 		target = merge
 	}
 	if _, err := gitRun(root, "", 12*time.Second, "check-ref-format", target); err != nil {
@@ -798,39 +728,39 @@ func gitPush(root string, status, b M) (M, error) {
 	if err != nil {
 		return nil, err
 	}
-	if B(b, "setUpstream") {
+	if setUpstream {
 		after, err := gitReadPorcelain(root)
 		if err != nil {
 			return nil, err
 		}
-		if S(after, "branch") != branch || S(after, "head") != head {
+		if S(after.info, "branch") != branch || S(after.info, "head") != head {
 			return nil, fileProblem(409, "Pushed successfully, but upstream was not set because the branch on the PC changed. Please refresh and check.")
 		}
-		if _, err = gitRun(root, "", 12*time.Second, "config", "branch."+branch+".remote", remote); err != nil {
-			return nil, err
-		}
-		if _, err = gitRun(root, "", 12*time.Second, "config", "branch."+branch+".merge", target); err != nil {
-			return nil, err
+		for _, setting := range []struct{ suffix, value string }{{"remote", remote}, {"merge", target}} {
+			if _, err = gitRun(root, "", 12*time.Second, "config", "branch."+branch+"."+setting.suffix, setting.value); err != nil {
+				return nil, err
+			}
 		}
 	}
-	message := strings.TrimSpace(out)
-	if message == "" {
-		message = "Pushed."
-	}
-	return M{"message": gitSanitize(message)}, nil
+	return gitMutationResult(out, "Pushed."), nil
 }
-func registerGit(a *App, mux *http.ServeMux) {
-	fileRoute(a, mux, "GET /api/sessions/{id}/git", func(r *http.Request, rec *Record, _ M) (any, error) {
-		return gitStatus(S(rec.Info, "cwd"), r.URL.Query().Get("force") == "1")
+func registerGit(routes workspaceRoutes) {
+	routes.get("git", func(cwd string, query url.Values) (any, error) {
+		return gitStatus(cwd, query.Get("force") == "1")
 	})
-	fileRoute(a, mux, "GET /api/sessions/{id}/git/diff", func(r *http.Request, rec *Record, _ M) (any, error) {
-		return gitDiff(S(rec.Info, "cwd"), r.URL.Query().Get("path"), r.URL.Query().Get("staged") == "1")
+	routes.get("git/diff", func(cwd string, query url.Values) (any, error) {
+		return gitDiff(cwd, query.Get("path"), query.Get("staged") == "1")
 	})
-	fileRoute(a, mux, "GET /api/sessions/{id}/git/log", func(_ *http.Request, rec *Record, _ M) (any, error) { return gitLog(S(rec.Info, "cwd")) })
-	fileRoute(a, mux, "GET /api/sessions/{id}/git/branches", func(_ *http.Request, rec *Record, _ M) (any, error) { return gitBranches(S(rec.Info, "cwd")) })
-	for _, action := range []string{"stage", "unstage", "commit", "push", "fetch", "pull", "checkout", "branch"} {
-		fileRoute(a, mux, "POST /api/sessions/{id}/git/"+action, func(_ *http.Request, rec *Record, b M) (any, error) {
-			cwd := S(rec.Info, "cwd")
+	for _, refs := range []struct {
+		path string
+		read func(string) ([]M, error)
+	}{{"git/log", gitLogAt}, {"git/branches", gitBranchesAt}} {
+		routes.getRoot(refs.path, func(cwd string) (string, error) { return gitRoot(cwd, gitNoRepo) }, func(root string, _ url.Values) (any, error) {
+			return refs.read(root)
+		})
+	}
+	for action := range gitMutations {
+		routes.post("git/"+action, func(cwd string, b M) (M, error) {
 			if expected, ok := b["cwd"]; ok {
 				value, ok := expected.(string)
 				if !ok {

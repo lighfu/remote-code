@@ -27,14 +27,13 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import dev.remotecode.R
+import dev.remotecode.ui.common.FullWidthDialog
 import dev.remotecode.data.ImagePayload
 import dev.remotecode.data.SelectedFile
 import dev.remotecode.ui.common.LocalVideoPreview
 import dev.remotecode.ui.common.ZoomableImage
-import kotlinx.coroutines.CancellationException
+import dev.remotecode.ui.common.rememberPreviewRead
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -44,11 +43,8 @@ internal fun SelectedFile.previewMedia(): DraftMedia? {
     val type = if (mime == "application/octet-stream") {
         MimeTypeMap.getSingleton().getMimeTypeFromExtension(name.substringAfterLast('.', "").lowercase()).orEmpty()
     } else mime
-    return when {
-        type.startsWith("image/", ignoreCase = true) -> DraftMedia(uri, name, video = false)
-        type.startsWith("video/", ignoreCase = true) -> DraftMedia(uri, name, video = true)
-        else -> null
-    }
+    val video = type.startsWith("video/", ignoreCase = true)
+    return if (video || type.startsWith("image/", ignoreCase = true)) DraftMedia(uri, name, video) else null
 }
 
 @Composable
@@ -56,7 +52,7 @@ internal fun DraftMediaViewer(gallery: DraftMediaGallery<DraftMedia>, onClose: (
     val pager = rememberPagerState(initialPage = gallery.initialPage) { gallery.items.size }
     val scope = rememberCoroutineScope()
     val page = pager.currentPage
-    Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
+    FullWidthDialog(onClose, decorFitsSystemWindows = false) {
         Surface(modifier = Modifier.fillMaxSize()) {
             Column(Modifier.systemBarsPadding()) {
                 Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -85,25 +81,15 @@ internal fun DraftMediaViewer(gallery: DraftMediaGallery<DraftMedia>, onClose: (
 @Composable
 private fun DraftImagePreview(media: DraftMedia) {
     val context = LocalContext.current
-    var bitmap by remember(media) { mutableStateOf<Bitmap?>(null) }
-    var failed by remember(media) { mutableStateOf(false) }
-    var attempt by remember(media) { mutableIntStateOf(0) }
-    LaunchedEffect(media, attempt) {
-        failed = false
-        try {
-            bitmap = withContext(Dispatchers.IO) { decodeDraftImage(context, media) }
-            failed = bitmap == null
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            failed = true
-        }
+    val failure = stringResource(R.string.screen_remote_image_004)
+    val preview = rememberPreviewRead(media, missing = failure, failure = { failure }) {
+        withContext(Dispatchers.IO) { decodeDraftImage(context, media) }
     }
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-        val image = bitmap
+        val image = preview.value
         when {
             image != null -> ZoomableImage { modifier -> Image(image.asImageBitmap(), media.name, modifier, contentScale = ContentScale.Fit) }
-            failed -> Button(onClick = { attempt++ }) { Text(stringResource(R.string.screen_remote_image_004)) }
+            preview.error != null -> Button(onClick = preview.retry) { Text(failure) }
             else -> CircularProgressIndicator()
         }
     }

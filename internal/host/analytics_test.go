@@ -1,6 +1,7 @@
 package host
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"errors"
@@ -36,12 +37,21 @@ func TestCacheHeatmapKeepsOlderRequestsAndAppliesCorrections(t *testing.T) {
 	}
 	series.add("codex", "0", analyticsUsage{Read: 95, Fresh: 5}, nil)
 	series.add("codex", "3", analyticsUsage{Output: 10}, nil)
+	series.add("codex", strconv.Itoa(count-200), analyticsUsage{Read: 99, Fresh: 1, Output: 25}, nil)
+	series.add("codex", strconv.Itoa(count-1), analyticsUsage{Read: 90, Fresh: 10, At: count + 20}, nil)
 	_, updated := series.result(0)
 	if first := updated["heatmap"].(cacheHeatmap).Cells[0]; first != (cacheHeatmapCell{Read: 30*99 + 95, Input: 3100}) {
 		t.Fatalf("incorrect correction after the request left recent history: %+v", first)
 	}
 	if heatmap.Cells[0].Low != 1 || N(providerMap(updated["totals"]), "requests") != count {
 		t.Fatal("a correction modified the previous response or duplicated a request")
+	}
+	recent := updated["recent"].([]M)
+	if summary := providerMap(updated["summary"]); N(summary, "lastAt") != count || N(summary, "lastHit") != 0.9 || N(recent[0], "read") != 90 {
+		t.Fatalf("the latest correction did not reach both projections: summary=%v recent=%v", summary, recent[0])
+	}
+	if oldest := recent[len(recent)-1]; N(oldest, "at") != count-199 || N(oldest, "output") != 25 || N(recent[len(recent)-2], "output") != 0 {
+		t.Fatal("correction did not update the oldest retained request in place")
 	}
 }
 
@@ -61,6 +71,27 @@ func TestAnalyticsIncrementalReadAcrossBufferAndAppendBoundaries(t *testing.T) {
 	if _, err := s.readUntil("codex", strings.NewReader("short"), s.offset+50, nil); !errors.Is(err, io.ErrUnexpectedEOF) ||
 		s.offset != 0 || s.model != "" || len(s.rest) != 0 {
 		t.Fatalf("shortened transcript kept partial state: cursor=%d model=%q err=%v", s.offset, s.model, err)
+	}
+}
+
+func TestAnalyticsRawLineLimitIncludesUnfinishedPrefix(t *testing.T) {
+	for _, tc := range []struct {
+		last, want string
+		err        string
+	}{
+		{"row\n", "first row\n", ""},
+		{"row", "first row", io.EOF.Error()},
+		{"row!", "", "Transcript line exceeds 32 MB"},
+	} {
+		reader := bufio.NewReader(strings.NewReader(tc.last))
+		line, consumed, err := readLogLineWithPrefix(reader, []byte("first "), -1, len("first row"))
+		gotErr := ""
+		if err != nil {
+			gotErr = err.Error()
+		}
+		if string(line) != tc.want || consumed != int64(len(tc.last)) || gotErr != tc.err {
+			t.Fatalf("suffix %q = %q, %d, %v", tc.last, line, consumed, err)
+		}
 	}
 }
 
@@ -181,6 +212,24 @@ func TestAnalyticsIncrementalCodexTotalsAndCache(t *testing.T) {
 	stats3, _, err := analyticsRead("codex", path, config)
 	if err != nil || N(providerMap(stats3["tokens"]), "input") != 2000 {
 		t.Fatal("append not aggregated", stats3, err)
+	}
+}
+
+func TestAnalyticsCodexExplicitZeroOverridesLegacyCacheCounts(t *testing.T) {
+	usage := M{
+		"input_tokens":         100,
+		"cached_input_tokens":  0,
+		"input_tokens_details": M{"cached_tokens": 40, "cache_write_tokens": 25},
+	}
+	got := codexCountUsage(usage)
+	if got.Read != 0 || got.Write5 != 25 || got.Fresh != 75 {
+		t.Fatalf("explicit read count or legacy write count lost: %+v", got)
+	}
+	delete(usage, "cached_input_tokens")
+	usage["cache_write_input_tokens"] = 0
+	got = codexCountUsage(usage)
+	if got.Read != 40 || got.Write5 != 0 || got.Fresh != 60 {
+		t.Fatalf("legacy read count or explicit write count lost: %+v", got)
 	}
 }
 
@@ -369,6 +418,35 @@ func TestAnalyticsClaudeUsageDedupAndUnknownPrice(t *testing.T) {
 	}
 	if N(providerMap(stats["tokens"]), "input") != 150 || N(providerMap(detail["totals"]), "requests") != 1 {
 		t.Fatal("duplicated assistant message", stats, detail)
+	}
+}
+
+func TestClaudeSessionAnalyticsCombinesSubagentTotals(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", home)
+	external := NewID()
+	const root = `{"type":"assistant","message":{"id":"root","model":"claude-sonnet-4","usage":{"input_tokens":10,"cache_read_input_tokens":20,"output_tokens":4}}}` + "\n"
+	const priced = `{"type":"assistant","message":{"id":"child","model":"claude-sonnet-4","usage":{"input_tokens":2,"cache_read_input_tokens":3,"output_tokens":1}}}` + "\n"
+	const unpriced = `{"type":"assistant","message":{"id":"unknown","model":"unpriced","usage":{"input_tokens":20,"cache_read_input_tokens":5,"output_tokens":7}}}` + "\n"
+	dir := filepath.Join(home, "projects", "test")
+	writeClaudeWorkflowFixture(t, dir, external+".jsonl", root)
+	writeClaudeWorkflowFixture(t, filepath.Join(dir, external), "subagents/priced.jsonl", priced)
+	writeClaudeWorkflowFixture(t, filepath.Join(dir, external), "subagents/unpriced.jsonl", unpriced)
+	a := testApp(t)
+	rec := a.Store.Create(M{"provider": "claude", "externalId": external})
+	stats, detail, err := a.analytics(rec)
+	tokens := providerMap(stats["tokens"])
+	if err != nil || N(tokens, "input") != 60 || N(tokens, "cached") != 28 || N(tokens, "output") != 12 ||
+		N(stats, "bytes") != float64(len(root)+len(priced)+len(unpriced)) || !B(stats, "partial") {
+		t.Fatalf("unexpected aggregate usage: %v, %v", stats, err)
+	}
+	price := analyticsPrice("claude", "claude-sonnet-4", nil)
+	expected := (12*N(price, "input") + 23*N(price, "cache_read") + 5*N(price, "output")) / 1e6
+	if cost := N(stats, "costUsd"); expected == 0 || cost < expected-1e-12 || cost > expected+1e-12 {
+		t.Fatalf("estimated cost = %v, want %v", cost, expected)
+	}
+	if N(providerMap(detail["totals"]), "requests") != 1 || len(providerRows(detail["recent"])) != 1 {
+		t.Fatalf("child activity leaked into the parent request detail: %v", detail)
 	}
 }
 

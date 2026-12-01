@@ -58,6 +58,20 @@ class DesktopPointerPreviewTest {
         assertEquals(point(0.5), preview.position)
     }
 
+    @Test fun dragKeepalivesLeavePredictionIdleAndLegacyDragsKeepTheirDelta() {
+        sample(0.25, 1)
+        val keepalive = DesktopInput("cursorDragMove", point(0.0, 0.0), dragId = "drag")
+        assertEquals(keepalive, preview.quantize(keepalive))
+        preview.queued(keepalive)
+        sample(0.4, 2)
+        assertEquals(point(0.4), preview.position)
+
+        val drag = DesktopInput("cursorDragBy", point(0.053, 0.0))
+        assertEquals(drag, preview.quantize(drag))
+        preview.queued(drag)
+        assertEquals(point(0.45), preview.position)
+    }
+
     @Test fun interruptingGlideKeepsManualMotionsWhileThePcAcknowledgementIsPending() {
         sample(0.3, 3)
         preview.queued(move(0.2))

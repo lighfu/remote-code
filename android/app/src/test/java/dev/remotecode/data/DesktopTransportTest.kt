@@ -56,10 +56,10 @@ class DesktopTransportTest {
                 else -> exchange.sendResponseHeaders(404, -1)
             }
         }) { api, pc ->
-            val monitor = api.desktop.displays(pc).single()
+            val monitor = api.desktop.displayInfo(pc).displays.single()
             assertEquals(display, monitor.id)
             assertEquals(-1080, monitor.x)
-            val moved = runCatching { api.desktop.frame(pc, monitor.id, DesktopResolution.High) }.exceptionOrNull() as ApiException
+            val moved = runCatching { api.desktop.frame(pc, DesktopCapture(monitor.id, DesktopResolution.High), validatedAtMs = 0) }.exceptionOrNull() as ApiException
             assertEquals(409, moved.code)
             api.desktop.input(pc, monitor.id, "current-layout", DesktopInput("text", text = "日本語🚀\nline"))
             assertEquals(listOf("GET", "GET", "POST"), requests.map { it.substringBefore(' ') })
@@ -76,7 +76,7 @@ class DesktopTransportTest {
         }
     }
 
-    @Test fun aRedirectOrRetryAfterCannotReplayAnInput() {
+    @Test fun aRedirectOrRetryAfterCannotReplayInputOrClipboardWrites() {
         val attempts = CopyOnWriteArrayList<String>()
         for (status in listOf(307, 503)) {
             attempts.clear()
@@ -89,8 +89,10 @@ class DesktopTransportTest {
             }) { api, pc ->
                 val error = runCatching { api.desktop.input(pc, "all", "layout", DesktopInput("key", key = "enter")) }
                     .exceptionOrNull() as ApiException
+                val clipboardError = runCatching { api.desktop.copyToPc(pc, 4, "スマホ📋") }.exceptionOrNull() as ApiException
                 assertEquals(status, error.code)
-                assertEquals(listOf("/api/desktop/input"), attempts.toList())
+                assertEquals(status, clipboardError.code)
+                assertEquals(listOf("/api/desktop/input", "/api/desktop/clipboard"), attempts.toList())
             }
         }
     }
@@ -114,7 +116,7 @@ class DesktopTransportTest {
         for (status in listOf(404, 429, 503)) {
             withPc({ it.sendResponseHeaders(status, -1) }) { api, pc ->
                 val error = runCatching {
-                    api.desktop.stream(pc, "all", DesktopResolution.Native, "auto", "jpeg", true, 30).first()
+                    api.desktop.stream(pc, DesktopCapture("all", DesktopResolution.Native, separateCursor = true), fps = 30).first()
                 }.exceptionOrNull()
                 assertTrue(error is java.io.IOException)
                 assertEquals(status == 404, error is DesktopStreamUnsupported)
@@ -131,7 +133,7 @@ class DesktopTransportTest {
         }) { api, pc ->
             for (budget in listOf(null, 12_000)) {
                 val error = runCatching {
-                    api.desktop.stream(pc, "all", DesktopResolution.Native, "auto", "jpeg", true, 60,
+                    api.desktop.stream(pc, DesktopCapture("all", DesktopResolution.Native, separateCursor = true), fps = 60,
                         regions = true, bitrateKbps = budget).first()
                 }.exceptionOrNull()
                 assertTrue(error is DesktopStreamUnsupported)
@@ -152,13 +154,13 @@ class DesktopTransportTest {
         }) { api, pc ->
             suspend fun check(prefs: DesktopPreferences, codec: String, pcInfo: DesktopDisplays, jpeg: String?, png: String?) {
                 val option = prefs.compressionFor(codec, pcInfo.compressionControls)
+                val capture = DesktopCapture("all", DesktopResolution.Native, codec = codec, separateCursor = true, compression = option)
                 val streamError = runCatching {
-                    api.desktop.stream(pc, "all", DesktopResolution.Native, "auto", codec, true, 60,
-                        compression = option).first()
+                    api.desktop.stream(pc, capture, fps = 60).first()
                 }.exceptionOrNull()
                 assertTrue(streamError is DesktopStreamUnsupported)
                 val frameError = runCatching {
-                    api.desktop.frame(pc, "all", DesktopResolution.Native, codec = codec, compression = option)
+                    api.desktop.frame(pc, capture.copy(separateCursor = false), validatedAtMs = 0)
                 }.exceptionOrNull()
                 assertEquals(404, (frameError as ApiException).code)
                 val urls = requests.map { (pc.url + it).toHttpUrl() }

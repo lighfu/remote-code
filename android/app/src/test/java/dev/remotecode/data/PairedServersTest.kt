@@ -3,6 +3,7 @@ package dev.remotecode.data
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.preferencesOf
 import androidx.datastore.preferences.core.stringPreferencesKey
+import kotlinx.serialization.encodeToString
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
@@ -59,6 +60,29 @@ class PairedServersTest {
         assertNull(paired.select("unknown"))
         assertNull(paired.forget(desktop.token))
         assertEquals(listOf(desktop), paired.forget(laptop.token)?.all)
+    }
+
+    @Test fun invalidActivePairDoesNotPreventRecoveringInactiveServersInOrder() {
+        val key = stringPreferencesKey("inactive_servers")
+        val tablet = desktop.copy(token = "tablet-token")
+        val saved = AppJson.encodeToString(listOf(laptop, tablet, laptop.copy(name = "Duplicate"), desktop.copy(url = "")))
+        val prefs = preferencesOf(stringPreferencesKey("server_token") to "old-token", key to saved).toMutablePreferences()
+
+        val restored = SettingsStore.readPairedServers(prefs)
+        assertNull(restored.active)
+        assertEquals(listOf(laptop, tablet), restored.inactive)
+        SettingsStore.writePairedServers(prefs, PairedServers(laptop, emptyList()))
+        assertNull(prefs[key])
+    }
+
+    @Test fun candidateOrderAndCleartextValidationKeepTheirExistingRules() {
+        assertEquals(listOf(desktop.url, desktop.publicUrl), desktop.copy(url = "${desktop.url}/").candidates)
+        assertEquals(listOf(laptop.url), laptop.copy(publicUrl = "${laptop.url}/").candidates)
+        val key = "a".repeat(64)
+        assertEquals(false, cleartextBlocked(" HTTP://LOCALHOST:8787 "))
+        assertEquals(true, cleartextBlocked(" HTTP://example.test "))
+        assertEquals(ComposerCredential("http://LOCALHOST:8787", key), composerCredential("http://LOCALHOST:8787/", key))
+        assertNull(composerCredential("HTTP://LOCALHOST:8787", key))
     }
 
     @Test fun composerCredentialStaysWithItsPcAndOriginalAddress() {

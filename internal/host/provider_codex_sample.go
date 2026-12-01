@@ -11,7 +11,7 @@ import (
 // turn). A tool-call response has no text and does not execute the tool.
 func codexSampleSideQuestion(ctx context.Context, w *providerWire, thread, turn, prompt string) (M, error) {
 	if turn == "" {
-		page, err := w.request(ctx, "thread/turns/list", M{"threadId": thread, "limit": 1, "sortDirection": "desc", "itemsView": "notLoaded"})
+		rows, _, err := w.readCodexTurnPage(ctx, thread, "notLoaded", 1, false)
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
@@ -19,7 +19,6 @@ func codexSampleSideQuestion(ctx context.Context, w *providerWire, thread, turn,
 			// Only metadata was requested. A file-backed fork can still work.
 			return nil, nil
 		}
-		rows := providerRows(page["data"])
 		if len(rows) == 0 || S(rows[0], "id") == "" {
 			return nil, nil
 		}

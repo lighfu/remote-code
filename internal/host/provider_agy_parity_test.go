@@ -8,6 +8,17 @@ import (
 	"time"
 )
 
+func TestProviderAnswerTextKeepsProviderWhitespaceRules(t *testing.T) {
+	questions := []M{{"id": "first", "question": "First"}, {"id": "second", "question": "Second"}}
+	answers := M{"first": []any{"  keep  "}, "second": " \t"}
+	if got := formatProviderAnswer(questions, answers, false); got != "First:   keep  " {
+		t.Fatalf("Codex answer = %q", got)
+	}
+	if got := formatProviderAnswer(questions, answers, true); got != "First: keep" {
+		t.Fatalf("Antigravity answer = %q", got)
+	}
+}
+
 func TestAgyStreamsAndQuestionsStayInTheirTurns(t *testing.T) {
 	store := providerTestStore(t)
 	rec := store.Create(M{"provider": "antigravity", "externalId": "external"})
@@ -44,14 +55,17 @@ func TestAgyStreamsAndQuestionsStayInTheirTurns(t *testing.T) {
 	chunk := func(kind, text string) {
 		update(M{"sessionUpdate": kind, "content": M{"type": "text", "text": text}})
 	}
-	complete := func(m M, reason string) {
+	reply := func(m M, reason string) {
 		w.receive(M{"id": m["id"], "result": M{"stopReason": reason}})
+	}
+	complete := func(m M, reason string) {
+		reply(m, reason)
 		r.agyPromptMu.Lock()
 		r.agyPromptMu.Unlock()
 	}
 	send := func(text string) {
 		t.Helper()
-		if err := p.send(context.Background(), rec, M{"text": text}); err != nil {
+		if err := p.submitTurn(context.Background(), rec, "send", M{"text": text}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -86,7 +100,8 @@ func TestAgyStreamsAndQuestionsStayInTheirTurns(t *testing.T) {
 		t.Fatalf("answer overtook active prompt: %v", m)
 	default:
 	}
-	complete(second, "end_turn")
+	// The queued answer can take agyPromptMu before the test can acquire it.
+	reply(second, "end_turn")
 	answer := prompt()
 	content, _ := providerMap(answer["params"])["prompt"].([]any)
 	if len(content) != 1 || S(providerMap(content[0]), "text") != "Second" {
@@ -112,6 +127,52 @@ func TestAgyStreamsAndQuestionsStayInTheirTurns(t *testing.T) {
 	}
 	if len(messages) != 3 || messages[0] != "First reply" || messages[1] != "Second reply" || messages[2] != "Answer confirmed" || len(thoughts) != 2 || thoughts[0] != "First thought" || thoughts[1] != "Second thought" {
 		t.Fatalf("Antigravity merged messages or thoughts across turns: %v and %v", messages, thoughts)
+	}
+}
+
+func TestAgyRootReplayLinksFirstMatchingLiveCardInCallOrder(t *testing.T) {
+	store := providerTestStore(t)
+	p := NewProvider("antigravity", store, t.TempDir()).(*nativeProvider)
+	defer p.Close()
+	sid := S(store.Create(M{"provider": "antigravity", "externalId": "external"}).Info, "id")
+	for _, id := range []string{"first-live-card", "second-live-card"} {
+		store.Add(sid, M{"id": id, "kind": "tool", "tool": "Agent", "title": "Worker", "detail": "Assigned task", "status": "done"})
+	}
+	store.Add(sid, M{"id": "pc:external:1:tool:0", "kind": "tool", "tool": "Bash", "status": "done", "output": "Live output"})
+	p.agyObserveRecords(store.Get(sid), slices.Values([]M{
+		{"type": "PLANNER_RESPONSE", "step_index": 1, "tool_calls": []M{
+			{"name": "command"}, {"name": "invoke_subagent", "args": M{"Role": "Worker", "Prompt": "Assigned task"}},
+		}},
+		{"type": "SYSTEM_MESSAGE", "content": "Unrelated notice"},
+		{"type": "USER_INPUT", "content": "Unrelated input"},
+		{"type": "TOOL_RESULT", "content": "Older recorded output"},
+		{"type": "TOOL_RESULT", "content": "running as a background task with task id: recorded-command"},
+	}))
+	rows := store.Get(sid).Entries
+	if len(rows) != 3 || S(rows[0], "status") != "running" || S(rows[1], "status") != "done" ||
+		S(rows[2], "status") != "done" || S(rows[2], "output") != "Live output" {
+		t.Fatalf("root replay linked the wrong card or rewrote live data: %v", rows)
+	}
+}
+
+func TestAgyAgentDescriptionKeepsLiveAndLegacyRules(t *testing.T) {
+	for _, tc := range []struct {
+		name, tool, title, prompt string
+		args                      M
+		transcript, agent         bool
+	}{
+		{name: "legacy type name", args: M{"TypeName": "Reader", "Prompt": "read"}, transcript: true, agent: true, title: "Reader", prompt: "read"},
+		{name: "live type name alone", args: M{"TypeName": "Reader", "Prompt": "read"}, prompt: "read"},
+		{name: "live explicit empty prompt", args: M{"Role": "Reader", "Prompt": ""}, agent: true, title: "Reader"},
+		{name: "legacy empty prompt", args: M{"Role": "Reader", "Prompt": ""}, transcript: true, title: "Reader"},
+		{name: "explicit invocation", tool: "Tool/Invoke_Subagent", agent: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, agent := describeAgyAgent(tc.tool, tc.args, tc.transcript)
+			if got != (agyAgentDescription{tc.title, tc.prompt}) || agent != tc.agent {
+				t.Fatalf("description = %+v, agent = %v", got, agent)
+			}
+		})
 	}
 }
 
@@ -262,7 +323,7 @@ func TestAgyToolCardsKeepCommandsFilesAndDiffs(t *testing.T) {
 	}
 	send(M{"sessionUpdate": "tool_call", "toolCallId": "shell", "kind": "execute", "title": "echo example"})
 	send(M{"sessionUpdate": "tool_call", "toolCallId": "edit", "kind": "edit", "title": "Edit files"})
-	send(M{"sessionUpdate": "tool_call_update", "toolCallId": "edit", "status": "completed", "content": []M{
+	send(M{"sessionUpdate": "tool_call_update", "toolCallId": "edit", "title": "Edited successfully", "status": "completed", "content": []M{
 		{"type": "diff", "path": "/C:/one.go", "oldText": "same\nbefore\n", "newText": "same\nafter\n"},
 		{"type": "diff", "path": "/C:/two.go", "oldText": "", "newText": "added"},
 		{"type": "content", "content": M{"text": "Edited files"}},
@@ -274,7 +335,8 @@ func TestAgyToolCardsKeepCommandsFilesAndDiffs(t *testing.T) {
 	diff := S(entries[1], "detail")
 	files := providerAnswerList(entries[1]["files"])
 	if !strings.Contains(diff, "-before\n+after") || !strings.Contains(diff, "+added") ||
-		!slices.Equal(files, []string{"C:/one.go", "C:/two.go"}) || S(entries[1], "output") != "Edited files\nResult details" {
+		!slices.Equal(files, []string{"C:/one.go", "C:/two.go"}) || S(entries[1], "output") != "Edited files\nResult details" ||
+		S(entries[1], "title") != "Edit files" || S(entries[1], "text") != "Edited successfully" || S(entries[1], "status") != "done" {
 		t.Fatalf("tool output or file diff lost: %v", entries[1])
 	}
 }

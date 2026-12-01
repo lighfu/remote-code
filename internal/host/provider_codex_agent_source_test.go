@@ -7,6 +7,46 @@ import (
 	"testing"
 )
 
+func TestCodexChildActivityKeepsRootRepliesAndCompletionInMainChat(t *testing.T) {
+	store := providerTestStore(t)
+	p := NewProvider("codex", store, t.TempDir()).(*nativeProvider)
+	defer p.Close()
+	const root, child, turn = "root", "child", "main-turn"
+	sid := S(store.Create(M{"provider": "codex", "externalId": root, "status": "running"}).Info, "id")
+	runtime := &nativeSession{external: root, turn: turn}
+	p.sessions[sid], p.byExternal[root] = runtime, sid
+	activity := M{"id": "message-to-parent", "type": "subAgentActivity", "threadId": root, "agentPath": "/root", "kind": "interacted"}
+	p.rpc = codexParityWire(func(method string, params M) (M, error) {
+		if method != "thread/read" || S(params, "threadId") != child {
+			return nil, fmt.Errorf("unexpected request %s %v", method, params)
+		}
+		return M{"thread": M{"turns": []M{{"status": "completed", "items": []M{activity}}}}}, nil
+	})
+	p.codexMessage(M{"method": "thread/started", "params": M{"thread": M{"id": child, "parentThreadId": root}}})
+	p.loadCodexChild(sid, child, "agent:"+child)
+	p.codexMessage(M{"method": "item/completed", "params": M{"threadId": child, "item": activity}})
+	p.codexMessage(M{"method": "item/completed", "params": M{"threadId": child, "item": M{"id": "child-reply", "type": "agentMessage", "text": "Child reply"}}})
+	p.codexMessage(M{"method": "item/completed", "params": M{"threadId": root, "turnId": turn, "item": M{"id": "reply", "type": "agentMessage", "text": "Main reply"}}})
+	p.codexMessage(M{"method": "turn/completed", "params": M{"threadId": root, "turn": M{"id": turn, "status": "completed"}}})
+
+	got := store.Get(sid)
+	if runtime.Parent("child:"+root) != "" || store.hasEntry(sid, "agent:"+root) {
+		t.Fatal("activity directed at the parent registered the main thread as a subagent")
+	}
+	if S(got.Info, "status") != "idle" {
+		t.Fatalf("main turn did not settle: %s", S(got.Info, "status"))
+	}
+	parents := map[string]string{}
+	for _, row := range got.Entries {
+		if S(row, "kind") == "assistant" {
+			parents[S(row, "id")] = S(row, "parent")
+		}
+	}
+	if len(parents) != 2 || parents["child-reply"] != "agent:"+child || parents["reply"] != "" {
+		t.Fatalf("replies appeared in the wrong conversation: %v", parents)
+	}
+}
+
 func TestCodexAgentCardProjectionKeepsSourceOwnership(t *testing.T) {
 	store := providerTestStore(t)
 	p := NewProvider("codex", store, t.TempDir()).(*nativeProvider)

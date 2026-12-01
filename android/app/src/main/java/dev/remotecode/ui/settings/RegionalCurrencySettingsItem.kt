@@ -12,15 +12,12 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Paid
-import androidx.compose.material3.AlertDialog
+import dev.remotecode.ui.common.TextButtonDialog
 import androidx.compose.material3.Icon
-import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
-import androidx.compose.material3.SegmentedListItem
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -39,8 +36,8 @@ import dev.remotecode.data.Meta
 import dev.remotecode.data.inferRegionalCurrency
 import dev.remotecode.data.isMonetaryCurrency
 import dev.remotecode.data.regionalCurrencyRate
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.launch
+import dev.remotecode.ui.common.SettingsSegment
+import dev.remotecode.ui.common.UiSubmission
 import java.util.Currency
 import java.util.Locale
 
@@ -58,12 +55,10 @@ internal fun RegionalCurrencySettingsItem(
     val scope = rememberCoroutineScope()
     var showPicker by rememberSaveable { mutableStateOf(false) }
 
-    SegmentedListItem(
-        onClick = { showPicker = true },
-        shapes = ListItemDefaults.segmentedShapes(0, 1),
-        colors = ListItemDefaults.segmentedColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
-        leadingContent = { Icon(Icons.Rounded.Paid, null) },
-        supportingContent = {
+    SettingsSegment(
+        title = title,
+        leading = { Icon(Icons.Rounded.Paid, null) },
+        supporting = {
             Column {
                 Text(if (selectedCode == null) automatic else currencyName(code, locale) + " · " + code)
                 if (regionalCurrencyRate(code, meta) == null) {
@@ -71,7 +66,7 @@ internal fun RegionalCurrencySettingsItem(
                 }
             }
         },
-    ) { Text(title) }
+    ) { showPicker = true }
 
     if (showPicker) {
         val rateCodes = meta?.usdRates?.keys.orEmpty()
@@ -82,7 +77,7 @@ internal fun RegionalCurrencySettingsItem(
                 .map { CurrencyChoice(it, currencyName(it, locale)) }
         }
         var query by rememberSaveable { mutableStateOf("") }
-        var saving by remember { mutableStateOf(false) }
+        val saveCurrency = remember { UiSubmission(scope) }
         var saveFailed by rememberSaveable { mutableStateOf(false) }
         val matching = remember(choices, query) {
             val term = query.trim()
@@ -90,57 +85,43 @@ internal fun RegionalCurrencySettingsItem(
         }
 
         fun select(code: String?) {
-            if (saving) return
-            saving = true
-            saveFailed = false
-            scope.launch {
-                try {
-                    onSave(code)
-                    showPicker = false
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (_: Exception) {
-                    saveFailed = true
-                } finally {
-                    saving = false
-                }
+            if (saveCurrency.running) return
+            saveCurrency.launch(onStart = { saveFailed = false }, onError = { saveFailed = true }) {
+                onSave(code)
+                showPicker = false
             }
         }
 
-        AlertDialog(
-            onDismissRequest = { if (!saving) showPicker = false },
-            title = { Text(title) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(
-                        value = query,
-                        onValueChange = { query = it },
-                        modifier = Modifier.fillMaxWidth(),
-                        label = { Text(stringResource(R.string.settings_local_currency_search)) },
-                        singleLine = true,
-                    )
-                    LazyColumn(Modifier.fillMaxWidth().heightIn(max = 320.dp).selectableGroup()) {
-                        item {
-                            CurrencyOption(automatic, null, selectedCode == null, !saving) { select(null) }
-                        }
-                        items(matching, key = { it.code }) { currency ->
-                            CurrencyOption(currency.name, currency.code, selectedCode == currency.code, !saving) {
-                                select(currency.code)
-                            }
-                        }
-                        if (matching.isEmpty()) item { Text(stringResource(R.string.settings_local_currency_no_match)) }
+        TextButtonDialog(
+            onDismiss = { if (!saveCurrency.running) showPicker = false },
+            title = title,
+            confirmLabel = R.string.locale_cancel,
+            enabled = !saveCurrency.running,
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text(stringResource(R.string.settings_local_currency_search)) },
+                    singleLine = true,
+                )
+                LazyColumn(Modifier.fillMaxWidth().heightIn(max = 320.dp).selectableGroup()) {
+                    item {
+                        CurrencyOption(automatic, null, selectedCode == null, !saveCurrency.running) { select(null) }
                     }
-                    if (saveFailed) {
-                        Text(stringResource(R.string.chat_chat_screen_038), color = MaterialTheme.colorScheme.error)
+                    items(matching, key = { it.code }) { currency ->
+                        CurrencyOption(currency.name, currency.code, selectedCode == currency.code, !saveCurrency.running) {
+                            select(currency.code)
+                        }
                     }
+                    if (matching.isEmpty()) item { Text(stringResource(R.string.settings_local_currency_no_match)) }
                 }
-            },
-            confirmButton = {
-                TextButton(onClick = { showPicker = false }, enabled = !saving) {
-                    Text(stringResource(R.string.locale_cancel))
+                if (saveFailed) {
+                    Text(stringResource(R.string.chat_chat_screen_038), color = MaterialTheme.colorScheme.error)
                 }
-            },
-        )
+            }
+        }
     }
 }
 

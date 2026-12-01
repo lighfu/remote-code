@@ -19,6 +19,7 @@ class DesktopInputQueueTest {
 
     @Test fun adjacentMotionAccumulatesAndClicksRetainTheirOrder() = runBlocking {
         val queue = DesktopInputQueue()
+        assertFalse(queue.closed)
         fun move(x: Double) = DesktopCommand(DesktopInput("moveBy", DesktopPoint(x, 0.0)), "layout", 100) {}
         queue.offer(move(0.125))
         queue.offer(move(0.25))
@@ -29,6 +30,7 @@ class DesktopInputQueueTest {
         assertEquals(-0.5, queue.next()!!.input.point!!.x, 0.0)
         queue.offer(move(0.25))
         queue.close()
+        assertTrue(queue.closed)
         assertNull(queue.next())
         assertFalse(queue.offer(move(0.25)))
     }

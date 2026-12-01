@@ -2,7 +2,6 @@ package host
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	gomaps "maps"
 	"net/http"
@@ -33,20 +32,14 @@ func (a *App) btwRows(sid string) ([]M, error) {
 	if rows, ok := a.btw[sid]; ok {
 		return rows, nil
 	}
-	rows := []M{}
-	raw, err := os.ReadFile(a.btwFile(sid))
-	if err == nil {
-		if err = json.Unmarshal(raw, &rows); err != nil {
-			return nil, err
-		}
-		for _, item := range rows {
-			if S(item, "status") == "pending" {
-				item["status"] = "error"
-				item["error"] = "Server stopped while waiting for response"
-			}
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
+	rows, err := readJSONFile[[]M](a.btwFile(sid))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
+	}
+	for _, item := range rows {
+		if S(item, "status") == "pending" {
+			item["status"], item["error"] = "error", "Server stopped while waiting for response"
+		}
 	}
 	if rows == nil {
 		rows = []M{}
@@ -64,21 +57,16 @@ func (a *App) saveBtwRows(sid string, rows []M) error {
 }
 
 func (a *App) registerBtw(mux *http.ServeMux) {
-	route(mux, "GET /api/sessions/{id}/btw", func(r *http.Request, _ M) (any, error) {
-		sid := r.PathValue("id")
-		if _, err := a.sessionInfoRecord(sid); err != nil {
-			return nil, err
-		}
+	sessionRoute := func(pattern string, handler func(*http.Request, string, *Record, M) (any, error)) {
+		route(mux, pattern, withPathValue("id", a.sessionInfoRecord, handler))
+	}
+	sessionRoute("GET /api/sessions/{id}/btw", func(_ *http.Request, sid string, _ *Record, _ M) (any, error) {
 		a.btwMu.Lock()
 		defer a.btwMu.Unlock()
 		rows, err := a.btwRows(sid)
 		return clone(rows), err
 	})
-	route(mux, "POST /api/sessions/{id}/btw", func(r *http.Request, body M) (any, error) {
-		rec, err := a.sessionInfoRecord(r.PathValue("id"))
-		if err != nil {
-			return nil, err
-		}
+	sessionRoute("POST /api/sessions/{id}/btw", func(_ *http.Request, _ string, rec *Record, body M) (any, error) {
 		question := strings.TrimSpace(S(body, "question"))
 		if question == "" || len(question) > 20000 {
 			return nil, errors.New("Question is empty or too long")
@@ -89,11 +77,7 @@ func (a *App) registerBtw(mux *http.ServeMux) {
 		return a.askBtw(rec, question)
 	})
 	for _, pattern := range []string{"DELETE /api/sessions/{id}/btw", "DELETE /api/sessions/{id}/btw/{item}"} {
-		route(mux, pattern, func(r *http.Request, _ M) (any, error) {
-			sid := r.PathValue("id")
-			if _, err := a.sessionInfoRecord(sid); err != nil {
-				return nil, err
-			}
+		sessionRoute(pattern, func(r *http.Request, sid string, _ *Record, _ M) (any, error) {
 			return nil, a.removeBtw(sid, r.PathValue("item"))
 		})
 	}

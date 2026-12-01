@@ -15,7 +15,7 @@ func TestStoreSnapshotParityAndIsolation(t *testing.T) {
 		Info:    M{"pending": 1, "context": M{"limit": int64(123), "missing": []string(nil)}},
 		Entries: []M{{"parts": []any{M{"text": "original"}, nil}, "media": []string{"img"}, "empty": []M{}}},
 	}
-	got := snapshotRecord(r)
+	got := snapshotRecord(r, true)
 	if !reflect.DeepEqual(got, clone(r)) {
 		t.Fatal("snapshot differs from JSON record")
 	}

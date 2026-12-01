@@ -25,13 +25,6 @@ data class CodeQuote(
 
 private fun normalizedCode(text: String) = text.replace("\r\n", "\n").replace('\r', '\n')
 
-/** 選択位置は CRLF を含む元テキストの UTF-16 オフセット。 */
-private fun normalizedOffset(text: String, offset: Int): Int {
-    var result = offset
-    for (index in 1 until offset) if (text[index] == '\n' && text[index - 1] == '\r') result--
-    return result
-}
-
 private fun validateCodeQuote(quote: CodeQuote, strings: AppStringResolver) {
     require(quote.path.isNotBlank() && quote.path.length <= 8192 && quote.path.none { it.code < 32 }) { strings.text(R.string.core_quote_invalid_path) }
     require(quote.startLine >= 1 && quote.endLine >= quote.startLine) { strings.text(R.string.core_quote_invalid_lines) }
@@ -40,24 +33,31 @@ private fun validateCodeQuote(quote: CodeQuote, strings: AppStringResolver) {
 }
 
 fun codeQuoteFromSelection(path: String, text: String, startOffset: Int, endOffset: Int, isDraft: Boolean = false, strings: AppStringResolver = applicationStrings): CodeQuote {
-    require(startOffset in 0..text.length && endOffset in 0..text.length) { strings.text(R.string.core_quote_selection_changed) }
-    val normalized = normalizedCode(text)
-    val start = normalizedOffset(text, minOf(startOffset, endOffset))
-    val end = normalizedOffset(text, maxOf(startOffset, endOffset))
-    require(start < end) { strings.text(R.string.core_quote_select_code) }
-    val firstLine = normalized.take(start).count { it == '\n' } + 1
-    // 次行先頭の排他的終端は、その行を含めない。
-    val lastLine = normalized.take(end - 1).count { it == '\n' } + 1
-    return CodeQuote(path, firstLine, lastLine, normalized.substring(start, end), isDraft).also { validateCodeQuote(it, strings) }
+    val start = minOf(startOffset, endOffset)
+    val end = maxOf(startOffset, endOffset)
+    require(validTextRange(start, end, text.length)) { strings.text(R.string.core_quote_selection_changed) }
+    var firstLine = 1
+    for (index in 0 until start) {
+        if (text[index] == '\r' || text[index] == '\n' && (index == 0 || text[index - 1] != '\r')) firstLine++
+    }
+    // The LF half of a CRLF pair is already represented by the preceding CR.
+    val from = if (start in 1 until end && text[start - 1] == '\r' && text[start] == '\n') start + 1 else start
+    return codeQuote(path, normalizedCode(text.substring(from, end)), firstLine, isDraft, strings)
 }
 
 fun codeQuoteFromLines(path: String, text: String, startLine: Int, endLine: Int, isDraft: Boolean = false, strings: AppStringResolver = applicationStrings): CodeQuote {
     val normalized = normalizedCode(text)
     val starts = projectLineStarts(normalized)
     require(startLine >= 1 && endLine >= startLine && endLine <= starts.size) { strings.text(R.string.core_quote_invalid_lines) }
-    val start = starts[startLine - 1]
-    val end = if (endLine < starts.size) starts[endLine] else normalized.length
-    return codeQuoteFromSelection(path, normalized, start, end, isDraft, strings)
+    val end = starts.getOrElse(endLine) { normalized.length }
+    return codeQuote(path, normalized.substring(starts[startLine - 1], end), startLine, isDraft, strings)
+}
+
+private fun codeQuote(path: String, selected: String, firstLine: Int, isDraft: Boolean, strings: AppStringResolver): CodeQuote {
+    require(selected.isNotEmpty()) { strings.text(R.string.core_quote_select_code) }
+    // 次行先頭の排他的終端は、その行を含めない。
+    val lastLine = firstLine + selected.newlineCount(end = selected.length - 1)
+    return CodeQuote(path, firstLine, lastLine, selected, isDraft).also { validateCodeQuote(it, strings) }
 }
 
 private data class CodeQuoteKey(val server: ConnectionIdentity, val session: String)
@@ -73,24 +73,22 @@ internal object CodeQuoteDrafts {
 
     fun add(server: ConnectionIdentity, sessionId: String, quote: CodeQuote, strings: AppStringResolver = applicationStrings) {
         validateCodeQuote(quote, strings)
-        val state = state(server, sessionId)
-        synchronized(state) {
-            val current = state.value
+        update(server, sessionId) { current ->
             if (current.any { it.id == quote.id }) return
             require(current.size < MAX_CODE_QUOTES) { strings.text(R.string.core_quote_count_limit, MAX_CODE_QUOTES) }
             require(current.sumOf { it.code.length } + quote.code.length <= MAX_CODE_QUOTE_TOTAL_CHARS) { strings.text(R.string.core_quote_total_limit) }
-            state.value = current + quote
+            current + quote
         }
     }
 
-    fun remove(server: ConnectionIdentity, sessionId: String, id: String) {
-        val state = state(server, sessionId)
-        synchronized(state) { state.value = state.value.filterNot { it.id == id } }
-    }
+    fun remove(server: ConnectionIdentity, sessionId: String, id: String) =
+        update(server, sessionId) { quotes -> quotes.filterNot { it.id == id } }
 
-    fun clear(server: ConnectionIdentity, sessionId: String) {
+    fun clear(server: ConnectionIdentity, sessionId: String) = update(server, sessionId) { emptyList() }
+
+    private inline fun update(server: ConnectionIdentity, sessionId: String, transform: (List<CodeQuote>) -> List<CodeQuote>) {
         val state = state(server, sessionId)
-        synchronized(state) { state.value = emptyList() }
+        synchronized(state) { state.value = transform(state.value) }
     }
 }
 

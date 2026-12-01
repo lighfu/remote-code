@@ -19,15 +19,11 @@ internal data class DetailChange(val id: String, val cwd: String?, val fields: S
 internal fun DetailChange.affects(visible: SessionInfo, field: SessionDetailField): Boolean {
     if (field !in fields) return false
     val sameSession = visible.id == id
-    if (cwd.isNullOrBlank()) {
-        return sameSession
-    } else {
-        val directory = cwd.replace('\\', '/').trimEnd('/')
-        val current = visible.cwd.replace('\\', '/').trimEnd('/')
-        val windows = directory.getOrNull(1) == ':' || directory.startsWith("//")
-        if (!directory.equals(current, ignoreCase = windows)) return false
-    }
-    return sameSession || field == SessionDetailField.Git
+    if (cwd.isNullOrBlank()) return sameSession
+    val directory = cwd.replace('\\', '/').trimEnd('/')
+    val current = visible.cwd.replace('\\', '/').trimEnd('/')
+    val windows = directory.getOrNull(1) == ':' || directory.startsWith("//")
+    return directory.equals(current, ignoreCase = windows) && (sameSession || field == SessionDetailField.Git)
 }
 
 internal fun changedDetails(previous: SessionInfo?, next: SessionInfo): Set<SessionDetailField> = buildSet {
@@ -35,8 +31,7 @@ internal fun changedDetails(previous: SessionInfo?, next: SessionInfo): Set<Sess
     if (previous.context != next.context || previous.model != next.model || previous.compactWindow != next.compactWindow ||
         previous.stats?.tokens != next.stats?.tokens) add(SessionDetailField.Context)
     if (previous.stats?.cache != next.stats?.cache || previous.stats?.tokens != next.stats?.tokens) add(SessionDetailField.Cache)
-    if (previous.cwd != next.cwd) addAll(SessionDetailField.entries)
-    if (previous.isRunning && !next.isRunning) addAll(SessionDetailField.entries)
+    if (previous.cwd != next.cwd || (previous.isRunning && !next.isRunning)) addAll(SessionDetailField.entries)
 }
 
 private val gitTools = setOf("filechange", "edit", "write", "multiedit", "notebookedit", "apply_patch", "command", "bash", "powershell")
@@ -48,6 +43,17 @@ internal fun entryDetails(entry: Entry): Set<SessionDetailField> = when (entry.k
     "tool" -> if (entry.status in finishedToolStates && entry.tool?.lowercase() in gitTools) setOf(SessionDetailField.Git) else emptySet()
     else -> emptySet()
 }
+
+/** Allow a read to fall back to cached data while still propagating cancellation. */
+internal inline fun <T> readOrElse(onError: (Exception) -> T, read: () -> T): T = try {
+    read()
+} catch (e: CancellationException) {
+    throw e
+} catch (e: Exception) {
+    onError(e)
+}
+
+internal inline fun <T> readOrNull(read: () -> T): T? = readOrElse({ null }, read)
 
 /** Subscribe before the first read. A burst during a slow read queues one follow-up. */
 internal suspend fun Flow<Unit>.refreshOnChanges(
@@ -61,9 +67,7 @@ internal suspend fun Flow<Unit>.refreshOnChanges(
     try {
         while (true) {
             val started = TimeSource.Monotonic.markNow()
-            try { read(changed) }
-            catch (e: CancellationException) { throw e }
-            catch (_: Exception) { /* Keep the last successful snapshot and retry on the next signal or poll. */ }
+            readOrNull { read(changed) }
             changed = withTimeoutOrNull(intervalMs()) { pending.receive(); true } ?: false
             if (changed) {
                 delay((minIntervalMs - started.elapsedNow().inWholeMilliseconds).coerceAtLeast(0))

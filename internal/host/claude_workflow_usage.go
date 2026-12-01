@@ -2,6 +2,7 @@ package host
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"os"
 	"sync"
@@ -36,24 +37,17 @@ func (s *claudeWorkflowUsageSamples) add(line []byte, agentID string) {
 		return
 	}
 	var row struct {
-		Type    string `json:"type"`
-		AgentID string `json:"agentId"`
-		UUID    string `json:"uuid"`
-		Message struct {
-			ID    string          `json:"id"`
-			Usage json.RawMessage `json:"usage"`
-		} `json:"message"`
+		claudeAgentLogIdentity
+		Message claudeAgentMessageUsage `json:"message"`
 	}
-	if json.Unmarshal(line, &row) != nil || row.Type != "assistant" || row.AgentID != "" && row.AgentID != agentID {
+	if json.Unmarshal(line, &row) != nil || row.Type != "assistant" || !row.matchesAgent(agentID) {
 		return
 	}
 	s.addRequest(row.Message.ID, row.UUID, row.Message.Usage)
 }
 
 func (s *claudeWorkflowUsageSamples) addRequest(id, uuid string, data json.RawMessage) {
-	if id == "" {
-		id = uuid
-	}
+	id = cmp.Or(id, uuid)
 	if id == "" || len(id) > 160 || len(data) == 0 {
 		return
 	}
@@ -75,21 +69,14 @@ func (s *claudeWorkflowUsageSamples) addRequest(id, uuid string, data json.RawMe
 	}
 	// Claude records separate content blocks for the same assistant response.
 	if last, exists := s.requests[id]; exists {
-		usage.Fresh = claudeWorkflowReportedUsage(usage.Fresh, last.Fresh)
-		usage.Cached = claudeWorkflowReportedUsage(usage.Cached, last.Cached)
-		usage.Write = claudeWorkflowReportedUsage(usage.Write, last.Write)
-		usage.Output = claudeWorkflowReportedUsage(usage.Output, last.Output)
+		usage.Fresh = cmp.Or(usage.Fresh, last.Fresh)
+		usage.Cached = cmp.Or(usage.Cached, last.Cached)
+		usage.Write = cmp.Or(usage.Write, last.Write)
+		usage.Output = cmp.Or(usage.Output, last.Output)
 	} else {
 		s.latest = id
 	}
 	s.requests[id] = usage
-}
-
-func claudeWorkflowReportedUsage(current, previous *int64) *int64 {
-	if current == nil {
-		return previous
-	}
-	return current
 }
 
 func workflowTokenCount(value *int64) int64 {
@@ -144,25 +131,17 @@ func (a *App) claudeWorkflowAgentUsage(sid, entryID string) (*claudeWorkflowUsag
 func (c *claudeWorkflowUsageDetailCache) read(sessionDir, path, agentID string) *claudeWorkflowUsage {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	root, err := os.OpenRoot(sessionDir)
+	file, info, err := openClaudeWorkflowLog(sessionDir, path)
 	if err != nil {
-		return nil
-	}
-	defer root.Close()
-	file, _ := claudeWorkflowOpen(root, path)
-	if file == nil {
 		return nil
 	}
 	defer file.Close()
-	info, err := file.Stat()
-	if err != nil {
-		return nil
-	}
 	key := sessionDir + "\x00" + path + "\x00" + agentID
 	if c.key == key && c.file != nil && os.SameFile(c.file, info) && c.file.Size() == info.Size() && c.file.ModTime().Equal(info.ModTime()) {
 		return c.result
 	}
-	data, partial, err := readClaudeWorkflowRecent(file, info.Size(), claudeWorkflowUsageDetailBytes)
+	start := max(0, info.Size()-claudeWorkflowUsageDetailBytes)
+	data, _, err := readClaudeWorkflowWindow(file, start, info.Size())
 	if err != nil {
 		return nil
 	}
@@ -170,21 +149,20 @@ func (c *claudeWorkflowUsageDetailCache) read(sessionDir, path, agentID string) 
 	for line := range bytes.Lines(data) {
 		samples.add(line, agentID)
 	}
-	c.key, c.file, c.result = key, info, samples.summary(partial)
+	c.key, c.file, c.result = key, info, samples.summary(start > 0)
 	return c.result
 }
 
-func readClaudeWorkflowRecent(file *os.File, size, budget int64) ([]byte, bool, error) {
-	start := max(0, size-budget)
-	partial := start > 0
+func readClaudeWorkflowWindow(file *os.File, start, end int64) ([]byte, int64, error) {
 	// Include the preceding byte to tell a split record from a newline boundary.
-	position := max(0, start-1)
-	data := make([]byte, size-position)
-	if _, err := file.ReadAt(data, position); err != nil {
-		return nil, partial, err
+	from := max(0, start-1)
+	data := make([]byte, end-from)
+	n, err := file.ReadAt(data, from)
+	data = data[:n]
+	if start > 0 {
+		tail := afterFirstLogLine(data)
+		from += int64(len(data) - len(tail))
+		data = tail
 	}
-	if partial {
-		_, data, _ = bytes.Cut(data, []byte{'\n'})
-	}
-	return data, partial, nil
+	return data, from, err
 }

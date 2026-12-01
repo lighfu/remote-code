@@ -1,7 +1,5 @@
 package dev.remotecode.ui.chat
 
-import android.content.ClipData
-import android.content.ClipboardManager
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
@@ -27,6 +25,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import dev.remotecode.R
+import dev.remotecode.ui.common.copyPlainText
 import com.hrm.latex.parser.LatexParser
 import com.hrm.latex.parser.model.LatexNode
 import com.hrm.latex.renderer.measure.rememberLatexMeasurer
@@ -135,7 +134,7 @@ internal fun ChatMathParagraph(model: MarkdownComponentModel, math: ChatMath) {
             if ('\n' in raw || '\r' in raw) {
                 val context = LocalContext.current
                 IconButton(onClick = {
-                    context.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(ClipData.newPlainText("LaTeX", raw))
+                    context.copyPlainText("LaTeX", raw)
                 }) { Icon(Icons.Rounded.ContentCopy, stringResource(R.string.chat_copy), Modifier.size(18.dp)) }
             }
         }

@@ -1,7 +1,6 @@
 package host
 
 import (
-	"encoding/json"
 	"fmt"
 	"strings"
 )
@@ -15,8 +14,8 @@ func claudeWrapUpCard(raw M) M {
 	default:
 		return nil
 	}
-	var input M
-	if json.Unmarshal([]byte(S(raw, "detail")), &input) != nil {
+	input, err := decodeJSON[M]([]byte(S(raw, "detail")), nil)
+	if err != nil {
 		return nil
 	}
 	ask, recap := strings.TrimSpace(S(input, "ask")), S(input, "recap")
@@ -64,25 +63,15 @@ func (s *Store) repairClaudeWrapUpCards(sessionID string) {
 		for _, entry := range rec.Entries {
 			known[S(entry, "id")] = true
 		}
-		entries := make([]M, 0, len(rec.Entries))
-		changed := false
-		for _, entry := range rec.Entries {
-			entries = append(entries, entry)
+		s.rewriteTimelineLocked(sid, rec, func(entry M) []M {
 			if known[S(entry, "id")+":wrap-up"] {
-				continue
+				return nil
 			}
 			if card := claudeWrapUpCard(entry); card != nil {
 				storeLimitEntry(card)
-				entries = append(entries, card)
-				changed = true
+				return []M{entry, card}
 			}
-		}
-		if changed {
-			s.flushDeltasLocked(sid, "")
-			rec.Entries = trimTimeline(entries, storeMaxEntries)
-			s.dirty[sid] = true
-			// A timeline invalidation preserves insertion order in existing apps.
-			s.emitLocked(M{"type": "entries_removed", "sessionId": sid, "fromId": ""})
-		}
+			return nil
+		})
 	}
 }

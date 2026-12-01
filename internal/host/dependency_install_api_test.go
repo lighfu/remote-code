@@ -162,7 +162,7 @@ func TestDependencyAPIAcceptsAsyncInstallAndRejectsConcurrentRequests(t *testing
 	if consoleRow.Target != "codex" || consoleRow.Status != "Installing..." || !strings.Contains(consoleRow.Detail, "Verified fixture") {
 		t.Fatalf("dashboard and Android disagree about the active installation: %+v", consoleRow)
 	}
-	if err := console.installDependency(t.Context(), "claude"); err == nil {
+	if err := a.installDependency(t.Context(), "claude", false); err == nil {
 		t.Fatal("dashboard started a second installer during an Android request")
 	} else {
 		var conflict *HTTPError
@@ -326,7 +326,7 @@ func TestDependencyAPIRejectsUnsupportedInvalidAndDrainingRequests(t *testing.T)
 		t.Fatalf("rejected requests launched %d installers", launches.Load())
 	}
 	if runtime.GOOS == "windows" {
-		if err := a.startDependencyInstall("codex"); err == nil {
+		if err := a.installDependency(context.Background(), "codex", true); err == nil {
 			t.Fatal("draining between request admission and task scheduling accepted install")
 		}
 		if B(a.dependencyState(), "installing") {

@@ -5,6 +5,33 @@ import org.junit.Assert.assertNull
 import org.junit.Test
 
 class AgentWorkflowTest {
+    @Test fun snapshotKeepsItsOrderAndAuthoritativeFieldsWhileInheritingLiveActivity() {
+        val stored = listOf(
+            tool("first", status = "done").copy(ts = 10, progress = "stored progress", activityAt = 3),
+            tool("second").copy(ts = 2, progress = "stored progress", detail = "   ", output = "stored output", activityAt = 5),
+        )
+        val live = listOf(
+            tool("first", status = "running").copy(progress = "older copy", activityAt = 6),
+            tool("second").copy(progress = " ", detail = "live detail", output = "live output", activityAt = 8),
+            tool("first", status = "running").copy(progress = "latest copy", activityAt = 7),
+        )
+
+        assertEquals(listOf(
+            stored[0].copy(progress = "latest copy", activityAt = 7),
+            stored[1].copy(detail = "live detail"),
+        ), workflowEntries(stored, live))
+    }
+
+    @Test fun timelineOnlyEntriesAreStablyInsertedAndKeepDuplicateResults() {
+        val stored = listOf(tool("late").copy(ts = 10), tool("early").copy(ts = 1))
+        val result = Entry("sibling-result", kind = "assistant", parent = "early", text = "first result", ts = 1)
+        val updated = result.copy(text = "last result")
+        val live = listOf(result, updated)
+
+        assertEquals(live, workflowEntries(null, live))
+        assertEquals(listOf(stored[1], result, updated, stored[0]), workflowEntries(stored, live))
+    }
+
     @Test fun groupsParallelAndNestedAgentsWithTheRootPrompt() {
         val originalPrompt = Entry("original", kind = "user", text = "Start the workflow")
         val laterPrompt = Entry("later", kind = "user", text = "Start another task")

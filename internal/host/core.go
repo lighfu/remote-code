@@ -17,7 +17,7 @@ import (
 	"time"
 )
 
-var Version = "0.19.41"
+var Version = "0.19.110"
 
 type M = map[string]any
 
@@ -48,9 +48,7 @@ func NewID() string {
 	return s[:8] + "-" + s[8:12] + "-" + s[12:16] + "-" + s[16:20] + "-" + s[20:]
 }
 func clone[T any](v T) T {
-	raw, _ := json.Marshal(v)
-	var out T
-	_ = json.Unmarshal(raw, &out)
+	out, _ := decodeJSON[T](json.Marshal(v))
 	return out
 }
 func nowMS() int64 { return time.Now().UnixMilli() }
@@ -143,6 +141,18 @@ func atomicJSON(path string, v any) error {
 	return replaceFile(path, ".remote-code-*.tmp", raw, 0600)
 }
 
+func readJSONFile[T any](path string) (T, error) {
+	return decodeJSON[T](os.ReadFile(path))
+}
+
+func decodeJSON[T any](raw []byte, err error) (T, error) {
+	var value T
+	if err == nil {
+		err = json.Unmarshal(raw, &value)
+	}
+	return value, err
+}
+
 func replaceFile(path, tempPattern string, data []byte, mode os.FileMode) error {
 	name, err := writeTempFile(filepath.Dir(path), tempPattern, data, mode)
 	if err != nil {
@@ -207,6 +217,7 @@ type App struct {
 	contextMu         sync.Mutex
 	contexts          map[string]contextCacheValue
 	contextFlights    map[contextCacheKey]*contextFlight
+	historyImports    sync.Map
 	fx                fxRates
 	analyticsBusy     sync.Map
 	detailMu          sync.Mutex
@@ -217,7 +228,10 @@ type App struct {
 	taskCtx           context.Context
 	taskCancel        context.CancelFunc
 	tasks             sync.WaitGroup
+	stopServer        context.CancelFunc
 	tunnel            configuredTunnelState
+	terminals         terminalSet
+	apk               releaseAPKState
 	dependencies      dependencyInstaller
 	dependencyRun     func(context.Context, string, func(string)) error
 	dependencyResolve func(string) (string, error)
@@ -270,16 +284,13 @@ func NewApp(dataDir string) (*App, error) {
 		}
 		a.Providers[p] = provider
 	}
-	if raw, e := os.ReadFile(filepath.Join(abs, "usage-cache.json")); e == nil {
-		var saved M
-		if json.Unmarshal(raw, &saved) == nil {
-			for name := range a.Providers {
-				usage := providerMap(saved[name])
-				at := int64(N(usage, "at"))
-				if _, valid := usage["windows"].([]any); valid && at > 0 {
-					a.usage[name] = usage
-					a.usageAt[name] = time.UnixMilli(min(at, nowMS()))
-				}
+	if saved, err := readJSONFile[M](filepath.Join(abs, "usage-cache.json")); err == nil {
+		for name := range a.Providers {
+			usage := providerMap(saved[name])
+			at := int64(N(usage, "at"))
+			if _, valid := usage["windows"].([]any); valid && at > 0 {
+				a.usage[name] = usage
+				a.usageAt[name] = time.UnixMilli(min(at, nowMS()))
 			}
 		}
 	}
@@ -306,7 +317,9 @@ func (a *App) Close() error {
 		}
 		a.tasks.Wait()
 		result = errors.Join(result, a.Store.Close())
-		releaseAPKStates.Delete(a)
+		a.apk.mu.Lock()
+		a.apk.catalog, a.apk.lastCheck, a.apk.refreshing = nil, time.Time{}, false
+		a.apk.mu.Unlock()
 	})
 	return result
 }
@@ -325,27 +338,18 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 }
 func apiError(w http.ResponseWriter, err error) {
 	status := 400
-	var e *HTTPError
-	if errors.As(err, &e) {
+	if e, ok := errors.AsType[*HTTPError](err); ok {
 		status = e.Status
-	}
-	var fileErr *fileHTTPError
-	if errors.As(err, &fileErr) {
-		status = fileErr.status
 	}
 	writeJSON(w, status, M{"error": err.Error()})
 }
 func readJSON(w http.ResponseWriter, r *http.Request) (M, error) {
-	r.Body = http.MaxBytesReader(w, r.Body, 30<<20)
-	defer r.Body.Close()
-	d := json.NewDecoder(r.Body)
 	var m M
-	if err := d.Decode(&m); err != nil {
+	if err := decodeJSONBody(w, r, 30<<20, &m); err != nil {
+		if err == errTrailingJSON {
+			return nil, err
+		}
 		return nil, &HTTPError{400, "Failed to parse JSON"}
-	}
-	var extra any
-	if d.Decode(&extra) != ioEOF {
-		return nil, &HTTPError{400, "Unexpected trailing JSON"}
 	}
 	if m == nil {
 		return nil, errors.New("Expected JSON object")
@@ -353,7 +357,20 @@ func readJSON(w http.ResponseWriter, r *http.Request) (M, error) {
 	return m, nil
 }
 
-var ioEOF = io.EOF
+var errTrailingJSON = &HTTPError{400, "Unexpected trailing JSON"}
+
+func decodeJSONBody(w http.ResponseWriter, r *http.Request, limit int64, value any) error {
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
+	defer r.Body.Close()
+	d := json.NewDecoder(r.Body)
+	if err := d.Decode(value); err != nil {
+		return err
+	}
+	if d.Decode(new(json.RawMessage)) != io.EOF {
+		return errTrailingJSON
+	}
+	return nil
+}
 
 func preview(text string) string {
 	r := []rune(strings.Join(strings.Fields(text), " "))
@@ -361,4 +378,71 @@ func preview(text string) string {
 		r = r[:140]
 	}
 	return string(r)
+}
+
+func runBounded[T any](ctx context.Context, items []T, limit int, work func(T)) {
+	queue := make(chan T, len(items))
+	for _, item := range items {
+		queue <- item
+	}
+	close(queue)
+	var workers sync.WaitGroup
+	for range min(limit, len(items)) {
+		workers.Go(func() {
+			for item := range queue {
+				if ctx.Err() != nil {
+					return
+				}
+				work(item)
+			}
+		})
+	}
+	workers.Wait()
+}
+
+func pollAtInterval(done <-chan struct{}, interval time.Duration, immediate bool, run func(initial bool) bool) {
+	pollUntil[struct{}](done, nil, interval, 0, immediate, func(initial bool) bool { return !run(initial) })
+}
+
+type pollOutcome uint8
+
+const (
+	pollMatched pollOutcome = iota
+	pollCancelled
+	pollExited
+	pollTimedOut
+)
+
+// The exit channel and deadline are optional. A probe returns true when polling is done.
+func pollUntil[T any](done <-chan struct{}, exited <-chan T, interval, timeout time.Duration, immediate bool, probe func(initial bool) bool) (pollOutcome, T) {
+	return pollUntilWake(done, exited, nil, interval, timeout, immediate, probe)
+}
+
+func pollUntilWake[T any](done <-chan struct{}, exited <-chan T, wake <-chan struct{}, interval, timeout time.Duration, immediate bool, probe func(initial bool) bool) (pollOutcome, T) {
+	tick := time.NewTicker(interval)
+	defer tick.Stop()
+	var deadline <-chan time.Time
+	if timeout > 0 {
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		deadline = timer.C
+	}
+	var zero T
+	for initial := immediate; ; initial = false {
+		if !initial {
+			select {
+			case <-done:
+				return pollCancelled, zero
+			case value := <-exited:
+				return pollExited, value
+			case <-deadline:
+				return pollTimedOut, zero
+			case <-tick.C:
+			case <-wake:
+			}
+		}
+		if probe(initial) {
+			return pollMatched, zero
+		}
+	}
 }

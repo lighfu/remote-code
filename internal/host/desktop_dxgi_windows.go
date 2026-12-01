@@ -3,6 +3,7 @@
 package host
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"image"
@@ -55,24 +56,23 @@ type duplicatedOutput struct {
 }
 
 func (o *duplicatedOutput) close() {
-	if o.surface != nil {
-		o.surface.Release()
-	}
-	if o.texture != nil {
-		o.texture.Release()
-	}
-	if o.dup != nil {
-		o.dup.Release()
-	}
-	if o.context != nil {
-		o.context.Release()
-	}
-	if o.device != nil {
-		o.device.Release()
+	releaseDesktopCOM(o.surface)
+	releaseDesktopCOM(o.texture)
+	releaseDesktopCOM(o.dup)
+	releaseDesktopCOM(o.context)
+	releaseDesktopCOM(o.device)
+}
+
+func releaseDesktopCOM[T any, Count int32 | uint32, P interface {
+	*T
+	Release() Count
+}](object P) {
+	if object != nil {
+		object.Release()
 	}
 }
 
-// Cache preparation, lookup and reset are called with desktopDuplication locked.
+// Cache lookup and reset are called with desktopDuplication locked.
 func resetDesktopDuplication() {
 	for _, o := range desktopDuplication.outputs {
 		o.close()
@@ -82,7 +82,8 @@ func resetDesktopDuplication() {
 	desktopDuplication.layout = ""
 }
 
-func prepareDesktopDuplication(layout string) {
+func lockDesktopDuplication(layout string) func() {
+	desktopDuplication.Lock()
 	if desktopDuplication.layout != layout {
 		resetDesktopDuplication()
 		desktopDuplication.layout = layout
@@ -93,7 +94,7 @@ func prepareDesktopDuplication(layout string) {
 	desktopDuplication.lastUse = time.Now()
 	if desktopDuplication.timer != nil {
 		desktopDuplication.timer.Reset(retention)
-		return
+		return desktopDuplication.Unlock
 	}
 	desktopDuplication.timer = time.AfterFunc(retention, func() {
 		desktopDuplication.Lock()
@@ -104,6 +105,7 @@ func prepareDesktopDuplication(layout string) {
 			desktopDuplication.timer = nil
 		}
 	})
+	return desktopDuplication.Unlock
 }
 
 func getDuplicatedOutput(id string) (*duplicatedOutput, error) {
@@ -123,21 +125,16 @@ func getDuplicatedOutput(id string) (*duplicatedOutput, error) {
 }
 
 func desktopCaptureMethods(monitors []desktopDisplay) []string {
-	methods := []string{"auto", "gdi"}
-	leave, err := enterInteractiveDesktop()
-	if err != nil {
-		return methods
-	}
-	defer leave()
-	desktopDuplication.Lock()
-	defer desktopDuplication.Unlock()
-	prepareDesktopDuplication(desktopLayoutID(monitors))
-	for _, m := range monitors {
-		if _, err := getDuplicatedOutput(m.ID); err != nil {
-			return methods
+	extra, _ := withInteractiveDesktop(func() ([]string, error) {
+		defer lockDesktopDuplication(desktopLayoutID(monitors))()
+		for _, m := range monitors {
+			if _, err := getDuplicatedOutput(m.ID); err != nil {
+				return nil, err
+			}
 		}
-	}
-	return append(methods, "dxgi")
+		return []string{"dxgi"}, nil
+	}, nil)
+	return append([]string{"auto", "gdi"}, extra...)
 }
 
 func openDuplicatedOutput(id string) (*duplicatedOutput, error) {
@@ -149,36 +146,30 @@ func openDuplicatedOutput(id string) (*duplicatedOutput, error) {
 		return nil, err
 	}
 	defer factory.Release()
-	for i := uint32(0); ; i++ {
-		var adapter *dxgi.IDXGIAdapter1
-		hr := d3d.HRESULT(factory.EnumAdapters1(i, &adapter))
-		if hr == d3d.DXGI_ERROR_NOT_FOUND {
-			break
-		}
-		if hr.Failed() {
-			return nil, hr
-		}
-		found, err := duplicateAdapterOutput(adapter, id)
-		adapter.Release()
-		if found != nil || err != nil {
-			return found, err
-		}
+	output, err := findDesktopDXGI(factory.EnumAdapters1, func(adapter *dxgi.IDXGIAdapter1) (*duplicatedOutput, error) {
+		return findDesktopDXGI(adapter.EnumOutputs, func(output *dxgi.IDXGIOutput) (*duplicatedOutput, error) {
+			return duplicateMatchingOutput(adapter, output, id)
+		})
+	})
+	if output == nil && err == nil {
+		err = fmt.Errorf("DXGI cannot find display %s", id)
 	}
-	return nil, fmt.Errorf("DXGI cannot find display %s", id)
+	return output, err
 }
 
-func duplicateAdapterOutput(adapter *dxgi.IDXGIAdapter1, id string) (*duplicatedOutput, error) {
+// The bindings use different signedness for the same HRESULT on the two enumerators.
+func findDesktopDXGI[T interface{ Release() int32 }, H ~int32 | ~uint32](next func(uint32, *T) H, match func(T) (*duplicatedOutput, error)) (*duplicatedOutput, error) {
 	for i := uint32(0); ; i++ {
-		var output *dxgi.IDXGIOutput
-		hr := d3d.HRESULT(adapter.EnumOutputs(i, &output))
+		var object T
+		hr := d3d.HRESULT(next(i, &object))
 		if hr == d3d.DXGI_ERROR_NOT_FOUND {
 			return nil, nil
 		}
 		if hr.Failed() {
 			return nil, hr
 		}
-		found, err := duplicateMatchingOutput(adapter, output, id)
-		output.Release()
+		found, err := match(object)
+		object.Release()
 		if found != nil || err != nil {
 			return found, err
 		}
@@ -300,19 +291,20 @@ func (o *duplicatedOutput) frameDamage() []image.Rectangle {
 		return nil
 	}
 	rects := o.damage[:0]
-	for _, move := range o.moveBuffer[:nm] {
-		r := move.Dest
-		rects = append(rects, image.Rectangle{Min: image.Pt(int(r.Left), int(r.Top)), Max: image.Pt(int(r.Right), int(r.Bottom))})
-	}
-	for _, r := range o.dirtyBuffer[:nd] {
-		rects = append(rects, image.Rectangle{Min: image.Pt(int(r.Left), int(r.Top)), Max: image.Pt(int(r.Right), int(r.Bottom))})
-	}
 	bounds := image.Rectangle{Max: o.size}
 	area := 0
-	for _, r := range rects {
+	for i := range nm + nd {
+		var raw dxgi.RECT
+		if i < nm {
+			raw = o.moveBuffer[i].Dest
+		} else {
+			raw = o.dirtyBuffer[i-nm]
+		}
+		r := image.Rectangle{Min: image.Pt(int(raw.Left), int(raw.Top)), Max: image.Pt(int(raw.Right), int(raw.Bottom))}
 		if r.Empty() || !r.In(bounds) {
 			return nil
 		}
+		rects = append(rects, r)
 		area += r.Dx() * r.Dy()
 	}
 	if area > o.size.X*o.size.Y*2/3 {
@@ -336,19 +328,19 @@ func (o *duplicatedOutput) updateRegions(s *desktopRegionState, part desktopOutp
 
 // Windows supplies an unrotated BGRA surface even for portrait monitors.
 // Read it in display order and scale directly into the final, bounded DIB.
-func copyDuplicationPixels(dst []byte, stride int, area image.Rectangle, src []byte, pitch int, size image.Point, rotation uint32) {
-	width, height := size.X, size.Y
+func desktopRotatedSize(size image.Point, rotation uint32) image.Point {
 	if rotation == desktopRotate90 || rotation == desktopRotate270 {
-		width, height = height, width
+		return image.Pt(size.Y, size.X)
 	}
-	if rotation <= 1 && area.Dx() == width {
-		for y := 0; y < area.Dy(); y++ {
-			from := (y * height / area.Dy()) * pitch
-			to := (area.Min.Y+y)*stride + area.Min.X*4
-			copy(dst[to:to+width*4], src[from:from+width*4])
-		}
+	return size
+}
+
+func copyDuplicationPixels(dst []byte, stride int, area image.Rectangle, src []byte, pitch int, size image.Point, rotation uint32) {
+	if rotation <= 1 && area.Dx() == size.X {
+		copyDesktopRect(dst, stride, area.Min, src, pitch, image.Rectangle{Max: size}, area.Dy())
 		return
 	}
+	rotated := desktopRotatedSize(size, rotation)
 
 	// Each rotation changes the origin and the two axes of the source.
 	// Calculate horizontal offsets once, outside the per-pixel copy.
@@ -363,22 +355,16 @@ func copyDuplicationPixels(dst []byte, stride int, area image.Rectangle, src []b
 	}
 	offsets := make([]int, area.Dx())
 	for x := range offsets {
-		offsets[x] = (x * width / area.Dx()) * xStep
+		offsets[x] = (x * rotated.X / area.Dx()) * xStep
 	}
 	for y := 0; y < area.Dy(); y++ {
 		row := dst[(area.Min.Y+y)*stride+area.Min.X*4:]
-		base := origin + (y*height/area.Dy())*yStep
+		base := origin + (y*rotated.Y/area.Dy())*yStep
 		for x, offset := range offsets {
 			read := base + offset
 			copy(row[x*4:x*4+4], src[read:read+4])
 		}
 	}
-}
-
-func (o *duplicatedOutput) draw(dst []byte, stride int, area image.Rectangle) error {
-	return o.readPixels(func(src []byte, pitch int) {
-		copyDuplicationPixels(dst, stride, area, src, pitch, o.size, o.rotation)
-	})
 }
 
 func (o *duplicatedOutput) readPixels(read func(src []byte, pitch int)) error {
@@ -396,44 +382,40 @@ func (o *duplicatedOutput) readPixels(read func(src []byte, pitch int)) error {
 }
 
 type desktopOutputPart struct {
-	output      *duplicatedOutput
-	display     desktopDisplay
-	destination image.Rectangle
+	output              *duplicatedOutput
+	display             desktopDisplay
+	source, destination image.Rectangle
+}
+
+func (p desktopOutputPart) readPixels(read func([]byte, int)) error {
+	if err := p.output.readPixels(read); err != nil {
+		return desktopDuplicationError(p.display, p.output, err)
+	}
+	return nil
 }
 
 // Call with desktopDuplication locked, including until the returned surfaces
 // have been read. Idle outputs keep their previous GPU texture and generation.
-func acquireDesktopOutputs(monitors []desktopDisplay, display, layout string, target image.Rectangle, size image.Point) (parts []desktopOutputPart, generation uint64, cursorAreas []image.Rectangle, err error) {
-	prepareDesktopDuplication(layout)
+func acquireDesktopOutputs(placements []desktopOutputPart, display string) (parts []desktopOutputPart, generation uint64, cursorAreas []image.Rectangle, err error) {
 	cursorAreas = []image.Rectangle{} // nil represents GDI (cursor always separate)
-	for _, d := range monitors {
+	for _, part := range placements {
+		d := part.display
 		if display != "" && display != "all" && d.ID != display {
-			continue
-		}
-		src := monitorRectangle(d)
-		dst := desktopDestination(src, target, size)
-		if dst.Empty() {
 			continue
 		}
 		o, err := getDuplicatedOutput(d.ID)
 		if err != nil {
 			return nil, 0, nil, fmt.Errorf("%s desktop duplication: %w", d.Name, err)
 		}
-		if err := o.update(); err != nil {
-			return nil, 0, nil, desktopDuplicationError(d, o, err)
-		}
-		physical := o.size
-		if o.rotation == desktopRotate90 || o.rotation == desktopRotate270 {
-			physical = image.Pt(physical.Y, physical.X)
-		}
-		if physical != image.Pt(d.Width, d.Height) {
-			return nil, 0, nil, desktopDuplicationError(d, o, errDesktopDisplayChanged)
+		if err := o.update(); err != nil || desktopRotatedSize(o.size, o.rotation) != image.Pt(d.Width, d.Height) {
+			return nil, 0, nil, desktopDuplicationError(d, o, cmp.Or(err, errDesktopDisplayChanged))
 		}
 		generation = max(generation, o.generation)
 		if o.pointerSeparate {
-			cursorAreas = append(cursorAreas, src)
+			cursorAreas = append(cursorAreas, monitorRectangle(d))
 		}
-		parts = append(parts, desktopOutputPart{o, d, dst})
+		part.output = o
+		parts = append(parts, part)
 	}
 	return parts, generation, cursorAreas, nil
 }

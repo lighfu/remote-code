@@ -1,8 +1,11 @@
 package host
 
 import (
+	"cmp"
 	"context"
 	"fmt"
+	"image"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -23,8 +26,12 @@ type ConsoleSnapshot struct {
 }
 
 type ConsoleDependency struct {
-	Target, Name, Path, Status, Detail string
-	Installed                          bool
+	Target    string `json:"target"`
+	Name      string `json:"name"`
+	Path      string `json:"path"`
+	Status    string `json:"status"`
+	Detail    string `json:"detail"`
+	Installed bool   `json:"installed"`
 }
 
 type ConsoleAction string
@@ -41,6 +48,31 @@ const (
 	ConsoleInstallAntigravity ConsoleAction = "install-antigravity"
 	ConsoleInstallCloudflared ConsoleAction = "install-cloudflared"
 )
+
+const firstInstallButton = 12
+
+type consoleControl struct {
+	id          int
+	shortcuts   string
+	label, done string
+	action      ConsoleAction
+}
+
+var consoleTabs = [...]consoleControl{
+	{id: 0, shortcuts: "1s", label: "1 Status"},
+	{id: 1, shortcuts: "2p", label: "2 Pair QR"},
+	{id: 2, shortcuts: "3a", label: "3 App QR"},
+	{id: 3, shortcuts: "4l", label: "4 Logs"},
+	{id: 9, shortcuts: "5", label: "5 Setup"},
+}
+
+var consoleActions = [...]consoleControl{
+	{4, "", "F5 Refresh", "Status refreshed.", ConsoleRefresh},
+	{5, "o", "O Open status", "Opened server status in your browser.", ConsoleOpen},
+	{6, "c", "C Copy link", "Pairing link copied.", ConsoleCopy},
+	{7, "r", "R Restart", "Restarting server...", ConsoleRestart},
+	{8, "q", "Q Stop", "Stopping server...", ConsoleStop},
+}
 
 var consoleBase = tcell.StyleDefault.Background(tcell.NewHexColor(0x101a1c)).Foreground(tcell.NewHexColor(0xe0ece7))
 var consoleMuted = consoleBase.Foreground(tcell.NewHexColor(0x9cafaa))
@@ -62,12 +94,14 @@ type consoleResizeAttempt struct {
 type consoleModel struct {
 	tab, focus, scroll                  int
 	confirm                             ConsoleAction
-	confirmYes, busy, loading           bool
+	confirmYes, loading                 bool
+	cancelAction                        context.CancelFunc
 	message                             string
 	buttons                             []consoleHitRect
 	mouseDown                           bool
 	qrValue                             string
-	qr                                  [][]bool
+	qr                                  [][]rune
+	syncResize                          func()
 	resizeWindow                        func(columns, rows, neededColumns, neededRows int) bool
 	lastResize                          consoleResizeAttempt
 	installEnabled                      map[int]bool
@@ -86,12 +120,21 @@ func RunConsole(ctx context.Context, snapshot func() ConsoleSnapshot, action fun
 	return runConsoleScreen(ctx, screen, snapshot, action, resizeConsoleWindow)
 }
 
-func consoleEvents(screen tcell.Screen) (<-chan tcell.Event, func()) {
+func consoleEvents(screen tcell.Screen, setBaseStyle bool) (<-chan tcell.Event, func(), error) {
+	if err := screen.Init(); err != nil {
+		screen.Fini()
+		return nil, nil, err
+	}
 	events := make(chan tcell.Event, 16)
 	quit := make(chan struct{})
 	done := make(chan struct{})
 	go func() { defer close(done); screen.ChannelEvents(events, quit) }()
-	return events, func() { close(quit); screen.DisableMouse(); screen.Fini(); <-done }
+	if setBaseStyle {
+		screen.SetStyle(consoleBase)
+	}
+	screen.EnableMouse(tcell.MouseButtonEvents)
+	screen.HideCursor()
+	return events, func() { close(quit); screen.DisableMouse(); screen.Fini(); <-done }, nil
 }
 
 func RunConsoleScreen(ctx context.Context, screen tcell.Screen, snapshot func() ConsoleSnapshot, action func(context.Context, ConsoleAction) error) error {
@@ -99,17 +142,12 @@ func RunConsoleScreen(ctx context.Context, screen tcell.Screen, snapshot func() 
 }
 
 func runConsoleScreen(ctx context.Context, screen tcell.Screen, snapshot func() ConsoleSnapshot, action func(context.Context, ConsoleAction) error, resizeWindow func(columns, rows, neededColumns, neededRows int) bool) error {
-	if err := screen.Init(); err != nil {
-		screen.Fini()
+	events, finish, err := consoleEvents(screen, true)
+	if err != nil {
 		return err
 	}
-	events, finish := consoleEvents(screen)
 	defer finish()
-	screen.SetStyle(consoleBase)
-	screen.EnableMouse(tcell.MouseButtonEvents)
-	screen.HideCursor()
-	model := consoleModel{resizeWindow: resizeWindow, loading: true}
-	results := make(chan consoleResult, 1)
+	model := consoleModel{syncResize: screen.Sync, resizeWindow: resizeWindow, loading: true}
 	// Reading sessions and detecting software can take longer than a click.
 	// Only the event loop touches the model and screen.
 	refresh := make(chan struct{}, 1)
@@ -118,67 +156,49 @@ func runConsoleScreen(ctx context.Context, screen tcell.Screen, snapshot func() 
 	pollDone := make(chan struct{})
 	go func() {
 		defer close(pollDone)
-		ticker := time.NewTicker(time.Second)
-		defer ticker.Stop()
-		for {
-			state := snapshot()
+		pollUntilWake[struct{}](pollCtx.Done(), nil, refresh, time.Second, 0, true, func(bool) bool {
 			select {
-			case updates <- state:
+			case updates <- snapshot():
+				return false
 			case <-pollCtx.Done():
-				return
+				return true
 			}
-			select {
-			case <-pollCtx.Done():
-				return
-			case <-ticker.C:
-			case <-refresh:
-			}
-		}
+		})
 	}()
 	defer func() { stopPolling(); <-pollDone }()
-	var actionCancel context.CancelFunc
-	var actionDone <-chan struct{}
-	var queued ConsoleAction
+	var result <-chan consoleResult
+	stopQueued := false
 	defer func() {
-		if actionCancel != nil {
-			actionCancel()
-		}
-		if actionDone != nil {
+		if result != nil {
+			model.cancelAction()
 			select {
-			case <-actionDone:
+			case <-result:
 			case <-time.After(10 * time.Second):
 			}
 		}
 	}()
 	start := func(a ConsoleAction) {
-		if model.busy {
+		if result != nil {
 			if a == ConsoleStop {
-				queued = a
-				if actionCancel != nil {
-					actionCancel()
-				}
+				stopQueued = true
+				model.cancelAction()
 				model.message = "Waiting for the current action to stop..."
 			}
 			return
 		}
-		model.busy = true
 		model.message = "Working..."
 		actionContext, cancel := context.WithCancel(ctx)
-		actionCancel = cancel
-		done := make(chan struct{})
-		actionDone = done
+		model.cancelAction = cancel
+		completed := make(chan consoleResult, 1)
+		result = completed
 		go func() {
-			defer close(done)
-			defer cancel()
 			var err error
 			defer func() {
 				if recover() != nil {
 					err = fmt.Errorf("Console action failed")
 				}
-				select {
-				case results <- consoleResult{a, err}:
-				case <-ctx.Done():
-				}
+				cancel()
+				completed <- consoleResult{a, err}
 			}()
 			if action != nil {
 				err = action(actionContext, a)
@@ -191,20 +211,18 @@ func runConsoleScreen(ctx context.Context, screen tcell.Screen, snapshot func() 
 		select {
 		case <-ctx.Done():
 			return nil
-		case result := <-results:
-			model.busy = false
-			actionCancel = nil
-			if queued != "" {
-				next := queued
-				queued = ""
-				start(next)
+		case finished := <-result:
+			result, model.cancelAction = nil, nil
+			if stopQueued {
+				stopQueued = false
+				start(ConsoleStop)
 				break
 			}
-			if result.err != nil {
-				model.message = "Error: " + result.err.Error()
+			if finished.err != nil {
+				model.message = "Error: " + finished.err.Error()
 			} else {
-				model.message = consoleActionDone(result.action)
-				if result.action == ConsoleRestart || result.action == ConsoleStop {
+				model.message = consoleActionDone(finished.action)
+				if finished.action == ConsoleRestart || finished.action == ConsoleStop {
 					return nil
 				}
 			}
@@ -217,9 +235,6 @@ func runConsoleScreen(ctx context.Context, screen tcell.Screen, snapshot func() 
 		case event, ok := <-events:
 			if !ok {
 				return nil
-			}
-			if _, ok := event.(*tcell.EventResize); ok {
-				screen.Sync()
 			}
 			a, redraw := model.event(event)
 			if !redraw {
@@ -234,112 +249,115 @@ func runConsoleScreen(ctx context.Context, screen tcell.Screen, snapshot func() 
 }
 
 func consoleActionDone(action ConsoleAction) string {
-	switch action {
-	case ConsoleCopy:
-		return "Pairing link copied."
-	case ConsoleCopyAPK:
+	if action == ConsoleCopyAPK {
 		return "APK download link copied."
-	case ConsoleOpen:
-		return "Opened server status in your browser."
-	case ConsoleRefresh:
-		return "Status refreshed."
-	case ConsoleRestart:
-		return "Restarting server..."
-	case ConsoleStop:
-		return "Stopping server..."
+	}
+	for _, control := range consoleActions {
+		if control.action == action {
+			return control.done
+		}
 	}
 	if target := consoleInstallTarget(action); target != "" {
 		return "Installed " + target + "."
 	}
 	return "Done."
 }
+
+func (m *consoleModel) displayedControl(control consoleControl) consoleControl {
+	if m.tab == 2 && control.action == ConsoleCopy {
+		control.action, control.label = ConsoleCopyAPK, "C Copy APK link"
+	}
+	return control
+}
+
+// Keep keyboard traversal and dispatch in the same order, including install
+// buttons outside the currently visible part of Setup.
+func (m *consoleModel) controls(yield func(int, consoleControl) bool) {
+	for tab, control := range consoleTabs {
+		if !yield(tab, control) {
+			return
+		}
+	}
+	if m.tab == 4 {
+		for index, dependency := range dependencyNames {
+			id := firstInstallButton + index
+			if m.installEnabled[id] && !yield(-1, consoleControl{id: id, action: dependency.action}) {
+				return
+			}
+		}
+	}
+	for _, control := range consoleActions {
+		if !yield(-1, m.displayedControl(control)) {
+			return
+		}
+	}
+}
+
 func (m *consoleModel) activate(id int) ConsoleAction {
 	if m.confirm != "" {
-		if id == 10 {
-			m.confirmYes = true
-			a := m.confirm
-			m.confirm = ""
-			return a
-		}
-		if id == 11 {
-			m.confirm = ""
-			m.confirmYes = false
-		}
-		return ""
-	}
-	if id >= 0 && id < 4 || id == 9 {
-		tab := id
-		if id == 9 {
-			tab = 4
-		}
-		if m.tab != tab {
-			if !m.busy {
-				m.message = ""
+		switch id {
+		case 10, 11:
+			action := m.confirm
+			m.confirm, m.confirmYes = "", id == 10
+			if m.confirmYes {
+				return action
 			}
-			m.lastResize = consoleResizeAttempt{}
 		}
-		m.tab = tab
-		m.focus = id
-		m.scroll = 0
 		return ""
 	}
-	if m.busy && id != 8 {
-		return ""
-	}
-	if id >= 12 && id <= 15 {
-		if m.tab != 4 || !m.installEnabled[id] {
+	for tab, control := range m.controls {
+		if id != control.id {
+			continue
+		}
+		if tab >= 0 {
+			if m.tab != tab {
+				if m.cancelAction == nil {
+					m.message = ""
+				}
+				m.lastResize = consoleResizeAttempt{}
+			}
+			m.tab, m.focus, m.scroll = tab, id, 0
 			return ""
 		}
-		return []ConsoleAction{ConsoleInstallClaude, ConsoleInstallCodex, ConsoleInstallAntigravity, ConsoleInstallCloudflared}[id-12]
-	}
-	if id == 7 || id == 8 {
-		if id == 7 {
-			m.confirm = ConsoleRestart
-		} else {
-			m.confirm = ConsoleStop
+		if m.cancelAction != nil && control.action != ConsoleStop {
+			return ""
 		}
-		m.confirmYes = false
-		return ""
-	}
-	switch id {
-	case 4:
-		return ConsoleRefresh
-	case 5:
-		return ConsoleOpen
-	case 6:
-		if m.tab == 2 {
-			return ConsoleCopyAPK
+		switch control.action {
+		case ConsoleStop, ConsoleRestart:
+			m.confirm, m.confirmYes = control.action, false
+			return ""
 		}
-		return ConsoleCopy
+		return control.action
 	}
 	return ""
 }
 
 func (m *consoleModel) moveFocus(delta int) {
-	order := []int{0, 1, 2, 3, 9}
-	if m.tab == 4 {
-		for id := 12; id <= 15; id++ {
-			if m.installEnabled[id] {
-				order = append(order, id)
-			}
-		}
+	order := make([]int, 0, len(consoleTabs)+len(consoleActions)+len(dependencyNames))
+	for _, control := range m.controls {
+		order = append(order, control.id)
 	}
-	order = append(order, 4, 5, 6, 7, 8)
-	for i, id := range order {
-		if id == m.focus {
-			m.focus = order[(i+delta+len(order))%len(order)]
-			return
-		}
+	if i := slices.Index(order, m.focus); i >= 0 {
+		m.focus = order[(i+delta+len(order))%len(order)]
+		return
 	}
 	m.focus = order[0]
+}
+
+func (m *consoleModel) scrollHistory(delta int) {
+	if m.tab == 4 {
+		delta = -delta
+	} else {
+		m.tab = 3
+	}
+	m.scroll = max(0, m.scroll+delta)
 }
 
 func (m *consoleModel) key(ev *tcell.EventKey) ConsoleAction {
 	if m.confirm != "" {
 		switch ev.Key() {
 		case tcell.KeyEsc, tcell.KeyCtrlC:
-			m.confirm = ""
-			m.confirmYes = false
+			return m.activate(11)
 		case tcell.KeyLeft, tcell.KeyRight, tcell.KeyTab, tcell.KeyBacktab:
 			m.confirmYes = !m.confirmYes
 		case tcell.KeyEnter:
@@ -369,19 +387,9 @@ func (m *consoleModel) key(ev *tcell.EventKey) ConsoleAction {
 	case tcell.KeyF5:
 		return m.activate(4)
 	case tcell.KeyPgUp:
-		if m.tab == 4 {
-			m.scroll = max(0, m.scroll-5)
-		} else {
-			m.tab = 3
-			m.scroll += 5
-		}
+		m.scrollHistory(5)
 	case tcell.KeyPgDn:
-		if m.tab == 4 {
-			m.scroll += 5
-		} else {
-			m.tab = 3
-			m.scroll = max(0, m.scroll-5)
-		}
+		m.scrollHistory(-5)
 	case tcell.KeyHome:
 		if m.tab == 3 {
 			m.scroll = 1000000
@@ -398,27 +406,11 @@ func (m *consoleModel) key(ev *tcell.EventKey) ConsoleAction {
 		m.tab = 0
 		m.focus = 0
 	case tcell.KeyRune:
-		switch unicode.ToLower(ev.Rune()) {
-		case '1', '2', '3', '4':
-			return m.activate(int(ev.Rune() - '1'))
-		case '5':
-			return m.activate(9)
-		case 's':
-			return m.activate(0)
-		case 'p':
-			return m.activate(1)
-		case 'a':
-			return m.activate(2)
-		case 'l':
-			return m.activate(3)
-		case 'o':
-			return m.activate(5)
-		case 'c':
-			return m.activate(6)
-		case 'r':
-			return m.activate(7)
-		case 'q':
-			return m.activate(8)
+		key := unicode.ToLower(ev.Rune())
+		for _, control := range m.controls {
+			if strings.ContainsRune(control.shortcuts, key) {
+				return m.activate(control.id)
+			}
 		}
 	}
 	return ""
@@ -435,20 +427,10 @@ func (m *consoleModel) event(event tcell.Event) (ConsoleAction, bool) {
 		pressed := down && !m.mouseDown
 		m.mouseDown = down
 		if buttons&tcell.WheelUp != 0 {
-			if m.tab == 4 {
-				m.scroll = max(0, m.scroll-3)
-			} else {
-				m.tab = 3
-				m.scroll += 3
-			}
+			m.scrollHistory(3)
 		}
 		if buttons&tcell.WheelDown != 0 {
-			if m.tab == 4 {
-				m.scroll += 3
-			} else {
-				m.tab = 3
-				m.scroll = max(0, m.scroll-3)
-			}
+			m.scrollHistory(-3)
 		}
 		if pressed {
 			x, y := ev.Position()
@@ -463,6 +445,9 @@ func (m *consoleModel) event(event tcell.Event) (ConsoleAction, bool) {
 		}
 		return "", buttons&(tcell.WheelUp|tcell.WheelDown) != 0
 	case *tcell.EventResize:
+		if m.syncResize != nil {
+			m.syncResize()
+		}
 		return "", true
 	}
 	return "", false
@@ -505,6 +490,13 @@ func consoleFill(screen tcell.Screen, x, y, width, height int, style tcell.Style
 		}
 	}
 }
+
+func consoleLines(screen tcell.Screen, x, y, width int, lines []string, style tcell.Style) {
+	for i, line := range lines {
+		consoleText(screen, x, y+i, width, line, style)
+	}
+}
+
 func consoleBox(screen tcell.Screen, x, y, width, height int, style tcell.Style) {
 	if width < 2 || height < 2 {
 		return
@@ -522,11 +514,7 @@ func consoleWrapped(text string, width int) []string {
 		return nil
 	}
 	out := []string{}
-	for _, line := range strings.Split(text, "\n") {
-		if line == "" {
-			out = append(out, "")
-			continue
-		}
+	for line := range strings.SplitSeq(text, "\n") {
 		var part strings.Builder
 		n := 0
 		for _, r := range line {
@@ -551,7 +539,7 @@ func (m *consoleModel) button(screen tcell.Screen, id, x, y int, label string, s
 	if selected {
 		style = consoleSelected
 	}
-	if id >= 12 && id <= 15 && (!m.installEnabled[id] || m.busy) {
+	if id >= firstInstallButton && id < firstInstallButton+len(dependencyNames) && (!m.installEnabled[id] || m.cancelAction != nil) {
 		style = consoleMuted
 	}
 	width := runewidth.StringWidth(label) + 4
@@ -559,6 +547,28 @@ func (m *consoleModel) button(screen tcell.Screen, id, x, y int, label string, s
 	consoleText(screen, x+2, y, width-4, label, style)
 	m.buttons = append(m.buttons, consoleHitRect{x, y, width, 1, id})
 }
+
+func (m *consoleModel) drawControls(screen tcell.Screen, controls []consoleControl, y, bottom, activeID int) (int, int) {
+	columns, _ := screen.Size()
+	positions := make([]image.Point, len(controls))
+	x, row := 2, 0
+	for i, control := range controls {
+		width := runewidth.StringWidth(m.displayedControl(control).label) + 4
+		if x+width > columns-2 {
+			x, row = 2, row+1
+		}
+		positions[i] = image.Pt(x, row)
+		x += width + 1
+	}
+	rows := row + 1
+	y = max(y, bottom-rows)
+	for i, control := range controls {
+		pos := positions[i]
+		m.button(screen, control.id, pos.X, y+pos.Y, m.displayedControl(control).label, control.id == activeID || control.id == m.focus)
+	}
+	return y, rows
+}
+
 func (m *consoleModel) draw(screen tcell.Screen, s ConsoleSnapshot) {
 	w, h := screen.Size()
 	screen.Fill(' ', consoleBase)
@@ -577,55 +587,13 @@ func (m *consoleModel) draw(screen tcell.Screen, s ConsoleSnapshot) {
 			consoleText(screen, 2, 3, w-4, fmt.Sprintf("Sessions %d   Running %d   Waiting %d   Terminals %d", s.Sessions, s.Running, s.Waiting, s.Terminals), consoleBase)
 		}
 	}
-	labels := []string{"1 Status", "2 Pair QR", "3 App QR", "4 Logs", "5 Setup"}
-	x := 2
-	y := 5
+	tabY, contentGap := 5, 1
 	if compactQR {
-		y = 0
+		tabY, contentGap = 0, 0
 	}
-	for tab, label := range labels {
-		id := tab
-		if tab == 4 {
-			id = 9
-		}
-		bw := runewidth.StringWidth(label) + 4
-		if x+bw > w-2 {
-			x = 2
-			y++
-		}
-		m.button(screen, id, x, y, label, m.tab == tab || m.focus == id)
-		x += bw + 1
-	}
-	contentY := y + 2
-	if compactQR {
-		contentY = y + 1
-	}
-	actions := []string{"F5 Refresh", "O Open status", "C Copy link", "R Restart", "Q Stop"}
-	if m.tab == 2 {
-		actions[2] = "C Copy APK link"
-	}
-	rows := 1
-	x = 2
-	for _, label := range actions {
-		bw := runewidth.StringWidth(label) + 4
-		if x+bw > w-2 {
-			x = 2
-			rows++
-		}
-		x += bw + 1
-	}
-	actionY := max(contentY, h-rows-2)
-	x = 2
-	y = actionY
-	for index, label := range actions {
-		bw := runewidth.StringWidth(label) + 4
-		if x+bw > w-2 {
-			x = 2
-			y++
-		}
-		m.button(screen, index+4, x, y, label, m.focus == index+4)
-		x += bw + 1
-	}
+	_, tabRows := m.drawControls(screen, consoleTabs[:], tabY, 0, consoleTabs[m.tab].id)
+	contentY := tabY + tabRows + contentGap
+	actionY, rows := m.drawControls(screen, consoleActions[:], contentY, h-2, -1)
 	contentH := max(0, actionY-contentY-1)
 	switch {
 	case m.loading:
@@ -633,11 +601,7 @@ func (m *consoleModel) draw(screen tcell.Screen, s ConsoleSnapshot) {
 	case m.tab == 0:
 		lines := []string{"Connection", s.URL, "", "Agents"}
 		for _, name := range []string{"claude", "codex", "antigravity"} {
-			status := "Not installed"
-			if s.Providers[name] {
-				status = "Installed"
-			}
-			lines = append(lines, fmt.Sprintf("  %-12s %s", name, status))
+			lines = append(lines, fmt.Sprintf("  %-12s %s", name, dependencyStatus(s.Providers[name])))
 		}
 		lines = append(lines, "", "Use Pair QR to connect Android.", "Use App QR to install or update the Android app.", "Use Setup to install missing agents or Cloudflare Tunnel.")
 		for i, line := range lines {
@@ -651,11 +615,7 @@ func (m *consoleModel) draw(screen tcell.Screen, s ConsoleSnapshot) {
 			consoleText(screen, 2, contentY+i, w-4, line, style)
 		}
 	case m.tab == 1:
-		pairQR := s.PairQR
-		if pairQR == "" {
-			pairQR = s.PairLink
-		}
-		m.drawQR(screen, pairQR, "Scan with Remote Code to connect.", contentY, contentH, rows, false)
+		m.drawQR(screen, cmp.Or(s.PairQR, s.PairLink), "Scan with Remote Code to connect.", contentY, contentH, rows, false)
 	case m.tab == 2:
 		caption := "Scan to install the Android app."
 		if s.APKVersion != "" {
@@ -675,9 +635,7 @@ func (m *consoleModel) draw(screen tcell.Screen, s ConsoleSnapshot) {
 			m.scroll = min(m.scroll, max(0, len(lines)-available))
 			end := len(lines) - m.scroll
 			start := max(0, end-available)
-			for i, line := range lines[start:end] {
-				consoleText(screen, 2, contentY+1+i, w-4, line, consoleMuted)
-			}
+			consoleLines(screen, 2, contentY+1, w-4, lines[start:end], consoleMuted)
 		}
 	case m.tab == 4:
 		m.drawSetup(screen, s, contentY, contentH)
@@ -712,13 +670,13 @@ func (m *consoleModel) drawSetup(screen tcell.Screen, s ConsoleSnapshot, y, heig
 		style       tcell.Style
 		id          int
 	}
-	rows := []setupRow{{text: "Install missing software  ·  PgUp / PgDn: scroll", style: consoleAccent, id: -1}}
+	rows := []setupRow{{text: "Install missing software  ·  PgUp / PgDn: scroll", style: consoleAccent}}
 	intro := "Uses winget when available; otherwise uses the provider installer."
 	if !s.InstallerSupported {
 		intro = "Automatic installation is available on Windows only."
 	}
 	for _, line := range consoleWrapped(intro, width) {
-		rows = append(rows, setupRow{text: line, style: consoleMuted, id: -1})
+		rows = append(rows, setupRow{text: line, style: consoleMuted})
 	}
 	dependencies := map[string]ConsoleDependency{}
 	anyInstalling := false
@@ -727,76 +685,60 @@ func (m *consoleModel) drawSetup(screen tcell.Screen, s ConsoleSnapshot, y, heig
 		anyInstalling = anyInstalling || strings.HasPrefix(strings.ToLower(d.Status), "installing")
 	}
 	m.installEnabled = map[int]bool{}
-	for i, target := range []string{"claude", "codex", "antigravity", "cloudflared"} {
-		d := dependencies[target]
-		if d.Name == "" {
-			d.Name = []string{"Claude Code", "Codex", "Antigravity", "Cloudflare Tunnel"}[i]
-		}
+	focusedRow := -1
+	for i, dependency := range dependencyNames {
+		d := dependencies[dependency.target]
+		d.Name = cmp.Or(d.Name, dependency.consoleName)
 		if d.Status == "" {
-			d.Installed = d.Installed || s.Providers[target]
-			d.Status = "Not installed"
-			if d.Installed {
-				d.Status = "Installed"
-			}
+			d.Installed = d.Installed || s.Providers[dependency.target]
+			d.Status = dependencyStatus(d.Installed)
 		}
-		id := 12 + i
+		id := firstInstallButton + i
 		installing := strings.HasPrefix(strings.ToLower(d.Status), "installing")
 		failed := strings.EqualFold(d.Status, "Failed")
 		m.installEnabled[id] = s.InstallerSupported && (!d.Installed || failed) && !anyInstalling
-		label := "Install " + d.Name
-		if failed {
-			label = "Retry " + d.Name
-		} else if d.Installed {
+		label, style := "Install "+d.Name, consoleBase
+		switch {
+		case failed:
+			label, style = "Retry "+d.Name, consoleDanger
+		case d.Installed:
 			label = "Installed"
-		} else if installing {
+		case installing:
 			label = "Installing..."
 		}
-		style := consoleBase
-		if failed {
-			style = consoleDanger
-		}
-		row := setupRow{text: d.Name + " · " + d.Status, style: style, id: -1}
+		text := d.Name + " · " + d.Status
 		// Keep status and action on one row when each remains readable.
-		if width >= runewidth.StringWidth(row.text)+runewidth.StringWidth(label)+6 {
-			row.id, row.label = id, label
-			rows = append(rows, row)
-		} else {
-			rows = append(rows, row, setupRow{id: id, label: label, style: consoleBase})
+		if width < runewidth.StringWidth(text)+runewidth.StringWidth(label)+6 {
+			rows = append(rows, setupRow{text: text, style: style})
+			text = ""
 		}
-		detail := d.Detail
-		if d.Path != "" {
-			if detail != "" {
-				detail += " · "
-			}
-			detail += d.Path
+		if id == m.focus {
+			focusedRow = len(rows)
+		}
+		rows = append(rows, setupRow{text: text, style: style, id: id, label: label})
+		detail := cmp.Or(d.Detail, d.Path)
+		if d.Detail != "" && d.Path != "" {
+			detail = d.Detail + " · " + d.Path
 		}
 		for _, line := range consoleWrapped(detail, width) {
-			rows = append(rows, setupRow{text: line, style: consoleMuted, id: -1})
+			rows = append(rows, setupRow{text: line, style: consoleMuted})
 		}
-		if i < 3 {
-			rows = append(rows, setupRow{id: -1})
+		if i < len(dependencyNames)-1 {
+			rows = append(rows, setupRow{})
 		}
 	}
 	m.scroll = min(max(0, m.scroll), max(0, len(rows)-height))
 	// Keyboard focus follows an install button even in a small terminal.
-	if m.focus >= 12 && m.focus <= 15 && height > 0 && (m.focus != m.setupFocus || width != m.setupWidth || height != m.setupHeight) {
-		for index, row := range rows {
-			if row.id == m.focus {
-				if index < m.scroll {
-					m.scroll = index
-				} else if index >= m.scroll+height {
-					m.scroll = index - height + 1
-				}
-				break
-			}
-		}
+	if focusedRow >= 0 && height > 0 &&
+		(m.focus != m.setupFocus || width != m.setupWidth || height != m.setupHeight) {
+		m.scroll = min(focusedRow, max(m.scroll, focusedRow-height+1))
 	}
 	m.setupFocus, m.setupWidth, m.setupHeight = m.focus, width, height
 	for index := m.scroll; index < min(len(rows), m.scroll+height); index++ {
 		row := rows[index]
 		lineY := y + index - m.scroll
 		textWidth := width
-		if row.id >= 0 {
+		if row.label != "" {
 			buttonWidth := runewidth.StringWidth(row.label) + 4
 			x := 2
 			if row.text != "" {
@@ -829,13 +771,9 @@ func (m *consoleModel) drawQR(screen tcell.Screen, value, caption string, y, hei
 	if showLink {
 		link := consoleWrapped(value, w-4)
 		if len(link) < height {
-			for i, line := range link {
-				consoleText(screen, 2, y+i+1, w-4, line, consoleBase)
-			}
-		} else {
-			if height > 1 {
-				consoleText(screen, 2, y+1, w-4, "Press C to copy the APK download link.", consoleMuted)
-			}
+			consoleLines(screen, 2, y+1, w-4, link, consoleBase)
+		} else if height > 1 {
+			consoleText(screen, 2, y+1, w-4, "Press C to copy the APK download link.", consoleMuted)
 		}
 		offset += len(link)
 	}
@@ -843,16 +781,16 @@ func (m *consoleModel) drawQR(screen tcell.Screen, value, caption string, y, hei
 		m.qrValue = value
 		m.qr = nil
 		if code, err := qrcode.New(value, qrcode.Medium); err == nil {
-			m.qr = code.Bitmap()
+			m.qr = consoleQRRows(code.Bitmap(), false)
 		}
 	}
-	size := len(m.qr)
-	if size == 0 {
+	qrHeight := len(m.qr)
+	if qrHeight == 0 {
 		return
 	}
-	qrHeight := (size + 1) / 2
-	if size > w-4 || qrHeight > height-offset {
-		neededColumns := size + 4
+	qrWidth := len(m.qr[0])
+	if qrWidth > w-4 || qrHeight > height-offset {
+		neededColumns := qrWidth + 4
 		neededContentRows := qrHeight + offset
 		if showLink && neededColumns > w {
 			neededContentRows = qrHeight + 2 + len(consoleWrapped(value, neededColumns-4))
@@ -874,25 +812,39 @@ func (m *consoleModel) drawQR(screen tcell.Screen, value, caption string, y, hei
 		return
 	}
 	m.lastResize = consoleResizeAttempt{}
-	x := (w - size) / 2
+	x := (w - qrWidth) / 2
 	style := tcell.StyleDefault.Background(tcell.ColorWhite).Foreground(tcell.ColorBlack)
-	for row := 0; row < size; row += 2 {
-		for col := 0; col < size; col++ {
-			top := m.qr[row][col]
-			bottom := row+1 < size && m.qr[row+1][col]
-			r := ' '
-			switch {
-			case top && bottom:
-				r = '█'
-			case top:
-				r = '▀'
-			case bottom:
-				r = '▄'
-			}
-			screen.SetContent(x+col, y+offset+row/2, r, nil, style)
+	for row, cells := range m.qr {
+		for col, r := range cells {
+			screen.SetContent(x+col, y+offset+row, r, nil, style)
 		}
 	}
 }
+
+func consoleQRRows(bitmap [][]bool, invert bool) [][]rune {
+	rows := make([][]rune, (len(bitmap)+1)/2)
+	for row := range rows {
+		top, bottom := row*2, row*2+1
+		cells := make([]rune, len(bitmap[top]))
+		for col, module := range bitmap[top] {
+			upper := module != invert
+			lower := (bottom < len(bitmap) && bitmap[bottom][col]) != invert
+			switch {
+			case upper && lower:
+				cells[col] = '█'
+			case upper:
+				cells[col] = '▀'
+			case lower:
+				cells[col] = '▄'
+			default:
+				cells[col] = ' '
+			}
+		}
+		rows[row] = cells
+	}
+	return rows
+}
+
 func (m *consoleModel) drawConfirm(screen tcell.Screen, title, question string) {
 	w, h := screen.Size()
 	width := min(68, max(12, w-4))
@@ -902,12 +854,7 @@ func (m *consoleModel) drawConfirm(screen tcell.Screen, title, question string) 
 	y := (h - height) / 2
 	consoleBox(screen, x, y, width, height, consoleBase)
 	consoleText(screen, x+2, y+1, width-4, title, consoleDanger)
-	for i, line := range lines {
-		if i >= height-5 {
-			break
-		}
-		consoleText(screen, x+2, y+2+i, width-4, line, consoleBase)
-	}
+	consoleLines(screen, x+2, y+2, width-4, lines[:min(len(lines), max(0, height-5))], consoleBase)
 	m.buttons = nil
 	if width >= 30 {
 		m.button(screen, 10, x+2, y+height-2, "Confirm", m.confirmYes)
@@ -927,15 +874,12 @@ func ConsoleConfirm(question string, timeout time.Duration) bool {
 	return consoleConfirmScreen(ctx, screen, question)
 }
 func consoleConfirmScreen(ctx context.Context, screen tcell.Screen, question string) bool {
-	if err := screen.Init(); err != nil {
-		screen.Fini()
+	events, finish, err := consoleEvents(screen, false)
+	if err != nil {
 		return false
 	}
-	events, finish := consoleEvents(screen)
 	defer finish()
-	screen.EnableMouse(tcell.MouseButtonEvents)
-	screen.HideCursor()
-	m := consoleModel{confirm: ConsoleStop}
+	m := consoleModel{confirm: ConsoleStop, syncResize: screen.Sync}
 	draw := func() {
 		screen.Fill(' ', consoleBase)
 		m.drawConfirm(screen, "Confirm server operation", question)
@@ -950,21 +894,12 @@ func consoleConfirmScreen(ctx context.Context, screen tcell.Screen, question str
 			if !ok {
 				return false
 			}
-			if key, ok := event.(*tcell.EventKey); ok && (key.Key() == tcell.KeyEsc || key.Key() == tcell.KeyCtrlC || key.Key() == tcell.KeyEnter && !m.confirmYes || key.Key() == tcell.KeyRune && (key.Rune() == 'n' || key.Rune() == 'N' || key.Rune() == '2')) {
-				return false
-			}
-			if _, ok := event.(*tcell.EventResize); ok {
-				screen.Sync()
-			}
 			a, redraw := m.event(event)
 			if !redraw {
 				continue
 			}
-			if a == ConsoleStop {
-				return true
-			}
 			if m.confirm == "" {
-				return false
+				return a == ConsoleStop
 			}
 			draw()
 		}

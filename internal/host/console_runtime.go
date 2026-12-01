@@ -3,6 +3,7 @@ package host
 import (
 	"context"
 	"fmt"
+	stdmaps "maps"
 	"net/url"
 	"os"
 	"os/exec"
@@ -10,6 +11,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 )
@@ -23,9 +25,10 @@ type consoleRuntime struct {
 	active    bool
 }
 
-var consoleCurrent struct {
-	sync.RWMutex
-	value *consoleRuntime
+var consoleCurrent atomic.Pointer[consoleRuntime]
+
+func loadConsoleRuntime() *consoleRuntime {
+	return consoleCurrent.Load()
 }
 
 type consoleLogWriter struct{}
@@ -36,28 +39,20 @@ func (consoleLogWriter) Write(p []byte) (int, error) {
 }
 
 func attachConsole(a *App) *consoleRuntime {
-	c := &consoleRuntime{app: a, url: a.Config.PublicURL, providers: map[string]bool{}, active: true}
+	c := &consoleRuntime{app: a, url: a.Config.PublicURL, active: true}
 	c.refresh()
-	consoleCurrent.Lock()
-	consoleCurrent.value = c
-	consoleCurrent.Unlock()
+	consoleCurrent.Store(c)
 	return c
 }
 func (c *consoleRuntime) detach() {
-	consoleCurrent.Lock()
-	if consoleCurrent.value == c {
-		consoleCurrent.value = nil
-	}
-	consoleCurrent.Unlock()
+	consoleCurrent.CompareAndSwap(c, nil)
 	c.mu.Lock()
 	c.active = false
 	c.mu.Unlock()
 }
 func consoleLogf(format string, args ...any) {
 	text := fmt.Sprintf(format, args...)
-	consoleCurrent.RLock()
-	c := consoleCurrent.value
-	consoleCurrent.RUnlock()
+	c := loadConsoleRuntime()
 	if c == nil {
 		fmt.Fprintln(os.Stderr, text)
 		return
@@ -78,7 +73,8 @@ func consoleLogf(format string, args ...any) {
 			line = strings.ReplaceAll(line, secret, "[secret]")
 		}
 		if len(line) > 2000 {
-			line = string([]rune(line)[:min(1500, len([]rune(line)))]) + "…"
+			runes := []rune(line)
+			line = string(runes[:min(1500, len(runes))]) + "…"
 		}
 		c.logs = append(c.logs, time.Now().Format("15:04:05")+"  "+line)
 	}
@@ -87,9 +83,7 @@ func consoleLogf(format string, args ...any) {
 	}
 }
 func consoleURLReady(a *App, target string) bool {
-	consoleCurrent.RLock()
-	c := consoleCurrent.value
-	consoleCurrent.RUnlock()
+	c := loadConsoleRuntime()
 	if c == nil || c.app != a {
 		return false
 	}
@@ -113,39 +107,18 @@ func (c *consoleRuntime) snapshot() ConsoleSnapshot {
 	target := c.url
 	logs := append([]string{}, c.logs...)
 	providers := map[string]bool{}
-	for name, value := range c.providers {
-		providers[name] = value
-	}
+	stdmaps.Copy(providers, c.providers)
 	c.mu.Unlock()
 	a := c.app
 	if target == "" {
-		target = fmt.Sprintf("http://127.0.0.1:%d", a.Config.Port)
+		target = loopbackURL(a.Config.Port)
 	}
 	host, _ := os.Hostname()
-	rows := a.Store.List()
-	running, waiting := 0, 0
-	for _, row := range rows {
-		switch S(row, "status") {
-		case "running":
-			running++
-		case "waiting":
-			waiting++
-		}
-	}
-	terminals := 0
-	if value, ok := terminalSets.Load(a); ok {
-		set := value.(*terminalSet)
-		set.mu.Lock()
-		for _, t := range set.terms {
-			t.mu.Lock()
-			if B(t.info, "alive") {
-				terminals++
-			}
-			t.mu.Unlock()
-		}
-		set.mu.Unlock()
-	}
-	snapshot := ConsoleSnapshot{Version: Version, Host: host, URL: target, PairLink: platformPair(a, target), PairQR: platformPairQR(a, target), Port: a.Config.Port, Providers: providers, Sessions: len(rows), Running: running, Waiting: waiting, Terminals: terminals, Logs: logs}
+	sessions, statuses := a.Store.countSessionsBy("status", false)
+	a.terminals.mu.Lock()
+	terminals := a.terminals.aliveCountLocked()
+	a.terminals.mu.Unlock()
+	snapshot := ConsoleSnapshot{Version: Version, Host: host, URL: target, PairLink: platformPair(a, target), PairQR: platformPairQR(a, target), Port: a.Config.Port, Providers: providers, Sessions: sessions, Running: statuses["running"], Waiting: statuses["waiting"], Terminals: terminals, Logs: logs}
 	snapshot.InstallerSupported = runtime.GOOS == "windows"
 	snapshot.Dependencies = c.app.dependencySnapshot()
 	if info := platformAPK(a); info != nil {

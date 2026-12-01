@@ -14,6 +14,51 @@ import (
 	"time"
 )
 
+func TestProviderTimestampPolicies(t *testing.T) {
+	const iso = "2026-11-22T09:00:00.125Z"
+	at, err := time.Parse(time.RFC3339Nano, iso)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if providerStamp(iso) != at.UnixMilli() || providerResetTime(" "+iso+" ") != at.UnixMilli() {
+		t.Fatal("timestamp parsing lost the ISO value or quota whitespace compatibility")
+	}
+	if providerStamp(-2.0) != -2000 || claudeTaskTimestamp(-2.0) != -2 || providerResetTime(-2.0) != nil {
+		t.Fatal("history, task, and quota timestamps lost their individual negative-value rules")
+	}
+	if providerStamp(2.125) != 2125 || claudeTaskTimestamp(json.Number("2.125")) != 2125 || providerResetTime(2.125) != int64(2125) {
+		t.Fatal("fractional seconds were not converted to milliseconds")
+	}
+	if providerResetTime(int64(42)) != nil || claudeTaskTimestamp(int64(42)) != 42000 {
+		t.Fatal("task and quota timestamps lost their individual integer rules")
+	}
+}
+
+func TestAgyLogReadsOnlySelectedWindow(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "agent.log")
+	if err := os.WriteFile(path, []byte("0123456789"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	data, err := readAgyLog(path, 3, func(info os.FileInfo) (int64, bool) {
+		return info.Size() - 6, true
+	})
+	if err != nil || string(data) != "456" {
+		t.Fatalf("selected window: %q, %v", data, err)
+	}
+	data, err = readAgyLog(path, 3, func(os.FileInfo) (int64, bool) { return 0, false })
+	if err != nil || data != nil {
+		t.Fatalf("skipped file: %q, %v", data, err)
+	}
+	data, err = readAgyLog(dir, 3, func(os.FileInfo) (int64, bool) {
+		t.Fatal("non-regular file offered to window selector")
+		return 0, true
+	})
+	if err != nil || data != nil {
+		t.Fatalf("non-regular file: %q, %v", data, err)
+	}
+}
+
 func TestProviderConcurrentSessionFields(t *testing.T) {
 	r := &nativeSession{}
 	var workers sync.WaitGroup
@@ -55,6 +100,29 @@ func TestProviderClosedReplyCancelsPendingUI(t *testing.T) {
 		t.Fatalf("entry not cancelled %#v", saved.Entries)
 	}
 }
+
+func TestProviderReplyKeepsApprovalAddedDuringSend(t *testing.T) {
+	store := providerTestStore(t)
+	p := NewProvider("claude", store, t.TempDir()).(*nativeProvider)
+	rec := store.Create(M{"provider": "claude"})
+	sid := S(rec.Info, "id")
+	wire := &providerWire{claude: true}
+	wire.sendFunc = func(M) error {
+		p.addPermission(sid, wire, "second", "can_use_tool", nil, "Bash", nil)
+		return nil
+	}
+	p.addPermission(sid, wire, "first", "can_use_tool", nil, "Bash", nil)
+	requestID := S(store.Get(sid).Entries[0], "requestId")
+	if err := p.respond(rec, M{"requestId": requestID, "choice": "allow"}); err != nil {
+		t.Fatal(err)
+	}
+	saved := store.Get(sid)
+	if N(saved.Info, "pending") != 1 || S(saved.Info, "status") != "waiting" ||
+		len(saved.Entries) != 2 || S(saved.Entries[0], "status") != "resolved" || S(saved.Entries[1], "status") != "pending" {
+		t.Fatalf("reply overwrote the new approval: %v / %v", saved.Info, saved.Entries)
+	}
+}
+
 func TestProviderRewindResolvesLegacyIDAndCurrentParentChain(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("CLAUDE_CONFIG_DIR", home)

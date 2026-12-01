@@ -14,6 +14,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
 	"unsafe"
 
 	"github.com/Microsoft/go-winio"
@@ -35,9 +36,6 @@ func platformCommand(ctx context.Context, path string, args ...string) *exec.Cmd
 	c := exec.CommandContext(ctx, path, args...)
 	c.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	return c
-}
-func HostCommand(ctx context.Context, path string, args ...string) *exec.Cmd {
-	return platformCommand(ctx, path, args...)
 }
 func platformDetached(path string, args ...string) *exec.Cmd {
 	c := exec.Command(path, args...)
@@ -89,11 +87,6 @@ func (p *platformSafePTY) Close() error {
 	return p.closeErr
 }
 
-type platformProcess struct {
-	PID, Parent   uint32
-	Name, Command string
-}
-
 func platformProcesses() ([]platformProcess, error) {
 	h, e := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
 	if e != nil {
@@ -104,25 +97,6 @@ func platformProcesses() ([]platformProcess, error) {
 	var out []platformProcess
 	for e = windows.Process32First(h, &entry); e == nil; e = windows.Process32Next(h, &entry) {
 		out = append(out, platformProcess{PID: entry.ProcessID, Parent: entry.ParentProcessID, Name: windows.UTF16ToString(entry.ExeFile[:])})
-	}
-	hosts := map[uint32]bool{}
-	shells := map[uint32]bool{}
-	for _, p := range out {
-		n := strings.ToLower(p.Name)
-		if n == "claude.exe" || n == "codex.exe" || n == "antigravity.exe" {
-			hosts[p.PID] = true
-		}
-	}
-	for _, p := range out {
-		n := strings.ToLower(p.Name)
-		if hosts[p.Parent] && (n == "pwsh.exe" || n == "powershell.exe" || n == "cmd.exe" || n == "bash.exe") {
-			shells[p.PID] = true
-		}
-	}
-	for i := range out {
-		if shells[out[i].PID] || shells[out[i].Parent] {
-			out[i].Command = platformProcessCommand(out[i].PID)
-		}
 	}
 	return out, nil
 }
@@ -153,20 +127,10 @@ var consoleKernel = windows.NewLazySystemDLL("kernel32.dll")
 var consoleAttach = consoleKernel.NewProc("AttachConsole")
 var consoleFree = consoleKernel.NewProc("FreeConsole")
 var consoleHandler = consoleKernel.NewProc("SetConsoleCtrlHandler")
-var consoleInfo = consoleKernel.NewProc("GetConsoleScreenBufferInfo")
 var consoleRead = consoleKernel.NewProc("ReadConsoleOutputW")
 var consoleWrite = consoleKernel.NewProc("WriteConsoleInputW")
 var consoleTitle = consoleKernel.NewProc("GetConsoleTitleW")
-var consoleCtrl = consoleKernel.NewProc("GenerateConsoleCtrlEvent")
 
-type consoleCoord struct{ X, Y int16 }
-type consoleRect struct{ Left, Top, Right, Bottom int16 }
-type consoleBufferInfo struct {
-	Size, Cursor consoleCoord
-	Attr         uint16
-	Window       consoleRect
-	Max          consoleCoord
-}
 type consoleChar struct{ Char, Attr uint16 }
 type consoleKey struct {
 	Type                   uint16
@@ -176,15 +140,14 @@ type consoleKey struct {
 	Control                uint32
 }
 
-func consolePack(c consoleCoord) uintptr {
+func consolePack(c windows.Coord) uintptr {
 	return uintptr(uint32(uint16(c.X)) | uint32(uint16(c.Y))<<16)
 }
 func consoleANSI(w int) int { return ((w & 1) << 2) | (w & 2) | ((w & 4) >> 2) | (w & 8) }
 func platformConsoleScreen(h windows.Handle) (M, error) {
-	var info consoleBufferInfo
-	ok, _, e := consoleInfo.Call(uintptr(h), uintptr(unsafe.Pointer(&info)))
-	if ok == 0 {
-		return nil, e
+	var info windows.ConsoleScreenBufferInfo
+	if err := windows.GetConsoleScreenBufferInfo(h, &info); err != nil {
+		return nil, err
 	}
 	w := int(info.Window.Right - info.Window.Left + 1)
 	rows := int(info.Window.Bottom - info.Window.Top + 1)
@@ -193,64 +156,45 @@ func platformConsoleScreen(h windows.Handle) (M, error) {
 	}
 	buf := make([]consoleChar, w*rows)
 	region := info.Window
-	ok, _, e = consoleRead.Call(uintptr(h), uintptr(unsafe.Pointer(&buf[0])), consolePack(consoleCoord{int16(w), int16(rows)}), 0, uintptr(unsafe.Pointer(&region)))
+	ok, _, e := consoleRead.Call(uintptr(h), uintptr(unsafe.Pointer(&buf[0])), consolePack(windows.Coord{X: int16(w), Y: int16(rows)}), 0, uintptr(unsafe.Pointer(&region)))
 	if ok == 0 {
 		return nil, e
 	}
 	lines := make([]any, rows)
 	for y := 0; y < rows; y++ {
-		runs := []any{}
-		var chars []uint16
-		attr := -1
-		flush := func() {
-			if len(chars) == 0 {
-				return
-			}
-			text := windows.UTF16ToString(chars)
-			fg, bg := consoleANSI(attr&15), consoleANSI((attr>>4)&15)
-			if attr&15 == 7 {
-				fg = -1
-			}
-			if (attr>>4)&15 == 0 {
-				bg = -1
-			}
-			flags := 0
-			if attr&0x4000 != 0 {
-				flags |= 8
-			}
-			if attr&0x8000 != 0 {
-				flags |= 4
-			}
-			if fg == -1 && bg == -1 && flags == 0 {
-				runs = append(runs, []any{text})
-			} else {
-				runs = append(runs, []any{text, fg, bg, flags})
-			}
-			chars = nil
-		}
-		for x := 0; x < w; x++ {
-			c := buf[y*w+x]
-			if c.Attr&0x200 != 0 {
-				continue
-			}
-			a := int(c.Attr & 0xc0ff)
-			if a != attr {
-				flush()
-				attr = a
-			}
-			ch := c.Char
-			if ch == 0 {
-				ch = ' '
-			}
-			chars = append(chars, ch)
-		}
-		flush()
-		lines[y] = runs
+		lines[y] = platformConsoleLine(buf[y*w : (y+1)*w])
 	}
 	var title [512]uint16
 	consoleTitle.Call(uintptr(unsafe.Pointer(&title[0])), uintptr(len(title)))
-	return M{"type": "screen", "w": w, "h": rows, "cx": int(info.Cursor.X - info.Window.Left), "cy": int(info.Cursor.Y - info.Window.Top), "title": windows.UTF16ToString(title[:]), "lines": lines}, nil
+	return M{"type": "screen", "w": w, "h": rows, "cx": int(info.CursorPosition.X - info.Window.Left), "cy": int(info.CursorPosition.Y - info.Window.Top), "title": windows.UTF16ToString(title[:]), "lines": lines}, nil
 }
+
+func platformConsoleLine(row []consoleChar) []any {
+	return terminalLineRuns(len(row), func(x int) (uint16, int, bool) {
+		c := row[x]
+		if c.Char == 0 {
+			c.Char = ' '
+		}
+		return c.Char, int(c.Attr & 0xc0ff), c.Attr&0x200 == 0
+	}, func(chars []uint16, attr int) []any {
+		fg, bg := consoleANSI(attr&15), consoleANSI((attr>>4)&15)
+		if attr&15 == 7 {
+			fg = -1
+		}
+		if (attr>>4)&15 == 0 {
+			bg = -1
+		}
+		flags := 0
+		if attr&0x4000 != 0 {
+			flags |= 8
+		}
+		if attr&0x8000 != 0 {
+			flags |= 4
+		}
+		return terminalRun(windows.UTF16ToString(chars), fg, bg, flags)
+	})
+}
+
 func platformConsoleInput(h windows.Handle, text string) error {
 	seqs := map[string]uint16{"\x1b[A": 0x26, "\x1bOA": 0x26, "\x1b[B": 0x28, "\x1bOB": 0x28, "\x1b[C": 0x27, "\x1bOC": 0x27, "\x1b[D": 0x25, "\x1bOD": 0x25, "\x1b[H": 0x24, "\x1bOH": 0x24, "\x1b[F": 0x23, "\x1bOF": 0x23, "\x1b[5~": 0x21, "\x1b[6~": 0x22, "\x1b[3~": 0x2e}
 	var keys []consoleKey
@@ -273,11 +217,11 @@ func platformConsoleInput(h windows.Handle, text string) error {
 		if found {
 			continue
 		}
-		r := []rune(text)[0]
-		text = text[len(string(r)):]
+		r, width := utf8.DecodeRuneInString(text)
+		text = text[width:]
 		switch r {
 		case '\x03':
-			consoleCtrl.Call(0, 0)
+			_ = windows.GenerateConsoleCtrlEvent(windows.CTRL_C_EVENT, 0)
 		case '\r', '\n':
 			add(0xd, '\r', 0)
 		case '\t':

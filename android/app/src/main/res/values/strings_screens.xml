@@ -1,5 +1,5 @@
 <?xml version='1.0' encoding='utf-8'?>
-<resources>
+<resources xmlns:tools="http://schemas.android.com/tools">
     <string name="screen_app_update_item_001">"更新を確認できませんでした"</string>
     <string name="screen_app_update_item_002">"PC の更新ファイルが変わりました。もう一度更新を確認してください"</string>
     <string name="screen_app_update_item_003">"更新できませんでした"</string>
@@ -19,7 +19,7 @@
     <string name="screen_common_002">"%1$s分前"</string>
     <string name="screen_common_003">"%1$s時間前"</string>
     <string name="screen_common_004">"%1$s日前"</string>
-    <string name="screen_common_005">"確認待ち"</string>
+    <string name="screen_common_005" tools:serverMessage="label">"確認待ち"</string>
     <string name="screen_common_006">"作業中"</string>
     <string name="screen_common_007">"エラー"</string>
     <string name="screen_common_008">"待機中"</string>
@@ -32,7 +32,7 @@
     <string name="screen_model_picker_007">"限界まで考えます。時間と使用量がいちばん多い"</string>
     <string name="screen_model_picker_008">"%1$s のモデル"</string>
     <string name="screen_model_picker_009">"（既定）"</string>
-    <string name="screen_model_picker_010">"推論の強さ"</string>
+    <string name="screen_model_picker_010" tools:serverMessage="label">"推論の強さ"</string>
     <string name="screen_model_picker_011">"作業をワークフローに分けて、サブエージェントで並べて進めます。どの推論の強さでも使えます"</string>
     <string name="screen_model_picker_012">"推論の強さのいちばん上です。いちばん深く考え、時間と使用量も最も多くなります"</string>
     <string name="screen_model_picker_013">"PC の設定どおり"</string>
@@ -137,7 +137,7 @@
     <string name="screen_project_files_024">"名前を変更"</string>
     <string name="screen_project_files_025">"コピー"</string>
     <string name="screen_project_files_026">"移動"</string>
-    <string name="screen_project_files_027">"削除"</string>
+    <string name="screen_project_files_027" tools:serverMessage="both">"削除"</string>
     <string name="screen_project_files_028">"名前"</string>
     <string name="screen_project_files_029">"作成できませんでした"</string>
     <string name="screen_project_files_030">"作成中…"</string>
@@ -154,7 +154,7 @@
     <string name="screen_project_files_041">"名前を変更しました"</string>
     <string name="screen_project_files_042">"コピーしました"</string>
     <string name="screen_project_files_043">"移動しました"</string>
-    <string name="screen_project_files_044">"削除しました"</string>
+    <string name="screen_project_files_044" tools:serverMessage="both">"削除しました"</string>
     <string name="screen_project_files_045">"操作できませんでした"</string>
     <string name="screen_project_files_046">"実行中…"</string>
     <string name="screen_project_files_047">"このフォルダー内を検索"</string>
@@ -199,7 +199,7 @@
     <string name="screen_directory_picker_002">"閉じる"</string>
     <string name="screen_directory_picker_003">"パスを入力"</string>
     <string name="screen_directory_picker_004">"上のフォルダ"</string>
-    <string name="screen_directory_picker_005">"新規"</string>
+    <string name="screen_directory_picker_005" tools:serverMessage="both">"新規"</string>
     <string name="screen_directory_picker_006">"フォルダを開いてください"</string>
     <string name="screen_directory_picker_007">"このフォルダで作業する"</string>
     <string name="screen_directory_picker_008">"名前で絞り込む"</string>
@@ -222,10 +222,6 @@
     <string name="screen_new_session_sheet_007">"お気に入りから外す"</string>
     <string name="screen_new_session_sheet_008">"お気に入りにする"</string>
     <string name="screen_new_session_sheet_009">"最近のフォルダをすべて見る（%1$s）"</string>
-    <string name="screen_new_session_sheet_010">"権限"</string>
-    <string name="screen_new_session_sheet_011">"Fast mode ON"</string>
-    <string name="screen_new_session_sheet_012">"モデル: %1$s"</string>
-    <string name="screen_new_session_sheet_013">"最初の依頼（あとからでも可）"</string>
     <string name="screen_new_session_sheet_014">"%1$s で始める"</string>
     <string name="screen_sessions_001">"失敗しました"</string>
     <string name="screen_sessions_002">"「%1$s」をアーカイブしました"</string>
@@ -289,7 +285,7 @@
     <string name="screen_agent_manage_001">"失敗しました"</string>
     <string name="screen_agent_manage_002">"設定"</string>
     <string name="screen_agent_manage_003">"スキル"</string>
-    <string name="screen_agent_manage_004">"プラグイン"</string>
+    <string name="screen_agent_manage_004" tools:serverMessage="label">"プラグイン"</string>
     <string name="screen_agent_manage_005">"%1$s の管理"</string>
     <string name="screen_agent_manage_008">"やめる"</string>
     <string name="screen_agent_manage_009">"変更は、新しく始めるセッションから反映されます"</string>
@@ -325,7 +321,7 @@
     <string name="screen_agent_manage_046">"入れる"</string>
     <string name="screen_agent_manage_047">"入っているプラグイン（%1$s）"</string>
     <string name="screen_agent_manage_048">"まだありません"</string>
-    <string name="screen_agent_manage_049">"無効"</string>
+    <string name="screen_agent_manage_049" tools:serverMessage="label">"無効"</string>
     <string name="screen_agent_manage_050">"「%1$s」をアンインストールしますか？"</string>
     <string name="screen_agent_manage_051">"プラグインと、その中のスキルや MCP サーバーが使えなくなります。"</string>
     <string name="screen_agent_manage_052">"アンインストール"</string>
@@ -399,7 +395,7 @@
     <string name="screen_manage_015">"Claude Code の設定から、この MCP サーバーを消します。"</string>
     <string name="screen_manage_016">"削除する"</string>
     <string name="screen_manage_017">"「%1$s」を削除しました"</string>
-    <string name="screen_manage_018">"追加しました"</string>
+    <string name="screen_manage_018" tools:serverMessage="both">"追加しました"</string>
     <string name="screen_manage_019">"ヘッダーや環境変数の値は、先頭 4 文字だけ出しています"</string>
     <string name="screen_manage_020">"claude.ai のコネクタは、claude.ai の設定から管理します"</string>
     <string name="screen_manage_021">"すべてのフォルダで使える設定（user）に追加します"</string>
@@ -419,14 +415,14 @@
     <string name="screen_manage_035">"入っています"</string>
     <string name="screen_manage_036">"入れる"</string>
     <string name="screen_manage_037">"入っているプラグイン（%1$s）"</string>
-    <string name="screen_manage_038">"有効にしました"</string>
-    <string name="screen_manage_039">"無効にしました"</string>
+    <string name="screen_manage_038" tools:serverMessage="both">"有効にしました"</string>
+    <string name="screen_manage_039" tools:serverMessage="label">"無効にしました"</string>
     <string name="screen_manage_040">"更新しました（Claude Code を開き直すと反映されます）"</string>
     <string name="screen_manage_041">"更新"</string>
     <string name="screen_manage_042">"「%1$s」をアンインストールしますか？"</string>
     <string name="screen_manage_043">"プラグインと、その中のスキル・コマンド・MCP サーバーが使えなくなります。"</string>
     <string name="screen_manage_044">"アンインストール"</string>
-    <string name="screen_manage_045">"アンインストールしました"</string>
+    <string name="screen_manage_045" tools:serverMessage="both">"アンインストールしました"</string>
     <string name="screen_manage_046">"インストールの時にコマンドを実行します"</string>
     <string name="screen_manage_047">"「%1$s」は、マーケットプレイスが指定した次のコマンドを PC で実行してインストールします。信頼できる場合だけ許可してください。"</string>
     <string name="screen_manage_048">"実行を許可して入れる"</string>
@@ -476,7 +472,7 @@
     <string name="screen_net_log_025">"ファイル"</string>
     <string name="screen_net_log_026">"フォルダ"</string>
     <string name="screen_net_log_027">"接続中"</string>
-    <string name="screen_net_log_028">"接続"</string>
+    <string name="screen_net_log_028" tools:serverMessage="both">"接続"</string>
     <string name="screen_net_log_029">"接続失敗"</string>
     <string name="screen_net_log_030">"切断"</string>
     <string name="screen_net_log_031">"会話の状態の更新"</string>
@@ -545,7 +541,7 @@
     <string name="screen_settings_001">"設定"</string>
     <string name="screen_settings_002">"戻る"</string>
     <string name="screen_settings_003">"接続"</string>
-    <string name="screen_settings_004">"未設定"</string>
+    <string name="screen_settings_004" tools:serverMessage="label">"未設定"</string>
     <string name="screen_settings_005">"接続先を変える"</string>
     <string name="screen_settings_006">"再接続"</string>
     <string name="screen_settings_007">"アプリと PC のやりとり"</string>

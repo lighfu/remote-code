@@ -12,7 +12,7 @@ import (
 func (s *desktopRegionState) restoreCursorBackground() {
 	r := s.cursorArea
 	if !r.Empty() {
-		copyDesktopRect(s.pixels, s.size.X*4, r.Min, s.cursorBackground, r.Dx()*4, image.Rectangle{Max: r.Size()})
+		copyDesktopRect(s.pixels, s.size.X*4, r.Min, s.cursorBackground, r.Dx()*4, image.Rectangle{Max: r.Size()}, r.Dy())
 	}
 }
 
@@ -20,10 +20,9 @@ func (s *desktopRegionState) markCursorArea(r image.Rectangle) {
 	if r.Empty() {
 		return
 	}
-	cols := (s.size.X + desktopTile - 1) / desktopTile
 	for y := r.Min.Y / desktopTile; y <= (r.Max.Y-1)/desktopTile; y++ {
 		for x := r.Min.X / desktopTile; x <= (r.Max.X-1)/desktopTile; x++ {
-			s.dirty[y*cols+x] = true
+			s.dirty[y*s.tiles.X+x] = true
 		}
 	}
 }
@@ -33,16 +32,13 @@ func (s *desktopRegionState) markCursorArea(r image.Rectangle) {
 // against the full-color pixels underneath. Fall back to the regular
 // compositor if this small surface cannot reproduce the cursor.
 func (s *desktopRegionState) drawCursorPatch(target image.Rectangle, cursor desktopCursorInfo) bool {
-	var bounds image.Rectangle
-	if cursor.handle != 0 {
-		var ok bool
-		bounds, ok = desktopCursorBounds(target, s.size, cursor)
-		if !ok {
-			return false
-		}
+	bounds, ok := desktopCursorBounds(target, s.size, cursor)
+	if !ok {
+		return false
 	}
 	area := bounds.Intersect(image.Rectangle{Max: s.size})
-	if area != s.cursorArea {
+	moved := area != s.cursorArea
+	if moved {
 		s.markCursorArea(s.cursorArea)
 	}
 	if area.Empty() {
@@ -54,7 +50,7 @@ func (s *desktopRegionState) drawCursorPatch(target image.Rectangle, cursor desk
 	}
 	err := withDesktopDIB(area.Size(), func(mem, _ uintptr, dib []byte) error {
 		stride := area.Dx() * 4
-		copyDesktopRect(dib, stride, image.Point{}, s.pixels, s.size.X*4, area)
+		copyDesktopRect(dib, stride, image.Point{}, s.pixels, s.size.X*4, area, area.Dy())
 		s.cursorBackground = append(s.cursorBackground[:0], dib...)
 		if !drawDesktopCursor(mem, cursor.handle, bounds.Sub(area.Min)) {
 			return errors.New("Windows could not draw the desktop cursor")
@@ -62,16 +58,15 @@ func (s *desktopRegionState) drawCursorPatch(target image.Rectangle, cursor desk
 		if ok, _, _ := desktopFlush.Call(); ok == 0 {
 			return errors.New("Windows could not finish drawing the cursor")
 		}
-		if area != s.cursorArea || !bytes.Equal(dib, s.cursorPixels) {
+		if moved || !bytes.Equal(dib, s.cursorPixels) {
 			s.markCursorArea(area)
 			s.cursorPixels = append(s.cursorPixels[:0], dib...)
 		}
-		copyDesktopRect(s.pixels, s.size.X*4, area.Min, dib, stride, image.Rectangle{Max: area.Size()})
+		copyDesktopRect(s.pixels, s.size.X*4, area.Min, dib, stride, image.Rectangle{Max: area.Size()}, area.Dy())
 		return nil
 	})
-	if err != nil {
-		return false
+	if err == nil {
+		s.cursorArea = area
 	}
-	s.cursorArea = area
-	return true
+	return err == nil
 }

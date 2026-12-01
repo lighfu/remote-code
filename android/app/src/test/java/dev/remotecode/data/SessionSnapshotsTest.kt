@@ -67,7 +67,7 @@ class SessionSnapshotsTest {
         val running = idle.copy(status = "running")
 
         val disconnected = snapshots.beginRead()
-        snapshots.reconnected()
+        snapshots.reset()
         snapshots.applyRead(disconnected, idle)
         assertTrue(snapshots.values.value.isEmpty())
 
@@ -77,7 +77,7 @@ class SessionSnapshotsTest {
         assertEquals(running, snapshots.values.value.single())
 
         val beforeClear = snapshots.beginRead()
-        snapshots.clear()
+        snapshots.reset(dropValues = true)
         snapshots.applyRead(beforeClear, listOf(idle))
         assertTrue(snapshots.values.value.isEmpty())
     }

@@ -53,7 +53,7 @@ class BtwSnapshotsTest {
         val calls = AtomicInteger()
         val old = async { cache.load("chat", server, { true }) { calls.incrementAndGet(); started.complete(Unit); release.await(); listOf(pending()) } }
         started.await()
-        cache.reconnected()
+        cache.reset()
         cache.load("chat", server, { true }) { calls.incrementAndGet(); listOf(answered()) }
         release.complete(Unit); old.await()
         assertEquals(2, calls.get())
@@ -113,7 +113,7 @@ class BtwSnapshotsTest {
             val release = CompletableDeferred<Unit>()
             val request = async { cache.load("chat", server, { true }) { started.complete(Unit); release.await(); listOf(answered()) } }
             started.await()
-            if (deleted) cache.forget("chat") else cache.clear()
+            if (deleted) cache.forget("chat") else cache.reset(dropValues = true)
             release.complete(Unit); request.await()
             assertFalse(cache.values.value.containsKey("chat"))
             if (deleted) {

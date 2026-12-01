@@ -37,7 +37,7 @@ internal fun resolveProjectMarkdownLink(path: String, link: String): String? {
     }
     val drive = Regex("^[A-Za-z]:").find(combined)?.value
     val unc = combined.startsWith("//")
-    val absolute = combined.startsWith('/') || drive != null
+    if (drive == null && !combined.startsWith('/')) return null
     val body = if (drive != null) combined.substring(2) else combined
     val parts = mutableListOf<String>()
     for (part in body.split('/')) when (part) {
@@ -45,16 +45,11 @@ internal fun resolveProjectMarkdownLink(path: String, link: String): String? {
         ".." -> if (parts.isNotEmpty()) parts.removeAt(parts.lastIndex)
         else -> parts.add(part)
     }
-    if (!absolute) return null
     return runCatching {
-        when {
-            unc -> {
-                val authority = parts.firstOrNull() ?: return null
-                URI("file", authority, "/" + parts.drop(1).joinToString("/"), null, fragment).toASCIIString()
-            }
-            drive != null -> URI("file", "", "/$drive/" + parts.joinToString("/"), null, fragment).toASCIIString()
-            else -> URI("file", "", "/" + parts.joinToString("/"), null, fragment).toASCIIString()
-        }
+        val authority = if (unc) parts.firstOrNull() ?: return null else ""
+        val target = (if (unc) parts.drop(1) else parts).joinToString("/")
+        val prefix = if (drive != null) "/$drive/" else "/"
+        URI("file", authority, prefix + target, null, fragment).toASCIIString()
     }.getOrNull()
 }
 

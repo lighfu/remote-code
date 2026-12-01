@@ -5,18 +5,7 @@ import dev.remotecode.R
 import dev.remotecode.i18n.appString
 import androidx.compose.ui.res.stringResource
 
-import android.annotation.SuppressLint
-import android.content.ClipData
-import android.content.ClipboardManager
-import android.content.Context
-import android.os.Handler
-import android.os.Looper
-import android.webkit.JavascriptInterface
-import android.webkit.WebView
-import android.webkit.WebViewClient
-import android.widget.Toast
 import androidx.compose.foundation.background
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -25,49 +14,29 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.ArrowBack
-import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.Keyboard
-import androidx.compose.material.icons.rounded.KeyboardHide
-import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Terminal
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.AssistChip
+import dev.remotecode.ui.common.ConfirmationDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
-import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -80,30 +49,17 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.toArgb
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.viewinterop.AndroidView
 import dev.remotecode.RemoteCodeApp
 import dev.remotecode.data.TerminalInfo
-import dev.remotecode.data.connectionIdentity
-import dev.remotecode.ui.common.hapticArea
+import dev.remotecode.ui.common.BackScaffold
+import dev.remotecode.ui.common.runUiRequest
+import dev.remotecode.ui.common.launchSnackbarRequest
 import dev.remotecode.ui.common.rememberHaptics
-import kotlinx.coroutines.delay
+import dev.remotecode.ui.common.pollWhileActive
 import kotlinx.coroutines.launch
-import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
-import kotlinx.serialization.json.put
-import okhttp3.Response
-import okhttp3.WebSocket
-import okhttp3.WebSocketListener
 
 
 
@@ -125,7 +81,7 @@ fun TerminalsScreen(cwd: String, onBack: () -> Unit, onOpen: (String) -> Unit) {
     val repo = RemoteCodeApp.instance.repository
     val api = repo.api
     val identity by repo.activeServerIdentity.collectAsState()
-    val target = api.server?.takeIf { it.connectionIdentity() == identity }
+    val target = repo.serverAt(identity)
     val scope = rememberCoroutineScope()
     val haptics = rememberHaptics()
     val snackbar = remember { SnackbarHostState() }
@@ -138,48 +94,34 @@ fun TerminalsScreen(cwd: String, onBack: () -> Unit, onOpen: (String) -> Unit) {
 
     LaunchedEffect(identity, tick) {
         if (target == null) return@LaunchedEffect
-        while (true) {
-            try {
+        pollWhileActive({ 3_000 }) {
+            runUiRequest(onError = { error = it.message }) {
                 val rows = api.terminals()
                 stopping = stopping.intersect(rows.map { it.id }.toSet())
                 list = rows
                 error = null
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                error = e.message
             }
-            delay(3000)
         }
     }
 
     fun create() {
         if (creating) return
         creating = true
-        scope.launch {
-            runCatching { api.terminalCreate(cwd.ifBlank { "~" }) }
-                .onSuccess { haptics.confirm(); onOpen(it.id) }
-                .onFailure { haptics.reject(); snackbar.showSnackbar(it.message ?: appString(R.string.screen_terminals_005)) }
-            creating = false
-        }
+        scope.launchSnackbarRequest(
+            snackbar, R.string.screen_terminals_005, onReject = haptics::reject,
+            onHandled = { creating = false }, onSuccess = {
+                haptics.confirm()
+                onOpen(it.id)
+            },
+        ) { api.terminalCreate(cwd.ifBlank { "~" }) }
     }
 
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = {
-                    Column {
-                        Text(stringResource(R.string.screen_terminals_006))
-                        if (cwd.isNotBlank()) Text(cwd, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.StartEllipsis)
-                    }
-                },
-                navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, stringResource(R.string.screen_terminals_007)) } },
-            )
-        },
+    BackScaffold(
+        onBack, R.string.screen_terminals_007, snackbar = snackbar,
+        title = { TerminalTitle(stringResource(R.string.screen_terminals_006), cwd.takeIf(String::isNotBlank)) },
         floatingActionButton = {
             ExtendedFloatingActionButton(onClick = ::create, icon = { Icon(Icons.Rounded.Add, null) }, text = { Text(if (creating) appString(R.string.screen_terminals_008) else appString(R.string.screen_terminals_009)) })
         },
-        snackbarHost = { SnackbarHost(snackbar) },
     ) { pad ->
         LazyColumn(
             Modifier.padding(pad).fillMaxSize(),
@@ -197,62 +139,49 @@ fun TerminalsScreen(cwd: String, onBack: () -> Unit, onOpen: (String) -> Unit) {
                     }
                 }
             }
-            val others = l.orEmpty().filter { it.kind == "external" }
-            val own = l.orEmpty().filter { it.kind != "external" }
-            if (others.isNotEmpty()) {
-                item { SectionTitle(appString(R.string.screen_terminals_014)) }
-                items(others, key = { it.id }) { t ->
-                    TermCard(t, onOpen = { haptics.tick(); onOpen(t.id) }, closeEnabled = !t.self && t.id !in stopping, onClose = { closing = t })
+            val (external, own) = l.orEmpty().partition { it.isExternal }
+            for ((title, terminals) in listOf(R.string.screen_terminals_014 to external, R.string.screen_terminals_015 to own)) {
+                if (terminals.isEmpty()) continue
+                item {
+                    Text(appString(title), style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.padding(start = 4.dp, top = 8.dp))
                 }
-            }
-            if (own.isNotEmpty()) {
-                item { SectionTitle(appString(R.string.screen_terminals_015)) }
-                items(own, key = { it.id }) { t ->
-                    TermCard(t, onOpen = { haptics.tick(); onOpen(t.id) }, closeEnabled = t.id !in stopping, onClose = { closing = t })
+                items(terminals, key = { it.id }) { terminal ->
+                    val closeEnabled = terminal.id !in stopping && (!terminal.isExternal || !terminal.self)
+                    TermCard(terminal, onOpen = { haptics.tick(); onOpen(terminal.id) }, closeEnabled = closeEnabled,
+                        onClose = { closing = terminal })
                 }
             }
         }
     }
 
     closing?.let { t ->
-        AlertDialog(
-            modifier = hapticArea(),
-            onDismissRequest = { closing = null },
-            title = { Text(stringResource(R.string.screen_terminals_016, t.title), maxLines = 3, overflow = TextOverflow.Ellipsis) },
-            text = { Text(if (t.kind == "external") appString(R.string.screen_terminal_031) else if (t.alive) appString(R.string.screen_terminals_017) else appString(R.string.screen_terminals_018)) },
-            confirmButton = {
-                Button(onClick = {
-                    closing = null
-                    if (target == null || t.id in stopping) return@Button
-                    stopping = stopping + t.id
-                    scope.launch {
-                        try {
-                            if (t.kind == "external") api.terminalKill(t.id, expectedServer = target)
-                            else api.terminalRemove(t.id, expectedServer = target)
-                            tick++
-                        } catch (e: kotlinx.coroutines.CancellationException) {
-                            throw e
-                        } catch (e: Exception) {
-                            stopping = stopping - t.id
-                            snackbar.showSnackbar(e.message ?: appString(R.string.screen_terminals_019))
-                        }
+        ConfirmationDialog(
+            stringResource(R.string.screen_terminals_016, t.title),
+            stringResource(R.string.screen_terminals_020), stringResource(R.string.screen_terminals_021),
+            onDismiss = { closing = null }, titleContent = { Text(it, maxLines = 3, overflow = TextOverflow.Ellipsis) },
+            onConfirm = confirm@{
+                closing = null
+                if (target == null || t.id in stopping) return@confirm
+                stopping = stopping + t.id
+                scope.launch {
+                    runUiRequest<Unit>(onError = {
+                        stopping -= t.id
+                        snackbar.showSnackbar(it.message ?: appString(R.string.screen_terminals_019))
+                    }) {
+                        if (t.isExternal) api.terminalKill(t.id, expectedServer = target)
+                        else api.terminalRemove(t.id, expectedServer = target)
+                        tick++
                     }
-                }) { Text(stringResource(R.string.screen_terminals_020)) }
+                }
             },
-            dismissButton = { TextButton(onClick = { closing = null }) { Text(stringResource(R.string.screen_terminals_021)) } },
-        )
+        ) { Text(if (t.isExternal) appString(R.string.screen_terminal_031) else if (t.alive) appString(R.string.screen_terminals_017) else appString(R.string.screen_terminals_018)) }
     }
-}
-
-
-@Composable
-private fun SectionTitle(text: String) {
-    Text(text, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary, modifier = Modifier.padding(start = 4.dp, top = 8.dp))
 }
 
 @Composable
 private fun TermCard(t: TerminalInfo, onOpen: () -> Unit, closeEnabled: Boolean, onClose: () -> Unit) {
-    val external = t.kind == "external"
+    val external = t.isExternal
     val title = t.running.ifBlank { t.title }
     var expanded by rememberSaveable(t.id) { mutableStateOf(false) }
     var truncated by remember(title) { mutableStateOf(false) }

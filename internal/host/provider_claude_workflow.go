@@ -1,11 +1,10 @@
 package host
 
 import (
+	"cmp"
 	"encoding/json"
-	"reflect"
 	"slices"
 	"strings"
-	"time"
 )
 
 func isClaudeTaskEvent(subtype string) bool {
@@ -40,55 +39,58 @@ func claudeTaskFinished(status string) bool {
 	return status == "done" || status == "error" || status == "cancelled" || status == "declined"
 }
 
+func claudeAgentActive(status string) bool {
+	switch status {
+	case "running", "starting", "pending", "waiting", "queued", "paused", "awaiting_input", "awaiting_approval":
+		return true
+	}
+	return false
+}
+
 func claudeTaskTimestamp(value any) int64 {
-	switch stamp := value.(type) {
-	case string:
-		if at, err := time.Parse(time.RFC3339Nano, stamp); err == nil {
-			return at.UnixMilli()
-		}
-	case int64, int, float64, json.Number:
-		at := N(M{"at": stamp}, "at")
-		if at > 0 && at < 1e12 {
-			at *= 1000
-		}
+	switch value.(type) {
+	case int64, int, json.Number:
+		value = N(M{"at": value}, "at")
+	}
+	if at, ok := value.(float64); ok && at < 0 {
 		return int64(at)
 	}
-	return 0
+	at, _ := parseProviderTimestamp(value)
+	return at
 }
 
 func (s *Store) claudeTaskMessage(sid string, msg M) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	rec := s.records[sid]
-	if rec == nil || s.closed {
-		return
-	}
-	subtype := S(msg, "subtype")
-	if subtype == "background_tasks_changed" {
-		switch msg["tasks"].(type) {
-		case []M, []any:
-		default:
+	s.editRecord(sid, func(rec *Record) {
+		if s.closed {
 			return
 		}
-		active := map[string]bool{}
-		for _, task := range providerRows(msg["tasks"]) {
-			if !B(task, "ambient") {
-				active[S(task, "task_id")] = true
+		subtype := S(msg, "subtype")
+		if subtype == "background_tasks_changed" {
+			switch msg["tasks"].(type) {
+			case []M, []any:
+			default:
+				return
 			}
-			s.updateClaudeTaskLocked(rec, task, "task_snapshot")
-		}
-		for _, entry := range rec.Entries {
-			if B(entry, "claudeTaskInSnapshot") && !active[S(entry, "claudeTaskId")] {
-				patch := M{"claudeTaskInSnapshot": false}
-				if !claudeTaskFinished(S(entry, "status")) {
-					patch["status"] = "unknown"
+			active := map[string]bool{}
+			for _, task := range providerRows(msg["tasks"]) {
+				if !B(task, "ambient") {
+					active[S(task, "task_id")] = true
 				}
-				s.patchEntryLocked(sid, S(entry, "id"), patch, "")
+				s.updateClaudeTaskLocked(rec, task, "task_snapshot")
 			}
+			for _, entry := range rec.Entries {
+				if B(entry, "claudeTaskInSnapshot") && !active[S(entry, "claudeTaskId")] {
+					patch := M{"claudeTaskInSnapshot": false}
+					if !claudeTaskFinished(S(entry, "status")) {
+						patch["status"] = "unknown"
+					}
+					s.patchEntryLocked(sid, rec, S(entry, "id"), patch, "")
+				}
+			}
+			return
 		}
-		return
-	}
-	s.updateClaudeTaskLocked(rec, msg, subtype)
+		s.updateClaudeTaskLocked(rec, msg, subtype)
+	})
 }
 
 func (s *Store) updateClaudeTaskLocked(rec *Record, event M, subtype string) {
@@ -112,10 +114,7 @@ func (s *Store) updateClaudeTaskLocked(rec *Record, event M, subtype string) {
 			toolEntry = entry
 		}
 	}
-	tool := S(taskEntry, "tool")
-	if tool == "" {
-		tool = S(toolEntry, "tool")
-	}
+	tool := cmp.Or(S(taskEntry, "tool"), S(toolEntry, "tool"))
 	switch S(event, "task_type") {
 	case "local_workflow":
 		tool = "Workflow"
@@ -138,10 +137,7 @@ func (s *Store) updateClaudeTaskLocked(rec *Record, event M, subtype string) {
 	}
 	parent := S(event, "parent_tool_use_id")
 	if parent == "" && parentTaskID != "" && parentTaskID != taskID {
-		parent = S(parentEntry, "id")
-		if parent == "" {
-			parent = "agent:" + parentTaskID
-		}
+		parent = cmp.Or(S(parentEntry, "id"), "agent:"+parentTaskID)
 	}
 	// Earlier versions rendered every task as Agent, including Workflow runs.
 	legacyWorkflow := tool == "Workflow" && S(toolEntry, "tool") == "Agent" && S(toolEntry, "claudeTaskId") == ""
@@ -156,13 +152,7 @@ func (s *Store) updateClaudeTaskLocked(rec *Record, event M, subtype string) {
 	if toolID == "" && taskID == "" {
 		return
 	}
-	entryID := S(taskEntry, "id")
-	if entryID == "" {
-		entryID = toolID
-		if entryID == "" {
-			entryID = fallbackID
-		}
-	}
+	entryID := cmp.Or(S(taskEntry, "id"), toolID, fallbackID)
 	currentRun := S(taskEntry, "claudeTaskRunId")
 	run := S(event, "run_id")
 	if run != "" && currentRun != "" && run < currentRun {
@@ -192,17 +182,18 @@ func (s *Store) updateClaudeTaskLocked(rec *Record, event M, subtype string) {
 	statusAt := claudeTaskTimestamp(event["timestamp"])
 	previousStatusAt := int64(N(taskEntry, "claudeTaskStatusAt"))
 	resumed := subtype == "task_resumed"
+	finished, wasFinished := claudeTaskFinished(status), claudeTaskFinished(S(taskEntry, "status"))
 	statusEvent := resumed || subtype == "task_started" || subtype == "task_updated" || subtype == "task_notification"
-	if statusEvent && statusAt != 0 && (statusAt < previousStatusAt || statusAt == previousStatusAt && resumed && claudeTaskFinished(S(taskEntry, "status"))) {
+	if statusEvent && statusAt != 0 && (statusAt < previousStatusAt || statusAt == previousStatusAt && resumed && wasFinished) {
 		return
 	}
 	newRun := run > currentRun && (currentRun != "" || subtype == "task_snapshot")
-	if status != "" && (claudeTaskFinished(status) || !claudeTaskFinished(S(taskEntry, "status")) || newRun || resumed) {
+	if status != "" && (finished || !wasFinished || newRun || resumed) {
 		patch["status"] = status
 		if statusEvent && statusAt != 0 {
 			patch["claudeTaskStatusAt"] = statusAt
 		}
-		if resumed || claudeTaskFinished(status) || newRun {
+		if resumed || finished || newRun {
 			patch["claudeTaskResumed"] = resumed
 		}
 		if resumed && statusAt > previousStatusAt {
@@ -211,7 +202,7 @@ func (s *Store) updateClaudeTaskLocked(rec *Record, event M, subtype string) {
 	}
 	if subtype == "task_snapshot" {
 		patch["claudeTaskInSnapshot"] = true
-	} else if claudeTaskFinished(status) && B(taskEntry, "claudeTaskInSnapshot") {
+	} else if finished && B(taskEntry, "claudeTaskInSnapshot") {
 		patch["claudeTaskInSnapshot"] = false
 	}
 	if tool == "Workflow" && taskID != "" && subtype != "task_notification" {
@@ -222,12 +213,9 @@ func (s *Store) updateClaudeTaskLocked(rec *Record, event M, subtype string) {
 	} else if taskEntry == nil {
 		patch["title"] = tool
 	}
-	if !claudeTaskFinished(S(taskEntry, "status")) || claudeTaskFinished(status) || newRun {
-		if progress := S(event, "summary"); progress != "" || newRun {
+	if !wasFinished || finished || newRun {
+		if progress := cmp.Or(S(fields, "error"), S(event, "summary")); progress != "" || newRun {
 			patch["progress"] = progress
-		}
-		if failure := S(fields, "error"); failure != "" {
-			patch["progress"] = failure
 		}
 		if progress, exists := patch["progress"]; exists && progress != taskEntry["progress"] {
 			if progress != "" {
@@ -263,20 +251,16 @@ func (s *Store) updateClaudeTaskLocked(rec *Record, event M, subtype string) {
 	if taskEntry == nil {
 		s.addEntryLocked(sid, patch, false, false)
 	} else {
-		for key, value := range patch {
-			if reflect.DeepEqual(taskEntry[key], snapshotValue(value)) {
-				delete(patch, key)
-			}
-		}
+		pruneUnchangedSnapshotFields(taskEntry, patch)
 		if len(patch) > 0 {
-			s.patchEntryLocked(sid, entryID, patch, "")
+			s.patchEntryLocked(sid, rec, entryID, patch, "")
 		}
 	}
 	if taskID != "" && entryID != fallbackID {
 		for _, child := range rec.Entries {
 			childID := S(child, "id")
 			if childID != entryID && S(child, "claudeParentTaskId") == taskID && S(child, "parent") == fallbackID {
-				s.patchEntryLocked(sid, childID, M{"parent": entryID}, "")
+				s.patchEntryLocked(sid, rec, childID, M{"parent": entryID}, "")
 			}
 		}
 	}
@@ -286,17 +270,11 @@ func (s *Store) claudeTaskResumeResult(sid string, msg, block M) {
 	if B(block, "is_error") {
 		return
 	}
-	output := providerMap(msg["tool_use_result"])
-	if len(output) == 0 {
-		output = providerMap(msg["toolUseResult"])
-	}
+	output := firstProviderMap(msg["tool_use_result"], msg["toolUseResult"])
 	if !B(output, "success") {
 		return
 	}
-	id := S(output, "resumedAgentId")
-	if id == "" {
-		id = S(output, "revivedAgentId")
-	}
+	id := cmp.Or(S(output, "resumedAgentId"), S(output, "revivedAgentId"))
 	if !claudeWorkflowAgentID.MatchString(id) {
 		return
 	}
@@ -314,10 +292,7 @@ func (s *Store) claudeTaskLaunchResult(sid, toolID string, msg, block M) bool {
 	if toolID == "" || B(block, "is_error") {
 		return false
 	}
-	output := providerMap(msg["tool_use_result"])
-	if len(output) == 0 {
-		output = providerMap(msg["toolUseResult"])
-	}
+	output := firstProviderMap(msg["tool_use_result"], msg["toolUseResult"])
 	if len(output) == 0 {
 		text := strings.TrimSpace(providerText(block["content"]))
 		if len(text) > 64*1024 || !strings.HasPrefix(text, "{") || json.Unmarshal([]byte(text), &output) != nil {
@@ -327,53 +302,52 @@ func (s *Store) claudeTaskLaunchResult(sid, toolID string, msg, block M) bool {
 	if status := S(output, "status"); status != "async_launched" && status != "remote_launched" {
 		return false
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	rec := s.records[sid]
-	if rec == nil || s.closed {
-		return false
-	}
-	for _, entry := range rec.Entries {
-		if S(entry, "id") != toolID || !claudeWorkflowTool(S(entry, "tool")) {
-			continue
+	return editStoredRecord(s, sid, false, func(rec *Record) bool {
+		if s.closed {
+			return false
 		}
-		patch := M{"output": providerText(block["content"])}
-		taskID := S(output, "taskId")
-		tool := S(entry, "tool")
-		if S(output, "taskType") == "local_workflow" || S(output, "workflowName") != "" {
-			tool = "Workflow"
-			patch["tool"] = tool
-		}
-		if tool == "Workflow" {
-			if runID := S(output, "runId"); runID != "" {
-				patch["claudeWorkflowRunId"] = runID
+		for _, entry := range rec.Entries {
+			if S(entry, "id") != toolID || !claudeWorkflowTool(S(entry, "tool")) {
+				continue
 			}
-			if name := S(output, "workflowName"); name != "" {
-				patch["title"] = name
+			patch := M{"output": providerText(block["content"])}
+			taskID := S(output, "taskId")
+			tool := S(entry, "tool")
+			if S(output, "taskType") == "local_workflow" || S(output, "workflowName") != "" {
+				tool = "Workflow"
+				patch["tool"] = tool
 			}
-		} else if taskID == "" {
-			taskID = S(output, "agentId")
-		}
-		if taskID != "" {
-			patch["claudeTaskId"] = taskID
-		}
-		if failure := S(output, "error"); failure != "" {
-			patch["status"], patch["progress"] = "error", failure
-		} else {
-			patch["claudeTaskLaunched"] = true
-			if taskID != "" {
-				taskType := "local_agent"
-				if tool == "Workflow" {
-					taskType = "local_workflow"
+			if tool == "Workflow" {
+				if runID := S(output, "runId"); runID != "" {
+					patch["claudeWorkflowRunId"] = runID
 				}
-				s.updateClaudeTaskLocked(rec, M{"task_id": taskID, "tool_use_id": toolID, "task_type": taskType}, "task_launch")
+				if name := S(output, "workflowName"); name != "" {
+					patch["title"] = name
+				}
+			} else if taskID == "" {
+				taskID = S(output, "agentId")
 			}
-			if !claudeTaskFinished(S(entry, "status")) {
-				patch["status"] = "running"
+			if taskID != "" {
+				patch["claudeTaskId"] = taskID
 			}
+			if failure := S(output, "error"); failure != "" {
+				patch["status"], patch["progress"] = "error", failure
+			} else {
+				patch["claudeTaskLaunched"] = true
+				if taskID != "" {
+					taskType := "local_agent"
+					if tool == "Workflow" {
+						taskType = "local_workflow"
+					}
+					s.updateClaudeTaskLocked(rec, M{"task_id": taskID, "tool_use_id": toolID, "task_type": taskType}, "task_launch")
+				}
+				if !claudeTaskFinished(S(entry, "status")) {
+					patch["status"] = "running"
+				}
+			}
+			s.patchEntryLocked(sid, rec, toolID, patch, "")
+			return true
 		}
-		s.patchEntryLocked(sid, toolID, patch, "")
-		return true
-	}
-	return false
+		return false
+	})
 }

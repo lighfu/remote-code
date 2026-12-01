@@ -33,42 +33,13 @@ private val modeDescriptions = mapOf(
     "安全と判断できるもの以外はすべて確認します" to R.string.core_mode_description_untrusted,
 )
 
-fun localizedModeLabel(mode: ModeInfo, strings: AppStringResolver = applicationStrings): String =
-    if (mode.id in knownModes) serverMessageCandidates(mode.label).firstNotNullOfOrNull { modeLabels[it]?.let { id -> strings.text(id) } } ?: mode.label else mode.label
+private fun ModeInfo.localized(value: String, resources: Map<String, Int>, strings: AppStringResolver): String =
+    if (id in knownModes) strings.findServerLabel(value, resources::get) ?: value else value
+
+fun localizedModeLabel(mode: ModeInfo, strings: AppStringResolver = applicationStrings): String = mode.localized(mode.label, modeLabels, strings)
 
 fun localizedModeDescription(mode: ModeInfo, strings: AppStringResolver = applicationStrings): String =
-    if (mode.id in knownModes) serverMessageCandidates(mode.description).firstNotNullOfOrNull { modeDescriptions[it]?.let { id -> strings.text(id) } } ?: mode.description else mode.description
-
-private val usageScopes = mapOf(
-    "全モデル" to R.string.core_usage_all_models,
-    "モデル別" to R.string.core_usage_by_model,
-    "利用枠" to R.string.core_usage_limit,
-    "OAuth アプリ" to R.string.core_usage_oauth_apps,
-    "All models" to R.string.core_usage_all_models,
-    "By model" to R.string.core_usage_by_model,
-    "Usage quota" to R.string.core_usage_limit,
-    "OAuth apps" to R.string.core_usage_oauth_apps,
-)
-private val scopedUsage = Regex("^(.+?)[（(](.+)[）)]$")
-private val hours = Regex("^([0-9]+)(?:時間|h| hours?)$", RegexOption.IGNORE_CASE)
-private val days = Regex("^([0-9]+)(?:日|d| days?)$", RegexOption.IGNORE_CASE)
-
-private fun usagePeriod(label: String, strings: AppStringResolver): String? = when (label.trim()) {
-    "今週", "Weekly" -> strings.text(R.string.core_usage_week)
-    "短期", "Short-term" -> strings.text(R.string.core_usage_short_term)
-    "長期", "Long-term" -> strings.text(R.string.core_usage_long_term)
-    else -> hours.matchEntire(label.trim())?.let { strings.text(R.string.core_usage_hours, it.groupValues[1]) }
-        ?: days.matchEntire(label.trim())?.let { strings.text(R.string.core_usage_days, it.groupValues[1]) }
-}
-
-fun localizedUsageLabel(label: String, strings: AppStringResolver = applicationStrings): String {
-    usagePeriod(label, strings)?.let { return it }
-    val match = scopedUsage.matchEntire(label) ?: return label
-    val period = usagePeriod(match.groupValues[1], strings) ?: return label
-    val rawScope = match.groupValues[2]
-    val scope = serverMessageCandidates(rawScope).firstNotNullOfOrNull { usageScopes[it]?.let { id -> strings.text(id) } } ?: rawScope
-    return strings.text(R.string.core_usage_scoped, period, scope)
-}
+    mode.localized(mode.description, modeDescriptions, strings)
 
 private val approvalLabels = mapOf(
     "allow" to mapOf(
@@ -89,4 +60,4 @@ private val approvalLabels = mapOf(
 )
 
 fun localizedApprovalLabel(option: ApprovalOption, strings: AppStringResolver = applicationStrings): String =
-    serverMessageCandidates(option.label).firstNotNullOfOrNull { approvalLabels[option.kind]?.get(it)?.let { id -> strings.text(id) } } ?: option.label
+    approvalLabels[option.kind]?.let { strings.findServerLabel(option.label, it::get) } ?: option.label

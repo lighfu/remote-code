@@ -2,6 +2,7 @@ package host
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -86,9 +87,10 @@ func TestClaudeWorkflowUsageOverviewAndDetailedEndpoint(t *testing.T) {
 	}
 }
 
-func TestClaudeWorkflowUsageRecentPreservesCompleteFirstRow(t *testing.T) {
+func TestClaudeWorkflowWindowPreservesCompleteRowsAndOffsets(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "agent.jsonl")
-	if err := os.WriteFile(path, []byte("first row\nsecond row\nlast row\n"), 0600); err != nil {
+	const log = "first row\nsecond row\nlast row\n"
+	if err := os.WriteFile(path, []byte(log), 0600); err != nil {
 		t.Fatal(err)
 	}
 	f, err := os.Open(path)
@@ -96,18 +98,23 @@ func TestClaudeWorkflowUsageRecentPreservesCompleteFirstRow(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer f.Close()
-	const size = int64(len("first row\nsecond row\nlast row\n"))
+	const size = int64(len(log))
+	const second = int64(len("first row\n"))
+	const last = int64(len("first row\nsecond row\n"))
 	for _, test := range []struct {
-		budget int64
-		want   string
+		start, end int64
+		from       int64
+		want       string
+		err        error
 	}{
-		{size, "first row\nsecond row\nlast row\n"},
-		{size - int64(len("first row\n")), "second row\nlast row\n"},
-		{size - int64(len("first row\ns")), "last row\n"},
+		{0, size, 0, log, nil},
+		{second, size, second, "second row\nlast row\n", nil},
+		{second + 1, size, last, "last row\n", nil},
+		{second + 1, size + 1, last, "last row\n", io.EOF},
 	} {
-		got, partial, err := readClaudeWorkflowRecent(f, size, test.budget)
-		if err != nil || partial != (test.budget < size) || string(got) != test.want {
-			t.Fatalf("budget %d: got %q, partial %v, error %v", test.budget, got, partial, err)
+		got, from, err := readClaudeWorkflowWindow(f, test.start, test.end)
+		if err != test.err || from != test.from || string(got) != test.want {
+			t.Fatalf("window %d-%d: got %q, offset %d, error %v", test.start, test.end, got, from, err)
 		}
 	}
 }

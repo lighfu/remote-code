@@ -6,9 +6,29 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import okhttp3.Response
 import java.util.concurrent.atomic.AtomicLong
 
 enum class NetKind { API, SOCKET, EVENT }
+
+internal class HttpRequestLog(private val method: String, private val path: String) {
+    private val started = System.nanoTime()
+    val elapsedMs: Long get() = (System.nanoTime() - started) / 1_000_000
+
+    fun timing(response: Response, headersMs: Long, finishedMs: Long = elapsedMs): NetTiming =
+        NetTiming.fromResponse(response, headersMs, finishedMs - headersMs)
+
+    fun record(
+        status: Int?, bytes: Long? = null, error: String? = null, request: String? = null,
+        response: String? = null, timing: NetTiming? = null, ms: Long = elapsedMs,
+    ) = NetLog.api(method, path, status, ms, bytes, error, request, response, timing)
+
+    fun connectionFailure(failure: Exception, request: String? = null): Exception =
+        failure.also { record(null, error = it.message, request = request) }
+
+    fun finished(response: Response, headersMs: Long, bytes: Long? = null, error: String? = null, ms: Long = elapsedMs) =
+        record(response.code, bytes, error, timing = timing(response, headersMs, ms), ms = ms)
+}
 
 /** feature で表示色とアイコンを選ぶ。 */
 data class NetLogEntry(
@@ -52,36 +72,28 @@ object NetLog {
 
     fun shortPath(path: String): String = path.substringBefore('?').replace(uuid) { it.value.take(8) }
 
+    private val sessionOperationFeatures = setOf("rewind", "context", "cache", "respond", "takeover", "detach", "command")
+    private val apiFeaturePrefixes = listOf("history", "usage", "meta", "models", "commands", "terminals", "media", "file")
+        .map { "/api/$it" to it }
+
     fun featureOf(method: String, path: String): String {
         val p = path.substringBefore('?')
+        val operation = p.substringAfterLast('/', "")
         return when {
-            p.endsWith("/messages") -> "send"
-            p.endsWith("/btw") || p.contains("/btw/") -> "btw"
-            p.endsWith("/interrupt") -> "stop"
-            p.endsWith("/rewind") -> "rewind"
-            p.endsWith("/context") -> "context"
-            p.endsWith("/cache") -> "cache"
-            p.endsWith("/respond") -> "respond"
-            p.endsWith("/takeover") -> "takeover"
-            p.endsWith("/detach") -> "detach"
-            p.endsWith("/command") -> "command"
-            p.startsWith("/api/sessions/") && method == "GET" -> "load"
-            p.startsWith("/api/sessions/") && method == "DELETE" -> "delete"
-            p.startsWith("/api/sessions/") -> "update"
-            p == "/api/sessions" && method == "POST" -> "create"
-            p == "/api/sessions" -> "list"
-            p.startsWith("/api/history") -> "history"
-            p.startsWith("/api/usage") -> "usage"
-            p.startsWith("/api/meta") -> "meta"
-            p.startsWith("/api/models") -> "models"
-            p.startsWith("/api/commands") -> "commands"
-            p.startsWith("/api/terminals") -> "terminals"
+            operation == "messages" -> "send"
+            operation == "btw" || "/btw/" in p -> "btw"
+            operation == "interrupt" -> "stop"
+            operation in sessionOperationFeatures -> operation
+            p.startsWith("/api/sessions/") -> when (method) {
+                "GET" -> "load"
+                "DELETE" -> "delete"
+                else -> "update"
+            }
+            p == "/api/sessions" -> if (method == "POST") "create" else "list"
             p.startsWith("/api/claude/") -> "manage"
             p.startsWith("/api/app") -> "appUpdate"
-            p.startsWith("/api/media") -> "media"
-            p.startsWith("/api/file") -> "file"
             p.startsWith("/api/fs") || p.startsWith("/api/dirs") || p.startsWith("/api/recent-dirs") || p.startsWith("/api/favorites") -> "files"
-            else -> "other"
+            else -> apiFeaturePrefixes.firstOrNull { (prefix) -> p.startsWith(prefix) }?.second ?: "other"
         }
     }
 

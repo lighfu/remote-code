@@ -1,6 +1,7 @@
 package dev.remotecode.ui.sessions
 
 import dev.remotecode.R
+import dev.remotecode.ui.common.ButtonIconLabel
 import dev.remotecode.i18n.appString
 import dev.remotecode.i18n.localizedUsageLabel
 import dev.remotecode.i18n.localizedUsageNote
@@ -39,9 +40,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import dev.remotecode.data.ProviderUsage
+import dev.remotecode.data.Credits
+import dev.remotecode.data.Providers
+import dev.remotecode.data.Tickets
 import dev.remotecode.data.UsageInfo
 import dev.remotecode.data.UsageWindow
 import dev.remotecode.ui.common.ProviderBadge
@@ -49,21 +55,22 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-fun untilText(ms: Long?, now: Long = System.currentTimeMillis(), includeReset: Boolean = true): String? {
-    if (ms == null || ms <= 0) return null
-    val d = (ms - now) / 60_000
-    if (d <= 0) return appString(if (includeReset) R.string.screen_usage_card_001 else R.string.screen_usage_remaining_soon)
-    val days = d / 1440
-    val hours = (d % 1440) / 60
-    val mins = d % 60
+internal val UsageWindow.resetTimestamp get() = resetsAt?.takeIf { it > 0 }
+
+internal fun untilText(ms: Long, now: Long = System.currentTimeMillis()): String {
+    val minutes = (ms - now) / 60_000
     return when {
-        days > 0 -> appString(if (includeReset) R.string.screen_usage_card_003 else R.string.screen_usage_remaining_days, days, hours)
-        hours > 0 -> appString(if (includeReset) R.string.screen_usage_card_004 else R.string.screen_usage_remaining_hours, hours, mins)
-        else -> appString(if (includeReset) R.string.screen_usage_card_005 else R.string.screen_usage_remaining_minutes, mins)
+        minutes >= 1440 -> appString(R.string.screen_usage_remaining_days, minutes / 1440, (minutes % 1440) / 60)
+        minutes >= 60 -> appString(R.string.screen_usage_remaining_hours, minutes / 60, minutes % 60)
+        minutes > 0 -> appString(R.string.screen_usage_remaining_minutes, minutes)
+        else -> appString(R.string.screen_usage_remaining_soon)
     }
 }
 
 fun dateText(ms: Long): String = SimpleDateFormat("M/d H:mm", Locale.JAPAN).format(Date(ms))
+
+internal fun usagePlan(provider: String, usage: ProviderUsage?): String? =
+    usage?.plan?.replaceFirstChar { it.uppercase() } ?: localizedUsageNote(provider, usage)
 
 @Composable
 fun UsageCards(usage: UsageInfo?, onOpenUsage: () -> Unit, onRefresh: () -> Unit, modifier: Modifier = Modifier) {
@@ -71,20 +78,16 @@ fun UsageCards(usage: UsageInfo?, onOpenUsage: () -> Unit, onRefresh: () -> Unit
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(stringResource(R.string.screen_usage_card_007), style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary, modifier = Modifier.weight(1f).padding(start = 8.dp))
             TextButton(onClick = onOpenUsage) {
-                Icon(Icons.Rounded.BarChart, null, Modifier.size(18.dp))
-                Spacer(Modifier.size(ButtonDefaults.IconSpacing))
-                Text(stringResource(R.string.usage_dashboard_open))
+                ButtonIconLabel(Icons.Rounded.BarChart, stringResource(R.string.usage_dashboard_open), spacing = ButtonDefaults.IconSpacing)
             }
             IconButton(onClick = onRefresh) { Icon(Icons.Rounded.Refresh, stringResource(R.string.screen_usage_card_008), Modifier.size(20.dp)) }
         }
-        ProviderUsageCard("claude", "Claude", usage?.claude)
-        ProviderUsageCard("codex", "Codex", usage?.codex)
-        ProviderUsageCard("antigravity", "Antigravity", usage?.antigravity)
+        Providers.all.forEach { provider -> ProviderUsageCard(provider, usage?.of(provider)) }
     }
 }
 
 @Composable
-private fun ProviderUsageCard(provider: String, name: String, u: ProviderUsage?) {
+private fun ProviderUsageCard(provider: String, u: ProviderUsage?) {
     var open by remember { mutableStateOf(false) }
     Card(
         onClick = { open = !open },
@@ -96,8 +99,8 @@ private fun ProviderUsageCard(provider: String, name: String, u: ProviderUsage?)
             Row(verticalAlignment = Alignment.CenterVertically) {
                 ProviderBadge(provider, running = false, waiting = false, size = 32.dp)
                 Spacer(Modifier.size(10.dp))
-                Text(name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
-                val plan = u?.plan?.replaceFirstChar { it.uppercase() } ?: localizedUsageNote(provider, u)
+                Text(Providers.label(provider), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                val plan = usagePlan(provider, u)
                 if (plan != null) Text(plan, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             when {
@@ -112,33 +115,66 @@ private fun ProviderUsageCard(provider: String, name: String, u: ProviderUsage?)
 
 @Composable
 internal fun UsageAccountDetails(provider: String, usage: ProviderUsage?, expanded: Boolean) {
-    val tickets = usage?.tickets
-    if (tickets != null && tickets.available > 0) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Icon(Icons.Rounded.ConfirmationNumber, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.tertiary)
-            Spacer(Modifier.size(6.dp))
-            Text(stringResource(R.string.screen_usage_card_011, tickets.available), style = MaterialTheme.typography.bodyMedium)
-        }
-        if (expanded) tickets.items.forEach { ticket ->
-            Text(
-                "・${localizedTicketTitle(provider, ticket)}" + (ticket.expiresAt?.let { appString(R.string.screen_usage_card_012, dateText(it)) } ?: ""),
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(start = 24.dp),
-            )
-        }
+    UsageTickets(provider, usage?.tickets, expanded)
+    UsageCredits(usage?.credits)
+}
+
+@Composable
+internal fun UsageTickets(provider: String, tickets: Tickets?, expanded: Boolean = true, detail: Boolean = false) {
+    val count = tickets?.available ?: 0
+    if (!detail && count <= 0) return
+    val typography = MaterialTheme.typography
+    val color = MaterialTheme.colorScheme.onSurfaceVariant
+    val label = when {
+        !detail -> stringResource(R.string.screen_usage_card_011, count)
+        tickets == null -> stringResource(R.string.chat_usage_sheet_009)
+        count > 0 -> stringResource(R.string.chat_usage_sheet_008, count)
+        else -> stringResource(R.string.chat_usage_sheet_007)
     }
-    val credits = usage?.credits
-    if (credits != null && (credits.hasCredits || credits.unlimited)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Icon(Icons.Rounded.Savings, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.tertiary)
-            Spacer(Modifier.size(6.dp))
-            Text(
-                if (credits.unlimited) appString(R.string.screen_usage_card_013) else appString(R.string.screen_usage_card_014, credits.balance?.toDoubleOrNull()?.let { "%,.0f".format(it) } ?: credits.balance ?: "-"),
-                style = MaterialTheme.typography.bodyMedium,
-            )
-        }
+    val labelStyle = if (detail) typography.titleSmall.copy(fontWeight = FontWeight.SemiBold) else typography.bodyMedium
+    UsageAccountRow(Icons.Rounded.ConfirmationNumber, label, detail, style = labelStyle)
+    val itemModifier = Modifier.padding(start = if (detail) 28.dp else 24.dp)
+    if (expanded) tickets?.items.orEmpty().forEach { ticket ->
+        val title = localizedTicketTitle(provider, ticket)
+        val date = ticket.expiresAt?.let(::dateText)
+        val text = if (detail) {
+            stringResource(R.string.chat_usage_sheet_006, title.ifBlank { appString(R.string.chat_usage_sheet_005) }) +
+                (date?.let { stringResource(R.string.chat_usage_sheet_004, it) } ?: "")
+        } else "・$title" + (date?.let { appString(R.string.screen_usage_card_012, it) } ?: "")
+        Text(text, itemModifier, style = if (detail) typography.bodyMedium else typography.bodySmall, color = color)
     }
+    if (detail && provider == "claude" && count > 0) {
+        Text(stringResource(R.string.chat_usage_sheet_003), itemModifier, style = typography.bodySmall, color = color)
+    }
+}
+
+@Composable
+private fun UsageAccountRow(
+    icon: ImageVector,
+    text: String,
+    detail: Boolean = false,
+    modifier: Modifier = Modifier,
+    style: TextStyle = MaterialTheme.typography.bodyMedium,
+) {
+    Row(modifier, verticalAlignment = Alignment.CenterVertically) {
+        Icon(icon, null, Modifier.size(if (detail) 20.dp else 18.dp), tint = MaterialTheme.colorScheme.tertiary)
+        Spacer(Modifier.size(if (detail) 8.dp else 6.dp))
+        Text(text, style = style)
+    }
+}
+
+@Composable
+internal fun UsageCredits(credits: Credits?, detail: Boolean = false) {
+    if (credits == null || !credits.hasCredits && !credits.unlimited) return
+    val balance = credits.balance?.let { it.toDoubleOrNull()?.let { amount -> "%,.0f".format(amount) } ?: it } ?: "-"
+    val text = when {
+        detail && credits.unlimited -> stringResource(R.string.chat_usage_sheet_002)
+        detail -> stringResource(R.string.chat_usage_sheet_001, balance)
+        credits.unlimited -> appString(R.string.screen_usage_card_013)
+        else -> appString(R.string.screen_usage_card_014, balance)
+    }
+    val modifier = if (detail) Modifier.padding(start = 16.dp) else Modifier
+    UsageAccountRow(Icons.Rounded.Savings, text, detail, modifier)
 }
 
 @Composable
@@ -149,8 +185,8 @@ fun usageColor(usedPercent: Int): Color = when {
 }
 
 fun resetText(w: UsageWindow): String? {
-    val at = w.resetsAt?.takeIf { it > 0 }
-    if (at != null) return appString(R.string.screen_usage_card_015, dateText(at)) + (untilText(at, includeReset = false) ?: "")
+    val at = w.resetTimestamp
+    if (at != null) return appString(R.string.screen_usage_card_015, dateText(at)) + untilText(at)
     return w.resetsText?.let { appString(R.string.screen_usage_card_016, it) }
 }
 

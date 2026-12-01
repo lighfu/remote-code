@@ -1,5 +1,12 @@
 package dev.remotecode.ui.chat
 
+import androidx.annotation.StringRes
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LoadingIndicator
+import dev.remotecode.ui.common.AppModalBottomSheet
+import dev.remotecode.ui.common.runUiRequest
+import dev.remotecode.ui.common.UiSubmission
 import dev.remotecode.R
 import dev.remotecode.i18n.appString
 import dev.remotecode.i18n.localizedServerMessage
@@ -12,7 +19,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -26,14 +32,9 @@ import androidx.compose.material.icons.rounded.Compress
 import androidx.compose.runtime.collectAsState
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
-import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -49,8 +50,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.remotecode.RemoteCodeApp
 import dev.remotecode.data.ContextCategory
-import dev.remotecode.data.ContextDetail
+import dev.remotecode.data.MemoryFileTokens
 import dev.remotecode.data.NamedTokens
+import dev.remotecode.ui.common.ConfirmationDialog
 import dev.remotecode.data.SessionDetailField
 import kotlinx.coroutines.launch
 
@@ -90,26 +92,169 @@ fun ContextSheet(sessionId: String, onDismiss: () -> Unit) {
         else repo.api.contextDetail(sessionId, cached = true, expectedServer = target)
     }) { target -> repo.api.contextDetail(sessionId, expectedServer = target) }
 
-    ModalBottomSheet(modifier = dev.remotecode.ui.common.hapticArea(), onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
-        Row(Modifier.padding(start = 24.dp, end = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text(stringResource(R.string.chat_context), style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
-            IconButton(onClick = state::refresh, enabled = !state.loading) { Icon(Icons.Rounded.Refresh, stringResource(R.string.chat_refresh)) }
+    @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+    @Composable
+    fun ContextControls() {
+        val sessions by repo.sessions.collectAsState()
+        val session = sessions.firstOrNull { it.id == sessionId } ?: return
+        val scope = rememberCoroutineScope()
+        val haptics = dev.remotecode.ui.common.rememberHaptics()
+        val changeWindow = remember { UiSubmission(scope) }
+        var message by remember { mutableStateOf<String?>(null) }
+        var confirmCompact by remember { mutableStateOf(false) }
+        var instructions by remember { mutableStateOf("") }
+
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(bottom = 16.dp)) {
+            if (session.provider == "claude") {
+                Text(stringResource(R.string.chat_context_sheet_025), style = MaterialTheme.typography.titleSmall)
+                androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    WINDOWS.forEach { w ->
+                        androidx.compose.material3.FilterChip(
+                            selected = session.compactWindow == w,
+                            enabled = !changeWindow.running,
+                            onClick = {
+                                if (session.compactWindow == w) return@FilterChip
+                                haptics.tick()
+                                changeWindow.launch(
+                                    onStart = { message = null }, catchCancellation = true,
+                                    onError = { message = it.message ?: appString(R.string.chat_context_sheet_022) },
+                                ) {
+                                    repo.api.setCompactWindow(sessionId, w)
+                                    message = if (session.watching == true) appString(R.string.chat_context_sheet_024) else appString(R.string.chat_context_sheet_023)
+                                    state.refresh()
+                                }
+                            },
+                            label = { Text(windowLabel(w)) },
+                        )
+                    }
+                }
+            }
+            message?.let { DetailCaption(localizedServerMessage(it)) }
+            androidx.compose.material3.FilledTonalButton(
+                onClick = { haptics.tick(); confirmCompact = true },
+                enabled = !changeWindow.running,
+                shapes = androidx.compose.material3.ButtonDefaults.shapes(),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Icon(Icons.Rounded.Compress, null, Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text(stringResource(R.string.chat_context_sheet_021))
+            }
         }
-        val d = state.detail
-        val error = state.error
-        val loading = state.loading
-        if (loading && d != null) {
-            Text(
-                stringResource(R.string.chat_context_sheet_029),
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(start = 24.dp, bottom = 4.dp),
-            )
+
+        if (confirmCompact) {
+            ConfirmationDialog(
+                stringResource(R.string.chat_context_sheet_020),
+                stringResource(R.string.chat_context_sheet_016),
+                stringResource(R.string.chat_cancel_short),
+                onDismiss = { confirmCompact = false },
+                onConfirm = {
+                    confirmCompact = false
+                    haptics.confirm()
+                    scope.launch {
+                        runUiRequest(R.string.chat_context_sheet_017, { message = it }, catchCancellation = true) {
+                            repo.api.compact(sessionId, instructions.trim())
+                            instructions = ""
+                            onDismiss()
+                        }
+                    }
+                },
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(stringResource(R.string.chat_context_sheet_019))
+                    androidx.compose.material3.OutlinedTextField(
+                        value = instructions,
+                        onValueChange = { instructions = it },
+                        label = { Text(stringResource(R.string.chat_context_sheet_018)) },
+                        maxLines = 4,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
         }
-        when {
-            loading && d == null -> Box(Modifier.fillMaxWidth().padding(48.dp), contentAlignment = Alignment.Center) { LoadingIndicator() }
-            error != null && d == null -> Text(localizedServerMessage(error), color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(24.dp))
-            d != null -> ContextBody(d, header = { ContextControls(sessionId, onChanged = state::refresh, onCompacted = onDismiss) })
+    }
+
+    LiveDetailSheet(state, R.string.chat_context, onDismiss, R.string.chat_context_sheet_029) { d ->
+        val (inWindow, deferred) = d.categories.filter { it.tokens > 0 }.partition { it.kind != "deferred" }
+        val colors = inWindow.mapIndexed { i, c ->
+            c to when (c.kind) {
+                "free" -> MaterialTheme.colorScheme.surfaceContainerHighest
+                "buffer" -> MaterialTheme.colorScheme.outlineVariant
+                else -> Palette[i % Palette.size]
+            }
+        }
+        val window = d.maxTokens.takeIf { it > 0 }
+        LazyColumn(Modifier.fillMaxWidth(), contentPadding = androidx.compose.foundation.layout.PaddingValues(start = 24.dp, end = 24.dp, bottom = 32.dp)) {
+            item {
+                if (window != null) {
+                    Row(verticalAlignment = Alignment.Bottom) {
+                        Text("${d.percentage.toInt()}%", style = MaterialTheme.typography.displaySmall, fontWeight = FontWeight.SemiBold)
+                        Spacer(Modifier.width(10.dp))
+                        Text(
+                            stringResource(R.string.chat_context_sheet_015, tokensText(d.totalTokens), tokensText(window)),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(bottom = 6.dp),
+                        )
+                    }
+                } else {
+                    Text(
+                        stringResource(R.string.chat_context_used_tokens, tokensText(d.totalTokens)),
+                        style = MaterialTheme.typography.headlineSmall,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+                Text(
+                    d.model + if (d.isAutoCompactEnabled && d.autoCompactThreshold != null) stringResource(R.string.chat_context_sheet_014, tokensText(d.autoCompactThreshold)) else "",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                if (window != null) {
+                    Spacer(Modifier.height(12.dp))
+                    TokenBar(colors.map { (category, color) -> category.tokens to color }, window,
+                        Modifier.fillMaxWidth().height(14.dp).clip(RoundedCornerShape(7.dp)))
+                }
+                Spacer(Modifier.height(16.dp))
+                ContextControls()
+            }
+            items(colors.size) { i ->
+                val (c, color) = colors[i]
+                TokenRow(categoryLabel(c), c.tokens, window, color)
+            }
+            if (deferred.isNotEmpty()) {
+                item {
+                    Text(
+                        appString(R.string.chat_context_sheet_012),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.padding(top = 16.dp, bottom = 4.dp),
+                    )
+                }
+                items(deferred.size) { i -> TokenRow(categoryLabel(deferred[i]), deferred[i].tokens) }
+            }
+            d.messages?.let { m ->
+                item {
+                    Expandable(appString(R.string.chat_context_sheet_011), tokensText(m.toolCalls + m.toolResults + m.attachments + m.assistant + m.user)) {
+                        TokenRow(appString(R.string.chat_context_sheet_010), m.user, window)
+                        TokenRow(appString(R.string.chat_context_sheet_009), m.assistant, window)
+                        TokenRow(appString(R.string.chat_context_sheet_008), m.toolCalls, window)
+                        TokenRow(appString(R.string.chat_context_sheet_007), m.toolResults, window)
+                        TokenRow(appString(R.string.chat_context_sheet_006), m.attachments, window)
+                        if (m.byTool.isNotEmpty()) {
+                            Text(stringResource(R.string.chat_context_sheet_005), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary, modifier = Modifier.padding(top = 8.dp))
+                            m.byTool.forEach { TokenRow(it.name, it.tokens, window) }
+                        }
+                    }
+                }
+            }
+            listSection(appString(R.string.chat_context_sheet_004), d.mcpServers, NamedTokens::tokens) {
+                appString(R.string.chat_context_sheet_003, it.name, it.tools)
+            }
+            listSection(appString(R.string.chat_context_sheet_002), d.memoryFiles, MemoryFileTokens::tokens, window) {
+                "${it.path.substringAfterLast('\\').substringAfterLast('/')}（${it.type}）"
+            }
+            listSection(appString(R.string.chat_chat_screen_003), d.skills, NamedTokens::tokens, label = NamedTokens::name)
+            listSection(appString(R.string.chat_context_sheet_001), d.agents, NamedTokens::tokens, label = NamedTokens::name)
         }
     }
 }
@@ -123,195 +268,15 @@ private fun windowLabel(w: Long?): String = when (w) {
     else -> appString(R.string.chat_context_sheet_026, w / 10_000)
 }
 
-@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
-@Composable
-private fun ContextControls(sessionId: String, onChanged: () -> Unit, onCompacted: () -> Unit) {
-    val repo = RemoteCodeApp.instance.repository
-    val sessions by repo.sessions.collectAsState()
-    val session = sessions.firstOrNull { it.id == sessionId } ?: return
-    val scope = rememberCoroutineScope()
-    val haptics = dev.remotecode.ui.common.rememberHaptics()
-    var busy by remember { mutableStateOf(false) }
-    var message by remember { mutableStateOf<String?>(null) }
-    var confirmCompact by remember { mutableStateOf(false) }
-    var instructions by remember { mutableStateOf("") }
-
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(bottom = 16.dp)) {
-        if (session.provider == "claude") {
-        Text(stringResource(R.string.chat_context_sheet_025), style = MaterialTheme.typography.titleSmall)
-        androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            WINDOWS.forEach { w ->
-                androidx.compose.material3.FilterChip(
-                    selected = session.compactWindow == w,
-                    enabled = !busy,
-                    onClick = {
-                        if (session.compactWindow == w) return@FilterChip
-                        haptics.tick()
-                        busy = true
-                        message = null
-                        scope.launch {
-                            try {
-                                repo.api.setCompactWindow(sessionId, w)
-                                message = if (session.watching == true) appString(R.string.chat_context_sheet_024) else appString(R.string.chat_context_sheet_023)
-                                onChanged()
-                            } catch (e: Exception) {
-                                message = e.message ?: appString(R.string.chat_context_sheet_022)
-                            }
-                            busy = false
-                        }
-                    },
-                    label = { Text(windowLabel(w)) },
-                )
-            }
-        }
-        }
-        message?.let { Text(localizedServerMessage(it), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
-        androidx.compose.material3.FilledTonalButton(
-            onClick = { haptics.tick(); confirmCompact = true },
-            enabled = !busy,
-            shapes = androidx.compose.material3.ButtonDefaults.shapes(),
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Icon(Icons.Rounded.Compress, null, Modifier.size(18.dp))
-            Spacer(Modifier.width(8.dp))
-            Text(stringResource(R.string.chat_context_sheet_021))
-        }
-    }
-
-    if (confirmCompact) {
-        androidx.compose.material3.AlertDialog(
-            modifier = dev.remotecode.ui.common.hapticArea(),
-            onDismissRequest = { confirmCompact = false },
-            title = { Text(stringResource(R.string.chat_context_sheet_020)) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(stringResource(R.string.chat_context_sheet_019))
-                    androidx.compose.material3.OutlinedTextField(
-                        value = instructions,
-                        onValueChange = { instructions = it },
-                        label = { Text(stringResource(R.string.chat_context_sheet_018)) },
-                        maxLines = 4,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
-            },
-            confirmButton = {
-                androidx.compose.material3.Button(onClick = {
-                    confirmCompact = false
-                    haptics.confirm()
-                    scope.launch {
-                        try {
-                            repo.api.compact(sessionId, instructions.trim())
-                            instructions = ""
-                            onCompacted()
-                        } catch (e: Exception) {
-                            message = e.message ?: appString(R.string.chat_context_sheet_017)
-                        }
-                    }
-                }) { Text(stringResource(R.string.chat_context_sheet_016)) }
-            },
-            dismissButton = { androidx.compose.material3.TextButton(onClick = { confirmCompact = false }) { Text(stringResource(R.string.chat_cancel_short)) } },
-        )
-    }
-}
-
-@Composable
-private fun ContextBody(d: ContextDetail, header: @Composable () -> Unit = {}) {
-    val inWindow = d.categories.filter { it.kind != "deferred" && it.tokens > 0 }
-    val deferred = d.categories.filter { it.kind == "deferred" && it.tokens > 0 }
-    val colors = inWindow.mapIndexed { i, c ->
-        c to when (c.kind) {
-            "free" -> MaterialTheme.colorScheme.surfaceContainerHighest
-            "buffer" -> MaterialTheme.colorScheme.outlineVariant
-            else -> Palette[i % Palette.size]
-        }
-    }
-    val window = d.maxTokens.takeIf { it > 0 }
-    LazyColumn(Modifier.fillMaxWidth(), contentPadding = androidx.compose.foundation.layout.PaddingValues(start = 24.dp, end = 24.dp, bottom = 32.dp)) {
-        item {
-            if (window != null) {
-                Row(verticalAlignment = Alignment.Bottom) {
-                    Text("${d.percentage.toInt()}%", style = MaterialTheme.typography.displaySmall, fontWeight = FontWeight.SemiBold)
-                    Spacer(Modifier.width(10.dp))
-                    Text(
-                        stringResource(R.string.chat_context_sheet_015, tokensText(d.totalTokens), tokensText(window)),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(bottom = 6.dp),
-                    )
-                }
-            } else {
-                Text(
-                    stringResource(R.string.chat_context_used_tokens, tokensText(d.totalTokens)),
-                    style = MaterialTheme.typography.headlineSmall,
-                    fontWeight = FontWeight.SemiBold,
-                )
-            }
-            Text(
-                d.model + if (d.isAutoCompactEnabled && d.autoCompactThreshold != null) stringResource(R.string.chat_context_sheet_014, tokensText(d.autoCompactThreshold)) else "",
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            if (window != null) {
-                Spacer(Modifier.height(12.dp))
-                Row(Modifier.fillMaxWidth().height(14.dp).clip(RoundedCornerShape(7.dp))) {
-                    colors.forEach { (c, color) ->
-                        val w = c.tokens.toFloat() / window
-                        if (w > 0f) Box(Modifier.weight(w).fillMaxHeight().background(color))
-                    }
-                }
-            }
-            Spacer(Modifier.height(16.dp))
-            header()
-        }
-        items(colors.size) { i ->
-            val (c, color) = colors[i]
-            TokenRow(categoryLabel(c), c.tokens, window, color)
-        }
-        if (deferred.isNotEmpty()) {
-            item { SectionTitle(appString(R.string.chat_context_sheet_012)) }
-            items(deferred.size) { i -> TokenRow(categoryLabel(deferred[i]), deferred[i].tokens, null, null) }
-        }
-        d.messages?.let { m ->
-            item {
-                Expandable(appString(R.string.chat_context_sheet_011), tokensText(m.toolCalls + m.toolResults + m.attachments + m.assistant + m.user)) {
-                    TokenRow(appString(R.string.chat_context_sheet_010), m.user, window, null)
-                    TokenRow(appString(R.string.chat_context_sheet_009), m.assistant, window, null)
-                    TokenRow(appString(R.string.chat_context_sheet_008), m.toolCalls, window, null)
-                    TokenRow(appString(R.string.chat_context_sheet_007), m.toolResults, window, null)
-                    TokenRow(appString(R.string.chat_context_sheet_006), m.attachments, window, null)
-                    if (m.byTool.isNotEmpty()) {
-                        Text(stringResource(R.string.chat_context_sheet_005), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary, modifier = Modifier.padding(top = 8.dp))
-                        m.byTool.forEach { TokenRow(it.name, it.tokens, window, null) }
-                    }
-                }
-            }
-        }
-        listSection(appString(R.string.chat_context_sheet_004), d.mcpServers) { appString(R.string.chat_context_sheet_003, it.name, it.tools) }
-        if (d.memoryFiles.isNotEmpty()) {
-            item {
-                Expandable(appString(R.string.chat_context_sheet_002), tokensText(d.memoryFiles.sumOf { it.tokens })) {
-                    d.memoryFiles.forEach { TokenRow("${it.path.substringAfterLast('\\').substringAfterLast('/')}（${it.type}）", it.tokens, window, null) }
-                }
-            }
-        }
-        listSection(appString(R.string.chat_chat_screen_003), d.skills) { it.name }
-        listSection(appString(R.string.chat_context_sheet_001), d.agents) { it.name }
-    }
-}
-
-private fun androidx.compose.foundation.lazy.LazyListScope.listSection(title: String, list: List<NamedTokens>, label: (NamedTokens) -> String) {
+private fun <T> androidx.compose.foundation.lazy.LazyListScope.listSection(
+    title: String, list: List<T>, tokens: (T) -> Long, window: Long? = null, label: (T) -> String,
+) {
     if (list.isEmpty()) return
     item {
-        Expandable(title, tokensText(list.sumOf { it.tokens })) {
-            list.forEach { TokenRow(label(it), it.tokens, null, null) }
+        Expandable(title, tokensText(list.sumOf(tokens))) {
+            list.forEach { TokenRow(label(it), tokens(it), window) }
         }
     }
-}
-
-@Composable
-private fun SectionTitle(title: String) {
-    Text(title, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary, modifier = Modifier.padding(top = 16.dp, bottom = 4.dp))
 }
 
 @Composable
@@ -331,7 +296,7 @@ private fun Expandable(title: String, total: String, content: @Composable () -> 
 }
 
 @Composable
-private fun TokenRow(label: String, tokens: Long, window: Long?, color: Color?) {
+private fun TokenRow(label: String, tokens: Long, window: Long? = null, color: Color? = null) {
     Row(Modifier.fillMaxWidth().padding(vertical = 5.dp), verticalAlignment = Alignment.CenterVertically) {
         if (color != null) {
             Box(Modifier.size(10.dp).clip(CircleShape).background(color))
@@ -346,6 +311,47 @@ private fun TokenRow(label: String, tokens: Long, window: Long?, color: Color?) 
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.width(52.dp).padding(start = 8.dp),
             )
+        }
+    }
+}
+
+@Composable
+internal fun DetailCaption(text: String, modifier: Modifier = Modifier) =
+    Text(text, modifier = modifier, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+
+@Composable
+internal fun DetailRefreshButton(onClick: () -> Unit, enabled: Boolean = true) = IconButton(onClick = onClick, enabled = enabled) {
+    Icon(Icons.Rounded.Refresh, stringResource(R.string.chat_refresh))
+}
+
+@Composable
+internal fun <T> LiveDetailSheet(
+    state: LiveSessionDetail<T>,
+    @StringRes title: Int,
+    onDismiss: () -> Unit,
+    @StringRes refreshingLabel: Int? = null,
+    content: @Composable (T) -> Unit,
+) {
+    val detail = state.detail
+    val error = state.reader.error
+    val loading = state.reader.loading
+    AppModalBottomSheet(onDismiss) {
+        Row(Modifier.padding(start = 24.dp, end = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(stringResource(title), style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
+            DetailRefreshButton(state::refresh, enabled = refreshingLabel == null || !loading)
+        }
+        if (detail != null) {
+            if (loading && refreshingLabel != null) Text(
+                stringResource(refreshingLabel),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(start = 24.dp, bottom = 4.dp),
+            )
+            content(detail)
+        } else if (if (refreshingLabel == null) error == null else loading) {
+            Box(Modifier.fillMaxWidth().padding(48.dp), contentAlignment = Alignment.Center) { LoadingIndicator() }
+        } else if (error != null) {
+            Text(localizedServerMessage(error), color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(24.dp))
         }
     }
 }

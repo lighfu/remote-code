@@ -1,7 +1,7 @@
 package host
 
 import (
-	"bufio"
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -10,8 +10,10 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -37,8 +39,16 @@ type terminalClient struct {
 func (c *terminalClient) send(m M) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.ws.SetWriteDeadline(time.Now().Add(5 * time.Second))
-	return c.ws.WriteJSON(m)
+	return writeSocketJSON(c.ws, m, 5*time.Second)
+}
+
+func (c *terminalClient) messages(yield func(M) bool) {
+	for {
+		var message M
+		if c.ws.ReadJSON(&message) != nil || !yield(message) {
+			return
+		}
+	}
 }
 
 type nativeTerminal struct {
@@ -60,33 +70,54 @@ type terminalSet struct {
 	refreshing bool
 }
 
-var terminalSets sync.Map
+var terminalTabName = regexp.MustCompile(`^[A-Za-z0-9_-]{1,40}$`)
 
-func terminalsFor(a *App) *terminalSet {
-	v, _ := terminalSets.LoadOrStore(a, &terminalSet{terms: map[string]*nativeTerminal{}})
-	return v.(*terminalSet)
-}
-func platformTerminalsClose(a *App) {
-	if v, ok := terminalSets.LoadAndDelete(a); ok {
-		s := v.(*terminalSet)
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		for _, t := range s.terms {
-			t.mu.Lock()
-			t.closed = true
-			for c := range t.clients {
-				c.ws.Close()
-			}
-			t.mu.Unlock()
-			t.pty.Close()
-		}
+func (s *terminalSet) close() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, t := range s.terms {
+		t.disconnect()
+		t.pty.Close()
 	}
+	s.terms = nil
+}
+
+func (t *nativeTerminal) disconnect() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.closed = true
+	for c := range t.clients {
+		c.ws.Close()
+	}
+}
+
+func (t *nativeTerminal) write(text string) error {
+	_, err := t.pty.Write([]byte(text))
+	return err
+}
+
+func (s *terminalSet) terminal(id string) *nativeTerminal {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.terms[id]
+}
+
+func (s *terminalSet) aliveCountLocked() int {
+	alive := 0
+	for _, t := range s.terms {
+		t.mu.Lock()
+		if B(t.info, "alive") {
+			alive++
+		}
+		t.mu.Unlock()
+	}
+	return alive
 }
 
 func registerTerminals(a *App, mux *http.ServeMux) {
 	a.OnClose(func() { PlatformClose(a) })
-	set := terminalsFor(a)
-	mux.HandleFunc("GET /api/terminals", func(w http.ResponseWriter, r *http.Request) {
+	set := &a.terminals
+	route(mux, "GET /api/terminals", func(_ *http.Request, _ M) (any, error) {
 		set.mu.Lock()
 		rows := []M{}
 		for _, t := range set.terms {
@@ -97,121 +128,61 @@ func registerTerminals(a *App, mux *http.ServeMux) {
 		set.mu.Unlock()
 		rows = append(rows, terminalExternalList(set)...)
 		sort.Slice(rows, func(i, j int) bool { return N(rows[i], "createdAt") > N(rows[j], "createdAt") })
-		writeJSON(w, 200, rows)
+		return rows, nil
 	})
-	mux.HandleFunc("POST /api/terminals", func(w http.ResponseWriter, r *http.Request) {
-		m, e := readJSON(w, r)
-		if e != nil {
-			apiError(w, e)
-			return
-		}
-		info, e := terminalCreate(set, S(m, "cwd"), S(m, "title"))
-		if e != nil {
-			apiError(w, e)
-			return
-		}
-		writeJSON(w, 200, info)
+	routeRequest(mux, "POST /api/terminals", http.StatusOK, requiredJSON, func(_ *http.Request, m M) (any, error) {
+		return terminalCreate(set, S(m, "cwd"), S(m, "title"))
 	})
-	mux.HandleFunc("POST /api/terminals/claude-sessions", func(w http.ResponseWriter, r *http.Request) {
-		info, err := terminalCreateClaudeSessionList(set)
-		if err != nil {
-			apiError(w, err)
-			return
-		}
-		writeJSON(w, 200, info)
+	routeRequest(mux, "POST /api/terminals/claude-sessions", http.StatusOK, ignoredBody, func(_ *http.Request, _ M) (any, error) {
+		return terminalCreateClaudeSessionList(set)
 	})
-	mux.HandleFunc("GET /api/terminals/resolve", func(w http.ResponseWriter, r *http.Request) {
+	route(mux, "GET /api/terminals/resolve", func(r *http.Request, _ M) (any, error) {
 		tab := r.URL.Query().Get("tab")
-		if !regexp.MustCompile(`^[A-Za-z0-9_-]{1,40}$`).MatchString(tab) {
-			apiError(w, errors.New("Invalid tab name"))
-			return
+		if !terminalTabName.MatchString(tab) {
+			return nil, errors.New("Invalid tab name")
 		}
 		if id := terminalResolveTab(a, set, r.URL.Query().Get("session"), tab); id != "" {
-			writeJSON(w, 200, M{"id": id})
-			return
+			return M{"id": id}, nil
 		}
 		for _, t := range terminalExternalList(set) {
 			if S(t, "id") == tab || S(t, "title") == tab {
-				writeJSON(w, 200, M{"id": t["id"]})
-				return
+				return M{"id": t["id"]}, nil
 			}
 		}
-		apiError(w, &HTTPError{404, "Terminal not found. It may have been closed"})
+		return nil, &HTTPError{404, "Terminal not found. It may have been closed"}
 	})
 	for _, action := range []string{"write", "rename", "kill", "remove"} {
-		action := action
-		mux.HandleFunc("POST /api/terminals/{id}/"+action, func(w http.ResponseWriter, r *http.Request) {
+		route(mux, "POST /api/terminals/{id}/"+action, func(r *http.Request, m M) (any, error) {
 			id := r.PathValue("id")
-			m := M{}
-			var e error
-			if r.ContentLength != 0 {
-				m, e = readJSON(w, r)
-				if e != nil {
-					apiError(w, e)
-					return
-				}
-			}
 			if strings.HasPrefix(id, "ext-") {
-				result, e := terminalExternalAction(set, id, action, m)
-				if e != nil {
-					apiError(w, e)
-					return
-				}
-				writeJSON(w, 200, result)
-				return
+				return terminalExternalAction(id, action, m)
 			}
-			set.mu.Lock()
-			t := set.terms[id]
-			set.mu.Unlock()
+			t := set.terminal(id)
 			if t == nil {
-				apiError(w, &HTTPError{404, "This terminal was not found (it will disappear after restarting the server)"})
-				return
+				return nil, &HTTPError{404, "This terminal was not found (it will disappear after restarting the server)"}
 			}
-			result := M{"ok": true}
 			switch action {
-			case "write":
-				_, e = t.pty.Write([]byte(S(m, "data")))
+			case "write", "kill":
+				return terminalControl(action, m, t.write, t.pty.Close)
 			case "rename":
 				name := strings.TrimSpace(S(m, "title"))
 				if name == "" {
-					e = errors.New("Name is empty")
-				} else {
-					t.mu.Lock()
-					t.info["title"] = name
-					t.mu.Unlock()
+					return nil, errors.New("Name is empty")
 				}
-			case "kill":
-				if S(m, "scope") == "command" {
-					_, e = t.pty.Write([]byte{3})
-				} else {
-					e = t.pty.Close()
-				}
-				result = M{"killed": 1}
+				t.mu.Lock()
+				t.info["title"] = name
+				t.mu.Unlock()
 			case "remove":
 				t.pty.Close()
-				t.mu.Lock()
-				t.closed = true
-				for c := range t.clients {
-					c.ws.Close()
-				}
-				t.mu.Unlock()
+				t.disconnect()
 				set.mu.Lock()
 				delete(set.terms, id)
 				set.mu.Unlock()
 			}
-			if e != nil {
-				apiError(w, e)
-				return
-			}
-			writeJSON(w, 200, result)
+			return nil, nil
 		})
 	}
-	mux.HandleFunc("GET /api/terminals/{id}/ws", func(w http.ResponseWriter, r *http.Request) {
-		ws, e := (&websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return r.Header.Get("Origin") == "" }}).Upgrade(w, r, nil)
-		if e != nil {
-			return
-		}
-		defer ws.Close()
+	mux.HandleFunc("GET /api/terminals/{id}/ws", webSocketHandler(&websocket.Upgrader{CheckOrigin: socketWithoutOrigin}, func(ws *websocket.Conn, r *http.Request) {
 		finished := make(chan struct{})
 		defer close(finished)
 		go func() {
@@ -224,12 +195,10 @@ func registerTerminals(a *App, mux *http.ServeMux) {
 		client := &terminalClient{ws: ws}
 		id := r.PathValue("id")
 		if strings.HasPrefix(id, "ext-") {
-			terminalExternalSocket(set, id, client)
+			terminalExternalSocket(id, client)
 			return
 		}
-		set.mu.Lock()
-		t := set.terms[id]
-		set.mu.Unlock()
+		t := set.terminal(id)
 		if t == nil {
 			client.send(M{"type": "error", "message": "Terminal not found"})
 			return
@@ -241,14 +210,10 @@ func registerTerminals(a *App, mux *http.ServeMux) {
 		t.mu.Unlock()
 		defer func() { t.mu.Lock(); delete(t.clients, client); t.mu.Unlock() }()
 		ws.SetReadLimit(1 << 20)
-		for {
-			var m M
-			if ws.ReadJSON(&m) != nil {
-				return
-			}
+		for m := range client.messages {
 			switch S(m, "type") {
 			case "input":
-				t.pty.Write([]byte(S(m, "data")))
+				_ = t.write(S(m, "data"))
 			case "resize":
 				cols, rows := max(20, min(300, int(N(m, "cols")))), max(5, min(150, int(N(m, "rows"))))
 				t.mu.Lock()
@@ -267,23 +232,17 @@ func registerTerminals(a *App, mux *http.ServeMux) {
 				t.mu.Unlock()
 			}
 		}
-	})
+	}))
 }
 
 func terminalCreate(set *terminalSet, cwd, title string) (M, error) {
-	if strings.HasPrefix(cwd, "~") {
+	if cwd == "~" || strings.HasPrefix(cwd, "~/") || strings.HasPrefix(cwd, `~\`) {
 		home, _ := os.UserHomeDir()
-		if cwd == "~" || strings.HasPrefix(cwd, "~/") || strings.HasPrefix(cwd, `~\`) {
-			cwd = filepath.Join(home, strings.TrimLeft(cwd[1:], `\/`))
-		}
+		cwd = filepath.Join(home, strings.TrimLeft(cwd[1:], `\/`))
 	}
-	cwd, e := filepath.Abs(cwd)
+	cwd, e := absoluteDirectory(cwd)
 	if e != nil {
 		return nil, e
-	}
-	stat, e := os.Stat(cwd)
-	if e != nil || !stat.IsDir() {
-		return nil, fmt.Errorf("Folder not found: %s", cwd)
 	}
 	shell := platformFind("pwsh.exe", `C:\Program Files\PowerShell\7\pwsh.exe`)
 	if shell == "" {
@@ -322,15 +281,7 @@ func terminalCreateClaudeSessionList(set *terminalSet) (M, error) {
 }
 
 func (set *terminalSet) startLocked(executable, cwd, title string, claudeSessionList bool, args ...string) (M, error) {
-	alive := 0
-	for _, t := range set.terms {
-		t.mu.Lock()
-		if B(t.info, "alive") {
-			alive++
-		}
-		t.mu.Unlock()
-	}
-	if alive >= 12 {
+	if set.aliveCountLocked() >= 12 {
 		return nil, errors.New("You can open up to 12 terminals. Please close unused ones")
 	}
 	env := os.Environ()
@@ -352,6 +303,9 @@ func (set *terminalSet) startLocked(executable, cwd, title string, claudeSession
 		t.temporaryDir = cwd
 	}
 	t.screen = newTerminalScreen(t, 80, 30)
+	if set.terms == nil {
+		set.terms = make(map[string]*nativeTerminal)
+	}
 	set.terms[id] = t
 	info := clone(t.info)
 	go terminalRead(t)
@@ -407,30 +361,25 @@ func terminalRead(t *nativeTerminal) {
 			}
 		}
 	}()
-	tick := time.NewTicker(40 * time.Millisecond)
-	defer tick.Stop()
-	for {
-		select {
-		case code := <-exit:
-			t.mu.Lock()
-			t.info["alive"] = false
-			t.info["exitCode"] = int(code)
-			terminalBroadcast(t, terminalScreen(t))
-			terminalBroadcast(t, M{"type": "exit", "code": int(code)})
-			t.mu.Unlock()
-			return
-		case <-tick.C:
-			t.mu.Lock()
-			if t.closed {
-				t.mu.Unlock()
-				return
-			}
-			if t.screenDirty {
-				terminalBroadcast(t, terminalScreen(t))
-				t.screenDirty = false
-			}
-			t.mu.Unlock()
+	outcome, code := pollUntil(nil, exit, 40*time.Millisecond, 0, false, func(bool) bool {
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		if t.closed {
+			return true
 		}
+		if t.screenDirty {
+			terminalBroadcast(t, terminalScreen(t))
+			t.screenDirty = false
+		}
+		return false
+	})
+	if outcome == pollExited {
+		t.mu.Lock()
+		t.info["alive"] = false
+		t.info["exitCode"] = int(code)
+		terminalBroadcast(t, terminalScreen(t))
+		terminalBroadcast(t, M{"type": "exit", "code": int(code)})
+		t.mu.Unlock()
 	}
 }
 
@@ -452,77 +401,84 @@ func terminalScreen(t *nativeTerminal) M {
 	for y := 0; y < rows; y++ {
 		lines[y] = terminalLine(cols, func(x int) vt10x.Glyph { return t.screen.Cell(x, y) })
 	}
-	alt := t.screen.Mode()&vt10x.ModeAltScreen != 0
-	history := t.history
-	if alt {
-		history = nil
-	}
 	cursor := t.screen.Cursor()
-	all := append(append([]any{}, history...), lines...)
 	for y := len(lines) - 1; y >= 0; y-- {
-		s := terminalPlain(lines[y])
-		if strings.TrimSpace(s) != "" {
-			t.info["lastLine"] = strings.TrimSpace(s)
+		if text := strings.TrimSpace(terminalPlain(lines[y])); text != "" {
+			t.info["lastLine"] = text
 			break
 		}
 	}
-	return M{"type": "screen", "reset": true, "drop": 0, "from": 0, "lines": all, "cursor": []int{cursor.X, len(history) + cursor.Y}, "cols": cols, "rows": rows, "alt": alt, "appCursor": t.screen.Mode()&vt10x.ModeAppCursor != 0}
+	mode := t.screen.Mode()
+	return terminalFrame(t.history, lines, cursor.X, cursor.Y, cols, rows, mode&vt10x.ModeAltScreen != 0, mode&vt10x.ModeAppCursor != 0)
 }
-func terminalLine(cols int, cell func(int) vt10x.Glyph) []any {
-	runs := []any{}
-	var text strings.Builder
-	fg, bg, flags := -1, -1, 0
-	flush := func() {
-		if text.Len() == 0 {
-			return
-		}
-		s := text.String()
-		if fg == -1 && bg == -1 && flags == 0 {
-			runs = append(runs, []any{s})
-		} else {
-			runs = append(runs, []any{s, fg, bg, flags})
-		}
-		text.Reset()
+
+func terminalFrame(history, lines []any, x, y int, cols, rows any, alt, appCursor bool) M {
+	if alt {
+		history = nil
 	}
-	for x := 0; x < cols; x++ {
+	return M{"type": "screen", "reset": true, "drop": 0, "from": 0, "lines": append(append([]any{}, history...), lines...),
+		"cursor": []int{x, len(history) + y}, "cols": cols, "rows": rows, "alt": alt, "appCursor": appCursor}
+}
+
+func terminalRun(text string, fg, bg, flags int) []any {
+	if fg == -1 && bg == -1 && flags == 0 {
+		return []any{text}
+	}
+	return []any{text, fg, bg, flags}
+}
+
+// Keep skipped cells in the current run, as with Windows wide-character trailers.
+func terminalLineRuns[C any, S comparable](cols int, cell func(int) (C, S, bool), run func([]C, S) []any) []any {
+	runs := []any{}
+	var text []C
+	var previous S
+	for x := range cols {
+		char, style, visible := cell(x)
+		if !visible {
+			continue
+		}
+		if len(text) != 0 && style != previous {
+			runs = append(runs, run(text, previous))
+			text = text[:0]
+		}
+		text, previous = append(text, char), style
+	}
+	if len(text) != 0 {
+		runs = append(runs, run(text, previous))
+	}
+	return runs
+}
+
+func terminalLine(cols int, cell func(int) vt10x.Glyph) []any {
+	type style struct{ fg, bg, flags int }
+	return terminalLineRuns(cols, func(x int) (rune, style, bool) {
 		g := cell(x)
-		f, b := terminalColor(g.FG), terminalColor(g.BG)
-		fl := 0
+		flags := 0
 		if g.Mode&1 != 0 {
-			fl |= 8
+			flags |= 8
 		}
 		if g.Mode&2 != 0 {
-			fl |= 4
+			flags |= 4
 		}
 		if g.Mode&4 != 0 {
-			fl |= 1
+			flags |= 1
 		}
 		if g.Mode&16 != 0 {
-			fl |= 2
-		}
-		if f != fg || b != bg || fl != flags {
-			flush()
-			fg, bg, flags = f, b, fl
+			flags |= 2
 		}
 		if g.Char == 0 {
-			text.WriteByte(' ')
-		} else {
-			text.WriteRune(g.Char)
+			g.Char = ' '
 		}
-	}
-	flush()
-	return runs
+		return g.Char, style{terminalColor(g.FG), terminalColor(g.BG), flags}, true
+	}, func(text []rune, s style) []any { return terminalRun(string(text), s.fg, s.bg, s.flags) })
 }
 func terminalPlain(line any) string {
 	var text strings.Builder
-	switch rows := line.(type) {
-	case []any:
-		for _, r := range rows {
-			if x, ok := r.([]any); ok && len(x) > 0 {
-				if s, ok := x[0].(string); ok {
-					text.WriteString(s)
-				}
-			}
+	rows, _ := line.([]any)
+	for _, r := range rows {
+		if x, ok := r.([]any); ok && len(x) > 0 {
+			s, _ := x[0].(string)
+			text.WriteString(s)
 		}
 	}
 	return strings.TrimRight(text.String(), " ")
@@ -532,22 +488,21 @@ func terminalRemember(history *[]any, previous, next []any) {
 	if h < 3 {
 		return
 	}
-	equal := func(a, b any) bool { x, _ := json.Marshal(a); y, _ := json.Marshal(b); return string(x) == string(y) }
-	if equal(previous[0], next[0]) {
+	encode := func(line any) string { raw, _ := json.Marshal(line); return string(raw) }
+	if encode(previous[0]) == encode(next[0]) {
 		return
 	}
-	for k := 1; k < h; k++ {
-		ok, filled := true, false
-		for j := 0; j < h-k-1; j++ {
-			if !equal(previous[k+j], next[j]) {
-				ok = false
-				break
-			}
-			if terminalPlain(previous[k+j]) != "" {
-				filled = true
-			}
+	// The most recent row can be redrawn independently of the scroll.
+	before, after := make([]string, h-1), make([]string, h-2)
+	lastFilled := 0
+	for i := 1; i < h-1; i++ {
+		before[i], after[i-1] = encode(previous[i]), encode(next[i-1])
+		if terminalPlain(previous[i]) != "" {
+			lastFilled = i
 		}
-		if ok && filled {
+	}
+	for k := 1; k <= lastFilled; k++ {
+		if slices.Equal(before[k:], after[:h-k-1]) {
 			appendTerminalHistory(history, previous[:k]...)
 			return
 		}
@@ -555,61 +510,61 @@ func terminalRemember(history *[]any, previous, next []any) {
 }
 
 func appendTerminalHistory(history *[]any, lines ...any) {
-	*history = append(*history, lines...)
-	if len(*history) > 3000 {
-		*history = (*history)[len(*history)-3000:]
-	}
+	all := append(*history, lines...)
+	*history = all[max(0, len(all)-3000):]
 }
+
+type platformProcess struct {
+	PID, Parent uint32
+	Name        string
+}
+
+var terminalHosts = map[string]string{"claude.exe": "Claude", "codex.exe": "Codex", "antigravity.exe": "Antigravity"}
+var terminalShellFlags = map[string]string{"pwsh.exe": "", "powershell.exe": "", "cmd.exe": " /c ", "bash.exe": " -c "}
 
 func terminalExternalDiscover() []M {
 	processes, e := platformProcesses()
 	if e != nil {
 		return nil
 	}
-	byID := map[uint32]platformProcess{}
+	return terminalExternalRows(processes, uint32(os.Getpid()), platformProcessCommand)
+}
+
+func terminalExternalRows(processes []platformProcess, self uint32, command func(uint32) string) []M {
+	byID := make(map[uint32]platformProcess, len(processes))
 	for _, p := range processes {
 		byID[p.PID] = p
 	}
-	hosts := map[string]string{"claude.exe": "Claude", "codex.exe": "Codex", "antigravity.exe": "Antigravity"}
-	shells := map[string]bool{"pwsh.exe": true, "powershell.exe": true, "cmd.exe": true, "bash.exe": true}
+	ancestors := map[uint32]bool{}
+	for i, current := 0, byID[self]; i < 30 && current.PID != 0; i++ {
+		ancestors[current.Parent] = true
+		current = byID[current.Parent]
+	}
 	rows := []M{}
+	children := map[uint32][]string{}
 	for _, p := range processes {
-		parent := byID[p.Parent]
-		source := hosts[strings.ToLower(parent.Name)]
-		if source == "" || !shells[strings.ToLower(p.Name)] {
+		source := terminalHosts[strings.ToLower(byID[p.Parent].Name)]
+		commandFlag, shell := terminalShellFlags[strings.ToLower(p.Name)]
+		if source == "" || !shell {
 			continue
 		}
-		self := false
-		cur := byID[uint32(os.Getpid())]
-		for i := 0; i < 30 && cur.PID != 0; i++ {
-			if cur.Parent == p.PID {
-				self = true
-				break
-			}
-			cur = byID[cur.Parent]
-		}
-		lower := strings.ToLower(p.Command)
-		if strings.Contains(lower, "-noninteractive") || strings.ToLower(p.Name) == "cmd.exe" && strings.Contains(lower, " /c ") || strings.ToLower(p.Name) == "bash.exe" && strings.Contains(lower, " -c ") {
+		lower := strings.ToLower(command(p.PID))
+		if strings.Contains(lower, "-noninteractive") || commandFlag != "" && strings.Contains(lower, commandFlag) {
 			continue
 		}
-		running := []string{}
-		for _, child := range processes {
-			if child.Parent == p.PID && !strings.EqualFold(child.Name, "conhost.exe") && !strings.EqualFold(child.Name, "openconsole.exe") {
-				command := strings.TrimSpace(child.Command)
-				if command == "" {
-					command = child.Name
-				}
-				running = append(running, command)
-			}
+		children[p.PID] = nil
+		rows = append(rows, M{"id": fmt.Sprintf("ext-%d", p.PID), "pid": int(p.PID), "title": strings.TrimSuffix(p.Name, ".exe"), "running": "", "cwd": "", "shell": p.Name, "source": source, "self": ancestors[p.PID], "alive": true, "exitCode": nil, "createdAt": 0, "lastOutputAt": 0, "lastLine": "", "cols": 80, "rows": 24, "kind": "external"})
+	}
+	for _, p := range processes {
+		if list, visible := children[p.Parent]; visible && !strings.EqualFold(p.Name, "conhost.exe") && !strings.EqualFold(p.Name, "openconsole.exe") {
+			children[p.Parent] = append(list, cmp.Or(strings.TrimSpace(command(p.PID)), p.Name))
 		}
-		title := strings.TrimSuffix(p.Name, ".exe")
-		if len(running) > 0 {
-			title = strings.Join(running, " / ")
-			if len(title) > 160 {
-				title = title[:160]
-			}
+	}
+	for _, row := range rows {
+		if list := children[uint32(row["pid"].(int))]; len(list) > 0 {
+			running := strings.Join(list, " / ")
+			row["running"], row["title"] = running, running[:min(160, len(running))]
 		}
-		rows = append(rows, M{"id": fmt.Sprintf("ext-%d", p.PID), "pid": int(p.PID), "title": title, "running": strings.Join(running, " / "), "cwd": "", "shell": p.Name, "source": source, "self": self, "alive": true, "exitCode": nil, "createdAt": 0, "lastOutputAt": 0, "lastLine": "", "cols": 80, "rows": 24, "kind": "external"})
 	}
 	return rows
 }
@@ -636,7 +591,7 @@ func terminalExternalList(set *terminalSet) []M {
 	}
 	return clone(set.external)
 }
-func terminalExternalKnown(set *terminalSet, id string) (M, error) {
+func terminalExternalKnown(id string) (M, error) {
 	for _, m := range terminalExternalDiscover() {
 		if S(m, "id") == id {
 			if B(m, "self") {
@@ -647,48 +602,55 @@ func terminalExternalKnown(set *terminalSet, id string) (M, error) {
 	}
 	return nil, errors.New("Terminal not found (it may have been closed)")
 }
-func terminalExternalAction(set *terminalSet, id, action string, m M) (M, error) {
+
+func terminalBridgeCommand(ctx context.Context, action, pid string, args ...string) *exec.Cmd {
+	exe, _ := os.Executable()
+	return platformCommand(ctx, exe, append([]string{"--console-bridge", action, pid}, args...)...)
+}
+
+func terminalControl(action string, body M, write func(string) error, stop func() error) (M, error) {
+	if action != "kill" {
+		return M{"ok": true}, write(S(body, "data"))
+	}
+	if S(body, "scope") == "command" {
+		return M{"killed": 1}, write("\x03")
+	}
+	return M{"killed": 1}, stop()
+}
+
+func terminalExternalAction(id, action string, m M) (M, error) {
 	if action == "rename" || action == "remove" {
 		return nil, errors.New("Terminals opened by other applications cannot be renamed or removed from here")
 	}
-	row, e := terminalExternalKnown(set, id)
+	row, e := terminalExternalKnown(id)
 	if e != nil {
 		return nil, e
 	}
 	pid := int(N(row, "pid"))
-	if action == "kill" && S(m, "scope") != "command" {
-		if e = platformKillProcess(pid); e != nil {
-			return nil, e
+	return terminalControl(action, m, func(text string) error {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		cmd := terminalBridgeCommand(ctx, "input", strconv.Itoa(pid), base64.StdEncoding.EncodeToString([]byte(text)))
+		if out, e := cmd.CombinedOutput(); e != nil {
+			return fmt.Errorf("Failed to write terminal: %s", strings.TrimSpace(string(out)))
 		}
-		return M{"killed": 1}, nil
-	}
-	text := S(m, "data")
-	if action == "kill" {
-		text = "\x03"
-	}
-	exe, _ := os.Executable()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	cmd := platformCommand(ctx, exe, "--console-bridge", "input", strconv.Itoa(pid), base64.StdEncoding.EncodeToString([]byte(text)))
-	if out, e := cmd.CombinedOutput(); e != nil {
-		return nil, fmt.Errorf("Failed to write terminal: %s", strings.TrimSpace(string(out)))
-	}
-	if action == "kill" {
-		return M{"killed": 1}, nil
-	}
-	return M{"ok": true}, nil
+		return nil
+	}, func() error { return platformKillProcess(pid) })
 }
-func terminalExternalSocket(set *terminalSet, id string, c *terminalClient) {
-	info, e := terminalExternalKnown(set, id)
+func terminalExternalSocket(id string, c *terminalClient) {
+	info, e := terminalExternalKnown(id)
 	if e != nil {
 		c.send(M{"type": "error", "message": e.Error()})
 		return
 	}
-	pid := int(N(info, "pid"))
-	exe, _ := os.Executable()
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	cmd := platformCommand(ctx, exe, "--console-bridge", "attach", strconv.Itoa(pid))
+	cmd := terminalBridgeCommand(ctx, "attach", strconv.Itoa(int(N(info, "pid"))))
+	defer func() {
+		cancel()
+		if cmd.Process != nil {
+			_ = cmd.Wait()
+		}
+	}()
 	out, e := cmd.StdoutPipe()
 	if e != nil {
 		return
@@ -700,38 +662,27 @@ func terminalExternalSocket(set *terminalSet, id string, c *terminalClient) {
 	if cmd.Start() != nil {
 		return
 	}
-	defer cmd.Wait()
-	c.send(M{"type": "info", "info": info})
-	var inputMu sync.Mutex
+	if c.send(M{"type": "info", "info": info}) != nil {
+		return
+	}
 	go func() {
 		defer cancel()
-		for {
-			var m M
-			if c.ws.ReadJSON(&m) != nil {
-				return
-			}
+		for m := range c.messages {
 			if S(m, "type") == "input" {
-				inputMu.Lock()
 				fmt.Fprintln(in, "I"+base64.StdEncoding.EncodeToString([]byte(S(m, "data"))))
-				inputMu.Unlock()
 			}
 		}
 	}()
-	scanner := bufio.NewScanner(out)
-	scanner.Buffer(make([]byte, 4096), 8<<20)
 	var history, previous []any
-	for scanner.Scan() {
-		var m M
-		if json.Unmarshal(scanner.Bytes(), &m) != nil {
-			continue
-		}
+	_ = scanJSONMapLines(out, 4<<10, 8<<20, func(m M) {
 		if S(m, "type") == "screen" {
 			lines, _ := m["lines"].([]any)
 			terminalRemember(&history, previous, lines)
 			previous = lines
-			c.send(M{"type": "screen", "reset": true, "drop": 0, "from": 0, "lines": append(append([]any{}, history...), lines...), "cursor": []int{int(N(m, "cx")), len(history) + int(N(m, "cy"))}, "cols": m["w"], "rows": m["h"], "alt": false, "appCursor": false})
-		} else {
-			c.send(m)
+			m = terminalFrame(history, lines, int(N(m, "cx")), int(N(m, "cy")), m["w"], m["h"], false, false)
 		}
-	}
+		if c.send(m) != nil {
+			cancel()
+		}
+	})
 }

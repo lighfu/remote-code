@@ -5,9 +5,12 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"time"
 )
+
+const codexPromptRequestPrefix = "codex-prompt:"
 
 func (p *nativeProvider) rejoinCodex(ctx context.Context, rec *Record) (bool, error) {
 	external := S(rec.Info, "externalId")
@@ -30,13 +33,10 @@ func (p *nativeProvider) rejoinLoadedCodex(ctx context.Context) error {
 	if err != nil || config.Raw["codexDaemon"] == false {
 		return err
 	}
-	var records []M
-	for _, info := range p.store.List() {
-		if S(info, "provider") == "codex" && S(info, "externalId") != "" && !B(info, "archived") &&
-			!B(info, "desktop") && p.session(S(info, "id")) == nil {
-			records = append(records, info)
-		}
-	}
+	records := slices.DeleteFunc(p.store.List(), func(info M) bool {
+		return S(info, "provider") != "codex" || S(info, "externalId") == "" || B(info, "archived") ||
+			B(info, "desktop") || B(info, "historyImportPending") || p.session(S(info, "id")) != nil
+	})
 	if len(records) == 0 {
 		return nil
 	}
@@ -52,8 +52,8 @@ func (p *nativeProvider) rejoinLoadedCodex(ctx context.Context) error {
 			continue
 		}
 		// Ownership and archival status may have changed since the startup snapshot.
-		rec := p.store.Get(S(info, "id"))
-		if rec == nil || B(rec.Info, "archived") || !loaded[S(rec.Info, "externalId")] || p.session(S(info, "id")) != nil {
+		rec := p.store.infoRecord(S(info, "id"))
+		if rec == nil || B(rec.Info, "archived") || B(rec.Info, "historyImportPending") || !loaded[S(rec.Info, "externalId")] || p.session(S(info, "id")) != nil {
 			continue
 		}
 		check, cancel := context.WithTimeout(ctx, 20*time.Second)
@@ -75,83 +75,51 @@ func (p *nativeProvider) loadedCodexThreads(ctx context.Context) (map[string]boo
 		return nil, err
 	}
 	ids := map[string]bool{}
-	params := M{"limit": 200}
-	seen := map[string]bool{}
-	for {
-		page, err := w.request(ctx, "thread/loaded/list", params)
-		if err != nil {
-			return nil, err
-		}
-		for _, value := range array(page["data"]) {
+	err = w.readCodexPages(ctx, "thread/loaded/list", "loaded thread list", M{"limit": 200}, func(rows []any) bool {
+		for _, value := range rows {
 			if id, _ := value.(string); id != "" {
 				ids[id] = true
 			}
 		}
-		cursor := S(page, "nextCursor")
-		if cursor == "" {
-			return ids, nil
-		}
-		if seen[cursor] {
-			return nil, fmt.Errorf("Codex loaded thread list pagination did not advance")
-		}
-		seen[cursor] = true
-		params["cursor"] = cursor
+		return false
+	})
+	if err != nil {
+		return nil, err
 	}
+	return ids, nil
 }
 
 func (p *nativeProvider) codexMessage(msg M) {
 	method := S(msg, "method")
 	params := providerMap(msg["params"])
-	if p.codexSideMessage(msg, params) {
+	if p.codexSideMessage(method, msg, params) {
 		return
 	}
 	if method == "account/rateLimits/updated" {
 		p.rememberUsage(p.codexUsage(params))
 		return
 	}
-	external := cmp.Or(S(params, "threadId"), S(providerMap(params["thread"]), "id"))
+	thread := providerMap(params["thread"])
+	external := cmp.Or(S(params, "threadId"), S(thread, "id"))
 	sid := p.providerSID(external)
-	if method == "thread/started" {
-		thread := providerMap(params["thread"])
-		parentThread := S(thread, "parentThreadId")
-		if parentThread != "" {
-			parentSID := p.providerSID(parentThread)
-			if parentSID != "" {
-				r := p.session(parentSID)
-				card := "agent:" + external
-				if r != nil {
-					if existing := r.Parent("child:" + external); existing != "" {
-						card = existing
-					}
-					r.SetParent("child:"+external, card)
-				}
-				p.mu.Lock()
-				p.byExternal[external] = parentSID
-				p.mu.Unlock()
-				title := cmp.Or(S(thread, "agentNickname"), "Subagent")
-				p.store.Add(parentSID, M{"id": card, "kind": "tool", "tool": "Agent", "title": title, "status": "running", "codexAgentThreadIds": []string{external}})
-			}
+	if parentThread := S(thread, "parentThreadId"); method == "thread/started" && parentThread != "" && external != "" && external != parentThread {
+		if parentSID := p.providerSID(parentThread); parentSID != "" && external != p.codexRootThread(parentSID) {
+			card := p.bindCodexChild(parentSID, external, "agent:"+external, true)
+			title := cmp.Or(S(thread, "agentNickname"), "Subagent")
+			p.store.Add(parentSID, M{"id": card, "kind": "tool", "tool": "Agent", "title": title, "status": "running", "codexAgentThreadIds": []string{external}})
 		}
 	}
+	if id := msg["id"]; id != nil {
+		p.codexRequest(sid, method, id, params)
+		return
+	}
 	if sid == "" {
-		if msg["id"] != nil {
-			p.mu.Lock()
-			w := p.rpc
-			p.mu.Unlock()
-			if w != nil {
-				_ = w.write(M{"id": msg["id"], "error": M{"code": -32601, "message": "Conversation is not attached"}})
-			}
-		}
 		return
 	}
 	r := p.session(sid)
 	parent := ""
-	if r != nil {
+	if r != nil && external != r.External() {
 		parent = r.Parent("child:" + external)
-	}
-	if msg["id"] != nil {
-		p.codexRequest(sid, msg)
-		return
 	}
 	if r != nil && parent == "" && strings.HasPrefix(method, "item/") &&
 		r.inferCodexTurn(S(params, "turnId")) && p.store.codexPending(sid) == 0 {
@@ -159,40 +127,50 @@ func (p *nativeProvider) codexMessage(msg M) {
 	}
 	switch method {
 	case "turn/started":
-		if r != nil && parent == "" {
+		if parent != "" {
+			p.store.Patch(sid, parent, M{"status": "running"})
+			return
+		}
+		if r != nil {
 			r.SetTurn(S(providerMap(params["turn"]), "id"))
 		}
-		if parent == "" {
-			p.store.Update(sid, M{"status": "running"}, true)
-		} else {
-			p.store.Patch(sid, parent, M{"status": "running"})
-		}
+		p.store.Update(sid, M{"status": "running"}, true)
 	case "turn/completed":
 		turn := providerMap(params["turn"])
+		status := S(turn, "status")
 		if parent != "" {
-			p.store.Patch(sid, parent, M{"status": providerStatus(S(turn, "status")), "progress": S(providerMap(turn["error"]), "message")})
-		} else {
-			var revision uint64
-			if r != nil {
-				var applies bool
-				revision, applies = r.beginCodexTurnCompletion(S(turn, "id"))
-				if !applies {
-					return
-				}
-			}
-			ok := S(turn, "status") == "completed"
-			text := "Completed"
-			if !ok {
-				text = "Stopped: " + S(turn, "status")
-			}
-			p.cancelPending(sid)
-			p.settle(sid, ok, text)
-			if r != nil {
-				r.finishCodexTurnCompletion(revision)
+			p.store.Patch(sid, parent, M{"status": providerStatus(status), "progress": S(providerMap(turn["error"]), "message")})
+			return
+		}
+		var revision uint64
+		if r != nil {
+			var applies bool
+			revision, applies = r.beginCodexTurnCompletion(S(turn, "id"))
+			if !applies {
+				return
 			}
 		}
+		ok, text := status == "completed", "Completed"
+		if !ok {
+			text = "Stopped: " + status
+		}
+		p.cancelPending(sid)
+		p.settle(sid, ok, text)
+		if r != nil {
+			r.finishCodexTurnCompletion(revision)
+		}
 	case "item/started", "item/completed":
-		p.codexItem(sid, providerMap(params["item"]), method == "item/completed", parent)
+		item := providerMap(params["item"])
+		completed := method == "item/completed"
+		p.codexManagedItem(sid, external, parent, item, completed)
+		if completed && r != nil && external == r.External() {
+			kind := S(item, "type")
+			if clientID := codexClientMessageID(item); clientID != "" && (kind == "userMessage" || kind == "steeringUserMessage") {
+				if w := r.Wire(); w != nil {
+					w.deliverReply(codexPromptRequestPrefix+clientID, providerReply{value: M{"turn": M{"id": S(params, "turnId")}}})
+				}
+			}
+		}
 	case "item/agentMessage/delta", "item/plan/delta", "item/reasoning/summaryTextDelta", "item/reasoning/textDelta":
 		id := S(params, "itemId")
 		delta := S(params, "delta")
@@ -214,23 +192,17 @@ func (p *nativeProvider) codexMessage(msg M) {
 	case "item/commandExecution/outputDelta":
 		p.store.Delta(sid, S(params, "itemId"), "output", S(params, "delta"))
 	case "thread/tokenUsage/updated":
-		u := providerMap(params["tokenUsage"])
-		last := providerMap(u["last"])
-		max := N(u, "modelContextWindow")
-		used := N(last, "inputTokens") + N(last, "outputTokens")
-		if max > 0 && parent == "" {
-			p.store.Update(sid, M{"context": M{"used": used, "max": max, "percent": min(100, math.Round(100*used/max))}}, false)
-		}
 		if parent == "" {
-			p.store.recordCodexLiveUsage(sid, external, u)
+			usage := providerMap(params["tokenUsage"])
+			if window := codexUsageContext(usage, providerMap(usage["last"])); window != nil {
+				p.store.Update(sid, M{"context": window}, false)
+			}
+			p.store.recordCodexLiveUsage(sid, external, usage)
 		}
 	case "thread/settings/updated":
 		settings := providerMap(params["threadSettings"])
 		patch := M{}
-		if model := S(settings, "model"); model != "" {
-			patch["model"] = model
-		}
-		applyCodexServiceTier(patch, settings)
+		applyCodexModelSettings(patch, settings, S(settings, "model"))
 		if len(patch) > 0 {
 			p.store.Update(sid, patch, false)
 		}
@@ -241,20 +213,15 @@ func (p *nativeProvider) codexMessage(msg M) {
 		}
 		switch S(state, "type") {
 		case "active":
-			status := "running"
-			if len(array(state["activeFlags"])) > 0 {
-				status = "waiting"
-			}
-			p.store.Update(sid, M{"status": status}, false)
+			p.store.Update(sid, M{"status": codexActiveStatus(state)}, false)
 		case "idle":
 			if r == nil || r.Turn() == "" {
 				p.store.Update(sid, M{"status": "idle"}, false)
 			}
 		}
 	case "thread/name/updated":
-		rec := p.store.Get(sid)
-		if rec != nil && !B(rec.Info, "titlePinned") && parent == "" {
-			if title := cmp.Or(S(params, "threadName"), S(params, "name")); title != "" {
+		if title := cmp.Or(S(params, "threadName"), S(params, "name")); parent == "" && title != "" {
+			if rec := p.store.infoRecord(sid); rec != nil && !B(rec.Info, "titlePinned") {
 				p.store.Update(sid, M{"title": title}, false)
 			}
 		}
@@ -282,7 +249,7 @@ func (p *nativeProvider) codexMessage(msg M) {
 			complete = complete && status == "completed"
 			details = append(details, mark+" "+step)
 		}
-		p.store.Update(sid, M{"plan": M{"items": items, "updatedAt": providerNow()}}, false)
+		p.store.Update(sid, M{"plan": M{"items": items, "updatedAt": nowMS()}}, false)
 		if turn := S(params, "turnId"); turn != "" {
 			title := cmp.Or(S(params, "explanation"), "Update plan")
 			status := "running"
@@ -297,29 +264,26 @@ func (p *nativeProvider) codexMessage(msg M) {
 		}
 	case "serverRequest/resolved":
 		p.mu.Lock()
-		for id, q := range p.pending {
-			if fmt.Sprint(q.rawID) == fmt.Sprint(params["requestId"]) {
-				delete(p.pending, id)
-				p.store.Patch(q.sid, q.entry, M{"status": "cancelled"})
-			}
-		}
+		requestID := fmt.Sprint(params["requestId"])
+		p.closePendingLocked(func(q nativePending) bool { return fmt.Sprint(q.rawID) == requestID }, "cancelled", "")
+		p.publishPendingLocked(sid, M{})
 		p.mu.Unlock()
-		p.refreshPendingState(sid)
 	}
+}
+func codexUsageContext(usage, last M) M {
+	if max := N(usage, "modelContextWindow"); max > 0 {
+		used := N(last, "inputTokens") + N(last, "outputTokens")
+		return M{"used": used, "max": max, "percent": min(100, math.Round(100*used/max))}
+	}
+	return nil
 }
 func (p *nativeProvider) hasEntry(sid, id string) bool {
 	return id != "" && p.store.hasEntry(sid, id)
 }
 
 func (s *Store) recordCodexLiveUsage(sid, external string, usage M) {
-	total := providerMap(usage["total"])
-	if len(total) == 0 {
-		total = providerMap(usage["totalTokenUsage"])
-	}
-	last := providerMap(usage["last"])
-	if len(last) == 0 {
-		last = providerMap(usage["lastTokenUsage"])
-	}
+	total := firstProviderMap(usage["total"], usage["totalTokenUsage"])
+	last := firstProviderMap(usage["last"], usage["lastTokenUsage"])
 	input, cached, output := N(total, "inputTokens"), N(total, "cachedInputTokens"), N(total, "outputTokens")
 	lastInput, lastCached := N(last, "inputTokens"), N(last, "cachedInputTokens")
 	if external == "" || input <= 0 || cached < 0 || cached > input || output < 0 || lastInput <= 0 || lastCached < 0 || lastCached > lastInput {
@@ -363,7 +327,7 @@ func (s *Store) recordCodexLiveUsage(sid, external string, usage M) {
 	}
 	at := N(cache, "lastAt")
 	if changed || at == 0 {
-		at = float64(providerNow())
+		at = float64(nowMS())
 	}
 	rec := s.records[sid]
 	if changed || stats["savedKnown"] == nil {
@@ -398,15 +362,11 @@ func (s *Store) recordCodexLiveUsage(sid, external string, usage M) {
 	if changed {
 		s.noteSessionDetails(sid, detailUsage)
 	}
-	s.dirty[sid] = true
-	s.emitLocked(M{"type": "session", "session": rec.Info})
+	s.publishSessionLocked(sid, rec.Info)
 }
 
 func codexClientMessageID(item M) string {
-	if id := S(item, "clientId"); id != "" {
-		return id
-	}
-	return S(item, "clientUserMessageId")
+	return cmp.Or(S(item, "clientId"), S(item, "clientUserMessageId"))
 }
 
 // Return the path to open and its patch. Codex sends full file bodies for additions and deletions.
@@ -432,11 +392,7 @@ func codexFileChange(change M, multi bool) (string, string) {
 		} else {
 			fmt.Fprintf(&out, "\n@@ -1,%d +0,0 @@", lineCount)
 		}
-		for line := range strings.SplitSeq(body, "\n") {
-			out.WriteByte('\n')
-			out.WriteString(sign)
-			out.WriteString(line)
-		}
+		appendDiffLines(&out, sign, strings.SplitSeq(body, "\n"))
 		return path, out.String()
 	case "update":
 		if moved := S(kind, "movePath"); moved != "" {
@@ -452,11 +408,79 @@ func codexFileChange(change M, multi bool) (string, string) {
 }
 
 func (p *nativeProvider) codexItem(sid string, item M, completed bool, parent string) {
-	p.addCodexItem(sid, item, completed, parent, p.store.Add)
+	p.projectCodexItem(sid, item, completed, parent, p.store.Add, true)
 }
 
-func (p *nativeProvider) addCodexItem(sid string, item M, completed bool, parent string, add func(string, M) M) {
-	p.projectCodexItem(sid, item, completed, parent, add, true)
+func (p *nativeProvider) codexManagedItem(sid, thread, parent string, item M, completed bool) {
+	if S(item, "type") == "subAgentActivity" {
+		root := thread
+		var ownerPath string
+		if parent != "" {
+			root, ownerPath = p.codexRootThread(sid), p.codexAgentOwnerPath(sid, parent)
+		}
+		if codexAgentActivityChild(item, thread, root, ownerPath, false) == "" {
+			return
+		}
+	}
+	p.codexItem(sid, item, completed, parent)
+}
+
+func (p *nativeProvider) codexRootThread(sid string) string {
+	if r := p.session(sid); r != nil {
+		if external := r.External(); external != "" {
+			return external
+		}
+	}
+	if rec := p.store.infoRecord(sid); rec != nil {
+		return analyticsSessionID(rec.Info)
+	}
+	return ""
+}
+
+func codexUserEntry(item M, text string) M {
+	entry := M{"id": S(item, "id"), "kind": "user", "text": text, "title": "From another screen"}
+	if at := N(item, "startedAtMs"); at > 0 {
+		entry["ts"] = at
+	}
+	var media []string
+	for _, part := range providerRows(item["content"]) {
+		if S(part, "type") == "localImage" {
+			if id := MediaFromPath(S(part, "path"), ""); id != "" {
+				media = append(media, id)
+			}
+		}
+	}
+	if len(media) > 0 {
+		entry["media"] = media
+	}
+	return entry
+}
+
+func codexAgentStatePatch(state M, at int64, progressLimit int) M {
+	patch := M{}
+	if status := S(state, "status"); status != "" {
+		patch["status"] = providerStatus(status)
+		if at > 0 {
+			patch["codexAgentStatusAt"] = at
+		}
+	}
+	if progress := S(state, "message"); progress != "" {
+		if progressLimit > 0 {
+			progress = providerTruncate(progress, progressLimit)
+		}
+		patch["progress"] = progress
+	}
+	return patch
+}
+
+func (s *Store) patchCodexAgentStates(sid string, item M, at int64, progressLimit int, cardFor func(string) string) {
+	for thread, state := range providerMap(item["agentsStates"]) {
+		if card := cardFor(thread); card != "" {
+			if patch := codexAgentStatePatch(providerMap(state), at, progressLimit); len(patch) > 0 {
+				s.Patch(sid, card, patch)
+			}
+		}
+	}
 }
 
 func (p *nativeProvider) projectCodexItem(sid string, item M, completed bool, parent string, add func(string, M) M, track bool) {
@@ -481,112 +505,27 @@ func (p *nativeProvider) projectCodexItem(sid string, item M, completed bool, pa
 	}
 	switch kind {
 	case "userMessage", "steeringUserMessage":
-		if !completed || parent != "" {
+		if !completed || parent != "" || p.hasEntry(sid, codexClientMessageID(item)) {
 			return
 		}
-		text := providerText(item["content"])
-		if text == "" {
-			text = S(item, "text")
-		}
-		entry["kind"] = "user"
-		entry["text"] = text
-		entry["title"] = "From another screen"
-		if p.hasEntry(sid, codexClientMessageID(item)) {
-			return
-		}
-		media := []string{}
-		for _, c := range providerRows(item["content"]) {
-			if S(c, "type") == "localImage" {
-				if id := MediaFromPath(S(c, "path"), ""); id != "" {
-					media = append(media, id)
-				}
-			}
-		}
-		if len(media) > 0 {
-			entry["media"] = media
-		}
-	case "agentMessage", "plan":
-		entry["kind"] = "assistant"
-		content := S(item, "text")
-		if content == "" {
+		entry = codexUserEntry(item, cmp.Or(providerText(item["content"]), S(item, "text")))
+	case "agentMessage", "plan", "reasoning":
+		reasoning := kind == "reasoning"
+		entryKind, content := "assistant", S(item, "text")
+		if reasoning {
+			entryKind, content = "thinking", strings.Join(providerAnswerList(item["summary"]), "\n\n")
+		} else if content == "" {
 			content = providerText(item["content"])
 		}
 		if strings.TrimSpace(content) != "" {
 			entry["text"] = content
-		} else if !p.hasEntry(sid, id) {
-			if completed && track {
-				p.addCodexInlineQuestions(sid, item, parent)
-			}
-			return
-		}
-		entry["streaming"] = !completed
-	case "reasoning":
-		entry["kind"] = "thinking"
-		if summary := strings.Join(providerAnswerList(item["summary"]), "\n\n"); strings.TrimSpace(summary) != "" {
-			entry["text"] = summary
-		} else if !completed || !p.hasEntry(sid, id) {
-			return
-		}
-		entry["streaming"] = !completed
-	case "collabAgentToolCall":
-		spawn := S(item, "tool") == "spawnAgent"
-		entry["kind"] = "tool"
-		entry["tool"] = "AgentControl"
-		entry["title"] = S(item, "tool")
-		entry["status"] = status
-		entry["detail"] = providerPretty(item)
-		if spawn {
-			entry["tool"] = "Agent"
-			entry["title"] = providerTruncate(strings.Split(S(item, "prompt"), "\n")[0], 120)
-			entry["detail"] = S(item, "prompt")
-			entry["text"] = S(item, "model")
-			entry["status"] = "running"
-			if ids := codexAgentItemThreads(item); len(ids) != 0 {
-				entry["codexAgentThreadIds"] = ids
-				if len(ids) == 1 {
-					state := providerMap(providerMap(item["agentsStates"])[ids[0]])
-					if agentStatus := S(state, "status"); agentStatus != "" {
-						entry["status"] = providerStatus(agentStatus)
-					}
-					if progress := S(state, "message"); progress != "" {
-						entry["progress"] = progress
-					}
-				}
-				if track {
-					for _, tid := range ids {
-						p.trackCodexChild(sid, tid, id)
-					}
-				}
-			}
-			if status == "error" {
-				entry["status"] = "error"
-			}
-		}
-		if !track {
+		} else if (reasoning && !completed) || !p.hasEntry(sid, id) {
+			entry = nil
 			break
 		}
-		for tid, value := range providerMap(item["agentsStates"]) {
-			r := p.session(sid)
-			if r == nil {
-				continue
-			}
-			card := r.Parent("child:" + tid)
-			if card != "" {
-				state := providerMap(value)
-				patch := M{}
-				if status := S(state, "status"); status != "" {
-					patch["status"] = providerStatus(status)
-				}
-				if progress := S(state, "message"); progress != "" {
-					patch["progress"] = progress
-				}
-				if len(patch) != 0 {
-					p.store.Patch(sid, card, patch)
-				}
-			}
-		}
+		entry["kind"], entry["streaming"] = entryKind, !completed
 	case "subAgentActivity":
-		ids := codexAgentItemThreads(item)
+		ids := codexAgentThreads(codexAgentItemThreads(item), p.codexRootThread(sid))
 		if len(ids) == 0 {
 			return
 		}
@@ -600,19 +539,7 @@ func (p *nativeProvider) projectCodexItem(sid string, item M, completed bool, pa
 			}
 			p.trackCodexChild(sid, child, card)
 		}
-		entry["id"] = card
-		entry["kind"] = "tool"
-		entry["tool"] = "Agent"
-		entry["codexAgentThreadIds"] = ids
-		entry["title"] = S(item, "agentNickname")
-		if S(entry, "title") == "" {
-			entry["title"] = "Subagent"
-		}
-		state := S(item, "status")
-		if state == "" {
-			state = S(item, "kind")
-		}
-		entry["status"] = providerStatus(state)
+		providerMerge(entry, p.codexAgentActivityEntry(sid, card, child, item, codexAgentItemStatusAt(item), false))
 	case "contextCompaction":
 		if !completed {
 			return
@@ -627,6 +554,42 @@ func (p *nativeProvider) projectCodexItem(sid string, item M, completed bool, pa
 		entry["title"] = kind
 		entry["status"] = status
 		switch kind {
+		case "collabAgentToolCall":
+			at := codexAgentItemStatusAt(item)
+			if tool := S(item, "tool"); tool != "spawnAgent" {
+				entry["tool"], entry["title"], entry["detail"] = "AgentControl", tool, providerPretty(item)
+			} else {
+				prompt := S(item, "prompt")
+				title, _, _ := strings.Cut(prompt, "\n")
+				entry["tool"], entry["title"] = "Agent", providerTruncate(title, 120)
+				entry["detail"], entry["text"], entry["status"] = prompt, S(item, "model"), "running"
+				if ids := codexAgentThreads(codexAgentItemThreads(item), p.codexRootThread(sid)); len(ids) != 0 {
+					entry["codexAgentThreadIds"] = ids
+					if len(ids) == 1 {
+						state := providerMap(providerMap(item["agentsStates"])[ids[0]])
+						providerMerge(entry, codexAgentStatePatch(state, 0, 0))
+					}
+					if track {
+						for _, tid := range ids {
+							p.trackCodexChild(sid, tid, id)
+						}
+					}
+				}
+				if status == "error" {
+					entry["status"] = "error"
+				}
+				if at > 0 {
+					entry["codexAgentStatusAt"] = at
+				}
+			}
+			if track {
+				p.store.patchCodexAgentStates(sid, item, at, 0, func(tid string) string {
+					if r := p.session(sid); r != nil {
+						return r.Parent("child:" + tid)
+					}
+					return ""
+				})
+			}
 		case "commandExecution":
 			entry["tool"] = "command"
 			entry["title"] = S(item, "command")
@@ -647,66 +610,40 @@ func (p *nativeProvider) projectCodexItem(sid string, item M, completed bool, pa
 			entry["title"] = strings.Join(paths, ", ")
 			entry["files"] = paths
 			entry["detail"] = strings.Join(diffs, "\n")
-		case "mcpToolCall":
-			entry["tool"] = "mcp__" + S(item, "server") + "__" + S(item, "tool")
-			entry["title"] = S(item, "server") + " › " + S(item, "tool")
+		case "mcpToolCall", "dynamicToolCall":
+			tool := S(item, "tool")
 			entry["detail"] = providerPretty(item["arguments"])
-			if completed {
-				if item["error"] != nil {
-					entry["status"] = "error"
-					entry["output"] = providerPretty(item["error"])
-				} else if parts := providerRows(providerMap(item["result"])["content"]); len(parts) > 0 {
-					var media, output []string
-					for _, part := range parts {
-						typ := S(part, "type")
-						if typ == "text" {
-							output = append(output, S(part, "text"))
-							continue
-						}
-						output = append(output, "["+typ+"]")
-						if data := S(part, "data"); typ == "image" && data != "" {
-							mime := cmp.Or(S(part, "mimeType"), "image/png")
-							if image := MediaFromBase64(p.data, data, mime); image != "" {
-								media = append(media, image)
-							}
-						}
-					}
-					entry["output"] = strings.Join(output, "\n")
-					if len(media) > 0 {
-						entry["media"] = media
-					}
-				} else if item["result"] != nil {
-					entry["output"] = providerPretty(item["result"])
+			if kind == "dynamicToolCall" {
+				entry["tool"], entry["title"] = "tool", tool
+				if completed {
+					p.setCodexToolOutput(entry, providerRows(item["contentItems"]), false)
 				}
+				break
 			}
-		case "dynamicToolCall":
-			entry["tool"] = "tool"
-			entry["title"] = S(item, "tool")
-			entry["detail"] = providerPretty(item["arguments"])
-			if completed {
-				var output []string
-				for _, part := range providerRows(item["contentItems"]) {
-					if part["text"] != nil {
-						output = append(output, S(part, "text"))
-					} else {
-						output = append(output, "["+S(part, "type")+"]")
-					}
-				}
-				entry["output"] = strings.Join(output, "\n")
+			server := S(item, "server")
+			entry["tool"], entry["title"] = "mcp__"+server+"__"+tool, server+" › "+tool
+			if !completed {
+				break
+			}
+			if item["error"] != nil {
+				entry["status"], entry["output"] = "error", providerPretty(item["error"])
+			} else if parts := providerRows(providerMap(item["result"])["content"]); len(parts) > 0 {
+				p.setCodexToolOutput(entry, parts, true)
+			} else if item["result"] != nil {
+				entry["output"] = providerPretty(item["result"])
 			}
 		case "webSearch":
 			entry["title"] = S(item, "query")
-		case "imageView":
-			entry["title"] = S(item, "path")
-			if image := MediaFromPath(S(item, "path"), ""); image != "" {
-				entry["media"] = []string{image}
+		case "imageView", "imageGeneration":
+			path, data := S(item, "path"), ""
+			if kind == "imageView" {
+				entry["title"] = path
+			} else {
+				entry["tool"], entry["title"], entry["detail"] = "ImageGen", "Generate image", S(item, "revisedPrompt")
+				path, data = S(item, "savedPath"), S(item, "result")
 			}
-		case "imageGeneration":
-			entry["tool"] = "ImageGen"
-			entry["title"] = "Generate image"
-			entry["detail"] = S(item, "revisedPrompt")
-			image := MediaFromPath(S(item, "savedPath"), "")
-			if data := S(item, "result"); image == "" && data != "" {
+			image := MediaFromPath(path, "")
+			if image == "" && data != "" {
 				image = MediaFromBase64(p.data, data, "image/png")
 			}
 			if image != "" {
@@ -716,7 +653,9 @@ func (p *nativeProvider) projectCodexItem(sid string, item M, completed bool, pa
 			entry["detail"] = providerPretty(item)
 		}
 	}
-	add(sid, entry)
+	if entry != nil {
+		add(sid, entry)
+	}
 	if track && completed && (kind == "agentMessage" || kind == "plan") {
 		p.addCodexInlineQuestions(sid, item, parent)
 	}
@@ -725,58 +664,133 @@ func (p *nativeProvider) projectCodexItem(sid string, item M, completed bool, pa
 	}
 }
 
+func (p *nativeProvider) setCodexToolOutput(entry M, parts []M, mcp bool) {
+	var media, output []string
+	for _, part := range parts {
+		kind := S(part, "type")
+		if (mcp && kind == "text") || (!mcp && part["text"] != nil) {
+			output = append(output, S(part, "text"))
+			continue
+		}
+		output = append(output, "["+kind+"]")
+		if data := S(part, "data"); mcp && kind == "image" && data != "" {
+			if image := MediaFromBase64(p.data, data, cmp.Or(S(part, "mimeType"), "image/png")); image != "" {
+				media = append(media, image)
+			}
+		}
+	}
+	entry["output"] = strings.Join(output, "\n")
+	if len(media) > 0 {
+		entry["media"] = media
+	}
+}
+
 func (p *nativeProvider) trackCodexChild(sid, thread, card string) {
+	if thread == "" || thread == p.codexRootThread(sid) {
+		return
+	}
+	p.bindCodexChild(sid, thread, card, false)
+	go p.loadCodexChild(sid, thread, card)
+}
+
+func (p *nativeProvider) bindCodexChild(sid, thread, card string, keepCard bool) string {
 	if r := p.session(sid); r != nil {
-		r.SetParent("child:"+thread, card)
+		key := "child:" + thread
+		if keepCard {
+			card = cmp.Or(r.Parent(key), card)
+		}
+		r.SetParent(key, card)
 	}
 	p.mu.Lock()
 	p.byExternal[thread] = sid
 	p.mu.Unlock()
-	go p.loadCodexChild(sid, thread, card)
+	return card
 }
 func (p *nativeProvider) loadCodexChild(sid, thread, card string) {
-	if rec := p.store.Get(sid); rec != nil && B(rec.Info, "desktop") {
+	if rec := p.store.infoRecord(sid); rec != nil && B(rec.Info, "desktop") {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	p.mu.Lock()
-	w := p.rpc
-	p.mu.Unlock()
+	w := p.currentRPC()
 	if w == nil {
 		return
 	}
-	res, err := w.request(ctx, "thread/read", M{"threadId": thread, "includeTurns": true})
-	if err != nil {
-		return
+	if history, err := w.readCodexThread(ctx, thread, true); err == nil {
+		p.replayCodexManagedTurns(sid, thread, card, providerRows(history["turns"]))
 	}
-	for _, turn := range providerRows(providerMap(res["thread"])["turns"]) {
-		for _, item := range providerRows(turn["items"]) {
-			p.codexItem(sid, item, S(turn, "status") != "inProgress", card)
+}
+
+func (p *nativeProvider) replayCodexManagedTurns(sid, thread, parent string, turns []M) {
+	replayCodexTurns(turns, false, false, func(item M, completed bool) {
+		p.codexManagedItem(sid, thread, parent, item, completed)
+	})
+}
+
+func replayCodexTurns(turns []M, desktop, itemCompletion bool, apply func(M, bool)) {
+	for _, turn := range turns {
+		completed := codexTurnCompletion(turn, itemCompletion)
+		for _, item := range codexTurnItems(turn, desktop) {
+			apply(item, completed(item))
 		}
 	}
 }
-func (p *nativeProvider) codexRequest(sid string, msg M) {
-	params := providerMap(msg["params"])
-	method := S(msg, "method")
-	p.mu.Lock()
-	w := p.rpc
-	p.mu.Unlock()
+
+const codexUserInputRequest = "item/tool/requestUserInput"
+const codexPermissionRequest = "item/permissions/requestApproval"
+
+func (p *nativeProvider) codexRequest(sid, method string, id any, params M) {
+	w := p.currentRPC()
 	if w == nil {
+		return
+	}
+	if sid == "" {
+		_ = w.write(M{"id": id, "error": M{"code": -32601, "message": "Conversation is not attached"}})
 		return
 	}
 	switch method {
 	case "item/commandExecution/requestApproval":
-		p.addPermission(sid, w, msg["id"], method, params, "command", M{"command": S(params, "command"), "description": S(params, "reason")})
+		p.addPermission(sid, w, id, method, params, "command", M{"command": S(params, "command"), "description": S(params, "reason")})
 	case "item/fileChange/requestApproval":
-		p.addPermission(sid, w, msg["id"], method, params, "fileChange", params)
-	case "item/permissions/requestApproval":
-		p.addPermission(sid, w, msg["id"], method, params, "permissions", params)
-	case "item/tool/requestUserInput":
-		p.addPermission(sid, w, msg["id"], method, params, "AskUserQuestion", params)
+		p.addPermission(sid, w, id, method, params, "fileChange", params)
+	case codexPermissionRequest:
+		p.addPermission(sid, w, id, method, params, "permissions", params)
+	case codexUserInputRequest:
+		p.addPermission(sid, w, id, method, params, "AskUserQuestion", params)
 	case "mcpServer/elicitation/request":
-		_ = w.reply(msg["id"], M{"action": "decline", "content": nil, "_meta": nil})
+		_ = w.reply(id, M{"action": "decline", "content": nil, "_meta": nil})
 	default:
-		_ = w.write(M{"id": msg["id"], "error": M{"code": -32601, "message": "Unsupported request: " + method}})
+		_ = w.write(M{"id": id, "error": M{"code": -32601, "message": "Unsupported request: " + method}})
+	}
+}
+
+func codexApprovalOptions() []M {
+	return []M{
+		{"id": "accept", "label": "Allow", "kind": "allow"},
+		{"id": "acceptForSession", "label": "Allow for this session", "kind": "allowAlways"},
+		{"id": "decline", "label": "Reject", "kind": "deny"},
+		{"id": "cancel", "label": "Reject and abort", "kind": "other"},
+	}
+}
+
+func codexConfirmationResponse(method string, request, answers M, choice string, allowed bool) M {
+	switch method {
+	case codexUserInputRequest:
+		mapped := M{}
+		for key, value := range answers {
+			mapped[key] = M{"answers": providerAnswerList(value)}
+		}
+		return M{"answers": mapped}
+	case codexPermissionRequest:
+		result := M{"permissions": M{}, "scope": "turn"}
+		if allowed {
+			result["permissions"] = request["permissions"]
+			if choice == "session" {
+				result["scope"] = "session"
+			}
+		}
+		return result
+	default:
+		return M{"decision": choice}
 	}
 }

@@ -23,18 +23,15 @@ const (
 
 var claudeWorkflowAgentID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,159}$`)
 
-func claudeWorkflowWorkerLogPath(journal, agentID string) string {
-	if journal == "" || !claudeWorkflowAgentID.MatchString(agentID) {
-		return ""
-	}
-	return filepath.Join(filepath.Dir(journal), "agent-"+agentID+".jsonl")
-}
-
-func claudeWorkflowLocalAgentLogPath(agentID string) string {
+func claudeWorkflowAgentLogPath(dir, agentID string) string {
 	if !claudeWorkflowAgentID.MatchString(agentID) {
 		return ""
 	}
-	return filepath.Join("subagents", "agent-"+agentID+".jsonl")
+	return filepath.Join(dir, "agent-"+agentID+".jsonl")
+}
+
+func claudeWorkflowLocalAgentLogPath(agentID string) string {
+	return claudeWorkflowAgentLogPath("subagents", agentID)
 }
 
 type claudeWorkflowActivityCache struct {
@@ -86,13 +83,13 @@ func (cache *claudeWorkflowActivityCache) enrich(sessionDir string, runs []claud
 	for _, active := range []bool{true, false} {
 		for i := range runs {
 			run := &runs[i]
-			journal := claudeWorkflowAgentJournal(run.ID)
+			dir := claudeWorkflowRunDir(run.ID)
 			for j := range run.Workers {
 				worker := &run.Workers[j]
 				if (worker.Status == "running") != active {
 					continue
 				}
-				path := claudeWorkflowWorkerLogPath(journal, worker.ID)
+				path := claudeWorkflowAgentLogPath(dir, worker.ID)
 				if path == "" {
 					continue
 				}
@@ -110,8 +107,9 @@ func (cache *claudeWorkflowActivityCache) enrich(sessionDir string, runs []claud
 		}
 		for i := len(entries) - 1; i >= 0; i-- {
 			entry := entries[i]
-			id := S(entry, "claudeTaskId")
-			if localAgents[id] != S(entry, "id") || id == "" || (claudeWorkflowPhaseState(S(entry, "status")) == claudePhaseRunning) != active {
+			source := claudeWorkflowStoredAgent(entry)
+			id := source.agentID
+			if id == "" || localAgents[id] != S(entry, "id") || (claudeWorkflowPhaseState(source.status) == claudePhaseRunning) != active {
 				continue
 			}
 			path := claudeWorkflowLocalAgentLogPath(id)
@@ -119,19 +117,12 @@ func (cache *claudeWorkflowActivityCache) enrich(sessionDir string, runs []claud
 				continue
 			}
 			activity := read(path, id, active)
-			entry["status"] = activity.status(S(entry, "status"), int64(N(entry, "claudeTaskStatusAt")), B(entry, "claudeTaskResumed"), now)
-			if activity.usage != nil {
-				entry["agentUsage"] = activity.usage
+			entry["status"] = activity.status(source.status, source.statusAt, source.resumed, now)
+			stamp := activity.at
+			if activity.latest == "" {
+				stamp = 0
 			}
-			if activity.prompt != "" && S(entry, "detail") == "" {
-				entry["detail"] = activity.prompt
-			}
-			if activity.latest != "" && (S(entry, "progress") == "" || float64(activity.at) > N(entry, "activityAt")) {
-				entry["progress"] = activity.latest
-				if activity.at > 0 {
-					entry["activityAt"] = activity.at
-				}
-			}
+			updateClaudeWorkflowAgentDetails(entry, activity.prompt, activity.latest, stamp, activity.usage)
 			if activity.result != "" && S(entry, "status") == "done" && S(entry, "output") == "" {
 				entry["output"] = activity.result
 			}
@@ -146,11 +137,11 @@ func (cache *claudeWorkflowActivityCache) agentStatus(source claudeWorkflowAgent
 	if !source.resumed && (!claudeTaskFinished(source.status) || source.statusAt == 0) {
 		return source.status
 	}
-	if source.path == "" {
-		return (claudeWorkflowLogActivity{}).status(source.status, source.statusAt, source.resumed, time.Now())
+	var root *os.Root
+	if source.path != "" {
+		root, _ = os.OpenRoot(source.sessionDir)
 	}
-	root, err := os.OpenRoot(source.sessionDir)
-	if err != nil {
+	if root == nil {
 		return (claudeWorkflowLogActivity{}).status(source.status, source.statusAt, source.resumed, time.Now())
 	}
 	defer root.Close()
@@ -177,12 +168,9 @@ func (p *nativeProvider) applyClaudeAgentStatuses(rec *Record) {
 		if !isClaudeWorkflowAgent(entry) {
 			continue
 		}
-		agentID := S(entry, "claudeTaskId")
-		status := p.claudeWorkflow.agentStatus(claudeWorkflowAgentSource{
-			sessionDir: sessionDir, path: claudeWorkflowLocalAgentLogPath(agentID), agentID: agentID,
-			status: S(entry, "status"), statusAt: int64(N(entry, "claudeTaskStatusAt")), resumed: B(entry, "claudeTaskResumed"),
-		})
-		if status != "" {
+		source := claudeWorkflowStoredAgent(entry)
+		source.sessionDir, source.path = sessionDir, claudeWorkflowLocalAgentLogPath(source.agentID)
+		if status := p.claudeWorkflow.agentStatus(source); status != "" {
 			entry["status"] = status
 		}
 	}
@@ -224,30 +212,31 @@ func claudeWorkflowLocalAgents(entries []M, runs []claudeWorkflowRun) map[string
 }
 
 func readClaudeWorkflowLogActivity(root *os.Root, path, id string, previous claudeWorkflowLogActivity, now time.Time) claudeWorkflowLogActivity {
-	info, err := root.Lstat(path)
-	if err != nil || !info.Mode().IsRegular() {
+	info := claudeWorkflowLogInfo(root, path)
+	if info == nil {
 		return claudeWorkflowLogActivity{checked: now}
 	}
 	if previous.size == info.Size() && previous.modified.Equal(info.ModTime()) {
 		previous.checked = now
 		return previous
 	}
-	file, size := claudeWorkflowOpen(root, path)
+	file, opened, _ := claudeWorkflowOpen(root, path)
 	if file == nil {
 		return previous
 	}
 	defer file.Close()
-	activity := claudeWorkflowLogActivity{size: size, modified: info.ModTime(), checked: now}
-	if size > previous.size {
-		activity.prompt, activity.latest, activity.result, activity.at = previous.prompt, previous.latest, previous.result, previous.at
-		activity.requestAt, activity.endAt = previous.requestAt, previous.endAt
-		activity.usage = previous.usage
+	size := opened.Size()
+	activity := previous
+	if size <= previous.size {
+		activity = claudeWorkflowLogActivity{}
 	}
+	activity.size, activity.modified, activity.checked, activity.active = size, info.ModTime(), now, false
 	if activity.prompt == "" {
 		activity.prompt = claudeWorkflowLogPrompt(io.NewSectionReader(file, 0, min(size, claudeWorkflowPromptBytes)), id)
 	}
-	if tail, partial, err := readClaudeWorkflowRecent(file, size, claudeWorkflowActivityBytes); err == nil {
-		readClaudeWorkflowLogTail(tail, id, &activity, partial)
+	start := max(0, size-claudeWorkflowActivityBytes)
+	if tail, _, err := readClaudeWorkflowWindow(file, start, size); err == nil {
+		readClaudeWorkflowLogTail(tail, id, &activity, start > 0)
 	}
 	return activity
 }
@@ -256,8 +245,8 @@ func claudeWorkflowLogPrompt(input io.Reader, id string) string {
 	scanner := bufio.NewScanner(input)
 	scanner.Buffer(make([]byte, 4<<10), claudeWorkflowPromptBytes+1)
 	for scanner.Scan() {
-		row, blocks, ok := parseClaudeAgentLogLine(scanner.Bytes())
-		if !ok || row.Type != "user" || row.Parent != "" || row.AgentID != "" && row.AgentID != id {
+		row, blocks, ok := parseClaudeAgentLogLine(scanner.Bytes(), id)
+		if !ok || row.Type != "user" || row.Parent != "" {
 			continue
 		}
 		var text []string
@@ -290,16 +279,17 @@ func readClaudeWorkflowLogTail(data []byte, id string, activity *claudeWorkflowL
 		if !bytes.Contains(line, []byte(`"assistant"`)) {
 			continue
 		}
-		row, blocks, ok := parseClaudeAgentLogLine(line)
-		if row.Type != "assistant" || row.AgentID != "" && row.AgentID != id {
+		row, blocks, ok := parseClaudeAgentLogLine(line, id)
+		if row.Type != "assistant" {
 			continue
 		}
 		samples.addRequest(row.Message.ID, row.UUID, row.Message.Usage)
 		if !ok {
 			continue
 		}
+		stamp := claudeWorkflowTimestamp(row.Timestamp)
 		if row.Message.StopReason == "end_turn" {
-			activity.endAt = max(activity.endAt, claudeWorkflowTimestamp(row.Timestamp))
+			activity.endAt = max(activity.endAt, stamp)
 		}
 		for _, block := range blocks {
 			latest := ""
@@ -314,7 +304,7 @@ func readClaudeWorkflowLogTail(data []byte, id string, activity *claudeWorkflowL
 			}
 			if latest != "" {
 				activity.latest = providerTruncate(latest, claudeWorkflowAgentActivityLimit)
-				activity.at = claudeWorkflowTimestamp(row.Timestamp)
+				activity.at = stamp
 			}
 		}
 	}

@@ -1,15 +1,18 @@
 package host
 
 import (
-	"encoding/json"
 	"errors"
+	stdmaps "maps"
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf16"
 	"unicode/utf8"
 )
 
@@ -21,10 +24,8 @@ const storeDeltaInterval = 60 * time.Millisecond
 const storeTruncatedPrefix = "...(beginning truncated)...\n"
 
 type storeDeltaKey struct{ sessionID, entryID, field string }
-type storePendingDelta struct {
-	key  storeDeltaKey
-	text string
-}
+
+var storeStreamLimits = map[string]int{"text": storeMaxText, "output": storeMaxOutput}
 
 type Store struct {
 	mu         sync.RWMutex
@@ -37,10 +38,9 @@ type Store struct {
 	done       chan struct{}
 	closeOnce  sync.Once
 	resumeIDs  []string
-	deltas     map[storeDeltaKey]*storePendingDelta
+	deltas     map[storeDeltaKey]string
 	deltaOrder []storeDeltaKey
 	deltaTimer *time.Timer
-	deltaEpoch uint64
 	closed     bool
 
 	timelineRevision int64
@@ -52,7 +52,7 @@ func OpenStore(directory string) (*Store, error) {
 	if err := os.MkdirAll(directory, 0700); err != nil {
 		return nil, err
 	}
-	s := &Store{directory: directory, records: map[string]*Record{}, dirty: map[string]bool{}, listeners: map[chan M]bool{}, stop: make(chan struct{}), done: make(chan struct{}), deltas: map[storeDeltaKey]*storePendingDelta{}}
+	s := &Store{directory: directory, records: map[string]*Record{}, dirty: map[string]bool{}, listeners: map[chan M]bool{}, stop: make(chan struct{}), done: make(chan struct{}), deltas: map[storeDeltaKey]string{}}
 	files, err := os.ReadDir(directory)
 	if err != nil {
 		return nil, err
@@ -67,8 +67,8 @@ func OpenStore(directory string) (*Store, error) {
 			consoleLogf("[store] Cannot read %s: %v", file.Name(), e)
 			continue
 		}
-		var rec Record
-		if e = json.Unmarshal(raw, &rec); e != nil {
+		rec, e := decodeJSON[Record](raw, nil)
+		if e != nil {
 			consoleLogf("[store] Cannot load %s: %v", file.Name(), e)
 			continue
 		}
@@ -89,42 +89,66 @@ func OpenStore(directory string) (*Store, error) {
 			s.resumeIDs = append(s.resumeIDs, id)
 		}
 		rec.Info["live"] = false
-		if rec.Entries == nil {
-			rec.Entries = []M{}
-		}
-		for _, entry := range rec.Entries {
-			storeLimitEntry(entry)
-		}
 		// Codex Desktop owns its turn independently of this server's lifetime.
 		if !activeDesktop {
 			resetSessionRuntime(&rec, false, nil)
 		}
-		rec.Entries = trimTimeline(rec.Entries, storeMaxEntries)
+		repaired := restoreCodexRootEntries(&rec)
+		if historyImportPending(&rec) && !B(rec.Info, "historyImportPending") {
+			rec.Info["historyImportPending"] = true
+			s.dirty[id] = true
+		}
+		rec.Entries = normalizeTimeline(rec.Entries)
 		s.records[id] = &rec
+		if repaired {
+			s.dirty[id] = true
+			if entry := lastPreviewMessage(rec.Entries); entry != nil {
+				s.setPreviewLocked(&rec, entry, int64(N(entry, "ts")))
+			}
+		}
 	}
 	s.resumeIDs = append(activeDesktopIDs, s.resumeIDs...)
 	go func() {
 		defer close(s.done)
-		t := time.NewTicker(time.Second)
-		defer t.Stop()
-		for {
-			select {
-			case <-t.C:
-				if err := s.Flush(); err != nil {
-					consoleLogf("[store] %v", err)
-				}
-			case <-s.stop:
-				return
+		pollAtInterval(s.stop, time.Second, false, func(bool) bool {
+			if err := s.Flush(); err != nil {
+				consoleLogf("[store] %v", err)
 			}
-		}
+			return true
+		})
 	}()
 	return s, nil
 }
 
+func restoreCodexRootEntries(rec *Record) bool {
+	thread := S(rec.Info, "externalId")
+	if S(rec.Info, "provider") != "codex" || thread == "" {
+		return false
+	}
+	// Older servers could mistake the parent thread for a child after a subagent messaged it.
+	selfCard := "agent:" + thread
+	count, reparented := len(rec.Entries), false
+	rec.Entries = slices.DeleteFunc(rec.Entries, func(entry M) bool {
+		if S(entry, "id") == selfCard {
+			return true
+		}
+		if S(entry, "parent") == selfCard {
+			delete(entry, "parent")
+			reparented = true
+		}
+		return false
+	})
+	return reparented || len(rec.Entries) != count
+}
+
 func activeCodexDesktopRecord(info M) bool {
-	status := S(info, "status")
-	return (status == "running" || status == "waiting") && S(info, "provider") == "codex" &&
+	return busySession(info) && S(info, "provider") == "codex" &&
 		B(info, "desktop") && !B(info, "archived") && desktopThreadID.MatchString(S(info, "externalId"))
+}
+
+func busySession(info M) bool {
+	status := S(info, "status")
+	return status == "running" || status == "waiting"
 }
 
 func resetSessionRuntime(rec *Record, preservePCActivity bool, onEntryChanged func(M)) {
@@ -157,43 +181,45 @@ func resetSessionRuntime(rec *Record, preservePCActivity bool, onEntryChanged fu
 }
 
 func (s *Store) markProviderDisconnected(id string, detach bool) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	rec := s.records[id]
-	if s.closed || rec == nil {
-		return false
-	}
-	status := S(rec.Info, "status")
-	active := status == "running" || status == "waiting" || N(rec.Info, "pending") > 0
-	watchingClaude := !detach && S(rec.Info, "provider") == "claude" && B(rec.Info, "watching")
-	s.flushDeltasLocked(id, "")
-	resetSessionRuntime(rec, watchingClaude, func(entry M) {
-		active = true
-		s.emitLocked(M{"type": "entry", "sessionId": id, "entry": entry})
+	return editStoredRecord(s, id, false, func(rec *Record) bool {
+		if s.closed {
+			return false
+		}
+		active := busySession(rec.Info) || N(rec.Info, "pending") > 0
+		watchingClaude := !detach && S(rec.Info, "provider") == "claude" && B(rec.Info, "watching")
+		s.flushDeltasLocked(id, "")
+		if !watchingClaude {
+			rec.Info["live"] = false
+		}
+		if detach {
+			rec.Info["watching"], rec.Info["status"] = false, "idle"
+		}
+		changed := s.resetSessionRuntimeLocked(id, rec, watchingClaude)
+		return (active || changed) && !watchingClaude
 	})
-	if !watchingClaude {
-		rec.Info["live"] = false
-	}
-	if detach {
-		rec.Info["watching"] = false
-		rec.Info["status"] = "idle"
-	}
-	s.dirty[id] = true
-	s.emitLocked(M{"type": "session", "session": rec.Info})
-	return active && !watchingClaude
+}
+
+func (s *Store) updateCurrentSource(source *Record, provider string, update func(string, *Record) bool) bool {
+	id := S(source.Info, "id")
+	return editStoredRecord(s, id, false, func(rec *Record) bool {
+		return !s.closed && S(rec.Info, "provider") == provider &&
+			S(rec.Info, "externalId") == S(source.Info, "externalId") && update(id, rec)
+	})
 }
 
 func (s *Store) clearUnconfirmedDesktopRuntime(source *Record) {
-	id := S(source.Info, "id")
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	rec := s.records[id]
-	if s.closed || rec == nil || B(rec.Info, "live") || !activeCodexDesktopRecord(rec.Info) || S(rec.Info, "externalId") != S(source.Info, "externalId") {
-		return
-	}
-	resetSessionRuntime(rec, false, func(entry M) { s.emitLocked(M{"type": "entry", "sessionId": id, "entry": entry}) })
-	s.dirty[id] = true
-	s.emitLocked(M{"type": "session", "session": rec.Info})
+	s.updateCurrentSource(source, "codex", func(id string, rec *Record) bool {
+		return !B(rec.Info, "live") && activeCodexDesktopRecord(rec.Info) && s.resetSessionRuntimeLocked(id, rec, false)
+	})
+}
+
+func (s *Store) resetSessionRuntimeLocked(id string, rec *Record, watching bool) (changed bool) {
+	resetSessionRuntime(rec, watching, func(entry M) {
+		changed = true
+		s.emitLocked(M{"type": "entry", "sessionId": id, "entry": entry})
+	})
+	s.publishSessionLocked(id, rec.Info)
+	return changed
 }
 
 func (s *Store) List() []M {
@@ -201,10 +227,23 @@ func (s *Store) List() []M {
 	defer s.mu.RUnlock()
 	return s.listLocked()
 }
+
+func (s *Store) countSessionsBy(field string, liveOnly bool) (int, map[string]int) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	counts := map[string]int{}
+	for _, rec := range s.records {
+		if !liveOnly || B(rec.Info, "live") {
+			counts[S(rec.Info, field)]++
+		}
+	}
+	return len(s.records), counts
+}
+
 func (s *Store) listLocked() []M {
 	out := make([]M, 0, len(s.records))
 	for _, r := range s.records {
-		out = append(out, clone(r.Info))
+		out = append(out, snapshotMap(r.Info))
 	}
 	sort.Slice(out, func(i, j int) bool { return N(out[i], "updatedAt") > N(out[j], "updatedAt") })
 	return out
@@ -212,26 +251,22 @@ func (s *Store) listLocked() []M {
 func (s *Store) Get(id string) *Record {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return snapshotRecord(s.records[id])
+	return snapshotRecord(s.records[id], true)
 }
 
 // Used by routes which only need session metadata, even for very large histories.
 func (s *Store) infoRecord(id string) *Record {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	r := s.records[id]
-	if r == nil {
-		return nil
-	}
-	return &Record{Info: snapshotMap(r.Info), contextReportedAt: r.contextReportedAt}
+	return snapshotRecord(s.records[id], false)
 }
 
-func snapshotRecord(r *Record) *Record {
+func snapshotRecord(r *Record, withTimeline bool) *Record {
 	if r == nil {
 		return nil
 	}
 	result := &Record{Info: snapshotMap(r.Info), contextReportedAt: r.contextReportedAt}
-	if r.Entries != nil {
+	if withTimeline && r.Entries != nil {
 		result.Entries = make([]M, len(r.Entries))
 		for i, entry := range r.Entries {
 			result.Entries[i] = snapshotMap(entry)
@@ -285,49 +320,42 @@ func (s *Store) timelineSnapshot(id string) (*Record, int64) {
 	defer s.mu.Unlock()
 	// Assign revisions to the deltas already reflected in the snapshot's text.
 	s.flushDeltasLocked(id, "")
-	return snapshotRecord(s.records[id]), s.timelineRevision
+	return snapshotRecord(s.records[id], true), s.timelineRevision
 }
 
-func (s *Store) FindExternal(provider, externalID string) *Record {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+func (s *Store) findOrCreateHistory(init M) (rec *Record, pending bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	provider, externalID := S(init, "provider"), S(init, "externalId")
 	for _, r := range s.records {
 		if S(r.Info, "provider") == provider && S(r.Info, "externalId") == externalID {
-			return snapshotRecord(r)
+			pending := historyImportPending(r)
+			return snapshotRecord(r, !pending), pending
 		}
 	}
-	return nil
-}
-
-type historySession struct {
-	id            string
-	live, running bool
+	init["historyImportPending"] = true
+	return s.createLocked(init), true
 }
 
 // History only needs the live session state, even when a transcript has thousands of entries.
-func (s *Store) historySessions(provider string) map[string]historySession {
+func (s *Store) annotateHistory(provider string, rows []M, includeActivity bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	byExternal := make(map[string]historySession)
+	byExternal := make(map[string]M)
 	for _, rec := range s.records {
 		info := rec.Info
 		if S(info, "provider") == provider {
-			byExternal[S(info, "externalId")] = historySession{
-				id: S(info, "id"), live: B(info, "live"),
-				running: S(info, "status") == "running" || S(info, "status") == "waiting",
-			}
+			byExternal[S(info, "externalId")] = info
 		}
 	}
-	return byExternal
-}
-
-func (s *Store) applyHistoryActivity(provider string, rows []M) {
-	byExternal := s.historySessions(provider)
 	for _, row := range rows {
-		if session, ok := byExternal[S(row, "externalId")]; ok {
-			row["sessionId"] = session.id
-			row["live"] = session.live
-			row["running"] = session.running
+		if info := byExternal[S(row, "externalId")]; info != nil {
+			row["sessionId"] = S(info, "id")
+			if includeActivity {
+				row["live"], row["running"] = B(info, "live"), busySession(info)
+			}
+		} else if !includeActivity {
+			row["sessionId"] = nil
 		}
 	}
 }
@@ -339,13 +367,19 @@ func (s *Store) emitLocked(event M) {
 	}
 	for c := range s.listeners {
 		select {
-		case c <- clone(event):
+		case c <- snapshotMap(event):
 		default:
-			close(c)
-			delete(s.listeners, c)
+			s.unsubscribeLocked(c)
 		}
 	}
 }
+func (s *Store) unsubscribeLocked(c chan M) {
+	if s.listeners[c] {
+		delete(s.listeners, c)
+		close(c)
+	}
+}
+
 func (s *Store) Emit(event M) { s.mu.Lock(); defer s.mu.Unlock(); s.emitLocked(event) }
 func (s *Store) Subscribe() (chan M, func()) {
 	c, _, cancel := s.SubscribeSnapshot()
@@ -362,17 +396,11 @@ func (s *Store) SubscribeSnapshot() (chan M, []M, func()) {
 		s.listeners[c] = true
 	}
 	snapshot := s.listLocked()
-	var once sync.Once
-	return c, snapshot, func() {
-		once.Do(func() {
-			s.mu.Lock()
-			defer s.mu.Unlock()
-			if s.listeners[c] {
-				delete(s.listeners, c)
-				close(c)
-			}
-		})
-	}
+	return c, snapshot, sync.OnceFunc(func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.unsubscribeLocked(c)
+	})
 }
 func (s *Store) Create(init M) *Record {
 	s.mu.Lock()
@@ -392,30 +420,48 @@ func (s *Store) createLocked(init M) *Record {
 	}
 	r := &Record{Info: info, Entries: []M{}}
 	s.records[id] = r
-	s.dirty[id] = true
-	s.emitLocked(M{"type": "session", "session": info})
-	return clone(r)
+	s.publishSessionLocked(id, info)
+	return snapshotRecord(r, true)
 }
 func (s *Store) Update(id string, patch M, touch bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.updateLocked(id, patch, touch)
+	s.editRecord(id, func(rec *Record) { s.applyInfoPatchLocked(id, rec, patch, touch) })
 }
 
-func (s *Store) updateLocked(id string, patch M, touch bool) {
-	r := s.records[id]
-	if r == nil {
-		return
+func (s *Store) editRecord(id string, edit func(*Record)) {
+	editStoredRecord(s, id, struct{}{}, func(rec *Record) struct{} {
+		edit(rec)
+		return struct{}{}
+	})
+}
+
+// The callback observes and changes a live record under the store write lock.
+func editStoredRecord[T any](s *Store, id string, missing T, edit func(*Record) T) T {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if rec := s.records[id]; rec != nil {
+		return edit(rec)
 	}
-	var changed detailChange
-	if ctx := providerMap(patch["context"]); len(ctx) > 0 {
-		old := providerMap(r.Info["context"])
-		if N(ctx, "used") != N(old, "used") || N(ctx, "max") != N(old, "max") {
-			changed |= detailUsage
-			r.noteContextMeasurement()
+	return missing
+}
+
+func (s *Store) updatePending(id string, count int, waitWhenPending bool, patch M) {
+	s.editRecord(id, func(rec *Record) {
+		patch["pending"] = count
+		if count > 0 && waitWhenPending {
+			patch["status"] = "waiting"
+		} else if count == 0 && patch["status"] == nil && S(rec.Info, "status") == "waiting" {
+			patch["status"] = "running"
 		}
+		s.applyInfoPatchLocked(id, rec, patch, false)
+	})
+}
+
+func (s *Store) applyInfoPatchLocked(id string, r *Record, patch M, touch bool) {
+	var changed detailChange
+	if ctx := providerMap(patch["context"]); len(ctx) > 0 && r.measureContext(N(ctx, "used"), N(ctx, "max")) {
+		changed |= detailUsage
 	}
-	if before, after := S(r.Info, "status"), S(patch, "status"); (before == "running" || before == "waiting") && (after == "idle" || after == "error") {
+	if after := S(patch, "status"); busySession(r.Info) && (after == "idle" || after == "error") {
 		changed |= detailUsage | detailGit
 	}
 	for k, v := range patch {
@@ -426,18 +472,23 @@ func (s *Store) updateLocked(id string, patch M, touch bool) {
 	if touch {
 		r.Info["updatedAt"] = nowMS()
 	}
-	s.dirty[id] = true
-	s.emitLocked(M{"type": "session", "session": r.Info})
+	s.publishSessionLocked(id, r.Info)
 	s.noteSessionDetails(id, changed)
 }
+
+func (s *Store) publishSessionLocked(id string, info M) {
+	s.dirty[id] = true
+	s.emitLocked(M{"type": "session", "session": info})
+}
+
 func previewMessage(e M) bool {
 	return S(e, "parent") == "" && isTimelineMessage(e) && !B(e, "streaming") && strings.TrimSpace(S(e, "text")) != ""
 }
 
 func lastPreviewMessage(entries []M) M {
-	for i := len(entries) - 1; i >= 0; i-- {
-		if previewMessage(entries[i]) {
-			return entries[i]
+	for _, entry := range slices.Backward(entries) {
+		if previewMessage(entry) {
+			return entry
 		}
 	}
 	return nil
@@ -450,8 +501,7 @@ func (s *Store) setPreviewLocked(r *Record, e M, at int64) {
 	}
 	r.Info["preview"] = next
 	r.Info["updatedAt"] = max(at, int64(N(r.Info, "updatedAt")))
-	s.dirty[S(r.Info, "id")] = true
-	s.emitLocked(M{"type": "session", "session": r.Info})
+	s.publishSessionLocked(S(r.Info, "id"), r.Info)
 }
 
 func (s *Store) touchLocked(r *Record, e M, transcript bool) {
@@ -462,15 +512,10 @@ func (s *Store) touchLocked(r *Record, e M, transcript bool) {
 	if transcript {
 		at = int64(N(e, "ts"))
 		previous := int64(N(r.Info, "updatedAt"))
-		if at < previous {
-			if previous != int64(N(r.Info, "createdAt")) {
-				return
-			}
-			for _, old := range r.Entries {
-				if int64(N(old, "ts")) >= previous && previewMessage(old) {
-					return
-				}
-			}
+		if at < previous && (previous != int64(N(r.Info, "createdAt")) || slices.ContainsFunc(r.Entries, func(old M) bool {
+			return int64(N(old, "ts")) >= previous && previewMessage(old)
+		})) {
+			return
 		}
 	}
 	s.setPreviewLocked(r, e, at)
@@ -493,157 +538,211 @@ func (s *Store) addEntry(id string, entry M, transcript, updatePreview bool) M {
 	defer s.mu.Unlock()
 	return s.addEntryLocked(id, entry, transcript, updatePreview)
 }
+
+func (r *Record) entryIndex(id string) int {
+	if r == nil {
+		return -1
+	}
+	return slices.IndexFunc(r.Entries, func(entry M) bool { return S(entry, "id") == id })
+}
+
+func (r *Record) entry(id string) M {
+	if index := r.entryIndex(id); index >= 0 {
+		return r.Entries[index]
+	}
+	return nil
+}
+
 func (s *Store) addEntryLocked(id string, entry M, transcript, updatePreview bool) M {
 	e := clone(entry)
 	s.flushDeltasLocked(id, "")
 	storeLimitEntry(e)
-	if rec := s.records[id]; rec != nil {
-		e = EnrichEntryMedia(filepath.Dir(s.directory), S(rec.Info, "cwd"), e)
+	r := s.records[id]
+	if r != nil {
+		e = EnrichEntryMedia(filepath.Dir(s.directory), S(r.Info, "cwd"), e)
 	}
 	if S(e, "id") == "" {
 		e["id"] = NewID()
 	}
-	if N(e, "ts") == 0 {
+	providedStamp := N(e, "ts") != 0
+	if !providedStamp {
 		e["ts"] = nowMS()
 	}
 	if S(e, "kind") == "user" && S(e, "messageOrigin") == "" {
 		e["messageOrigin"] = "human"
 	}
-	r := s.records[id]
 	if r == nil {
 		return e
 	}
-	found := false
+	codex := S(r.Info, "provider") == "codex"
+	desktop := codex && !updatePreview
 	var previousDetails detailChange
-	for _, old := range r.Entries {
-		if S(old, "id") == S(e, "id") {
-			previousDetails = sessionEntryDetails(old)
-			if transcript {
+	if old := r.entry(S(e, "id")); old != nil {
+		previousDetails = sessionEntryDetails(old)
+		if transcript {
+			return clone(old)
+		}
+		if desktop {
+			// Desktop may include inherited items in child snapshots.
+			if parent := S(e, "parent"); parent != "" && parent != S(old, "parent") {
 				return clone(old)
 			}
-			if S(r.Info, "provider") == "claude" && claudeWorkflowTool(S(e, "tool")) && S(e, "status") == "running" && S(old, "claudeTaskId") != "" {
-				delete(e, "status")
-				if title := S(e, "title"); title == "Subagent" || title == "Workflow" {
-					delete(e, "title")
-				}
+			if !providedStamp {
+				e["ts"] = old["ts"]
 			}
-			s.flushDeltasLocked(id, S(old, "id"))
-			for k, v := range e {
-				old[k] = v
-			}
-			e = old
-			found = true
-			break
 		}
-	}
-	if !found {
+		if codex {
+			e = protectCodexAgentStatus(old, e)
+		}
+		if desktop && desktopEntryUnchanged(old, e) {
+			return clone(old)
+		}
+		if S(r.Info, "provider") == "claude" && claudeWorkflowTool(S(e, "tool")) && S(e, "status") == "running" && S(old, "claudeTaskId") != "" {
+			delete(e, "status")
+			if title := S(e, "title"); title == "Subagent" || title == "Workflow" {
+				delete(e, "title")
+			}
+		}
+		providerMerge(old, e)
+		e = old
+	} else {
 		r.Entries = append(r.Entries, e)
 	}
 	r.Entries = trimTimeline(r.Entries, storeMaxEntries)
-	s.emitLocked(M{"type": "entry", "sessionId": id, "entry": e})
-	s.noteSessionDetails(id, sessionEntryDetails(e)&^previousDetails)
+	s.publishEntryLocked(id, e, previousDetails)
 	if updatePreview {
 		s.touchLocked(r, e, transcript)
 	}
-	s.dirty[id] = true
 	return clone(e)
 }
+
+func desktopEntryUnchanged(old, incoming M) bool {
+	for key, value := range incoming {
+		if !reflect.DeepEqual(old[key], value) {
+			return false
+		}
+	}
+	return true
+}
+
+func pruneUnchangedSnapshotFields(current, patch M) {
+	stdmaps.DeleteFunc(patch, func(field string, value any) bool {
+		return reflect.DeepEqual(current[field], snapshotValue(value))
+	})
+}
+
 func (s *Store) Patch(id, entryID string, patch M) {
 	s.patchEntry(id, entryID, patch, "")
 }
 func (s *Store) patchEntry(id, entryID string, patch M, expectedStatus string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.patchEntryLocked(id, entryID, patch, expectedStatus)
+	s.editRecord(id, func(rec *Record) { s.patchEntryLocked(id, rec, entryID, patch, expectedStatus) })
 }
-func (s *Store) patchEntryLocked(id, entryID string, patch M, expectedStatus string) {
-	r := s.records[id]
-	if r == nil {
+func (s *Store) patchEntryLocked(id string, r *Record, entryID string, patch M, expectedStatus string) {
+	e := r.entry(entryID)
+	if e == nil || expectedStatus != "" && S(e, "status") != expectedStatus {
 		return
 	}
-	for _, e := range r.Entries {
-		if S(e, "id") == entryID {
-			if expectedStatus != "" && S(e, "status") != expectedStatus {
-				return
-			}
-			previousDetails := sessionEntryDetails(e)
-			s.flushDeltasLocked(id, entryID)
-			for k, v := range patch {
-				e[k] = clone(v)
-			}
-			for k, v := range EnrichEntryMedia(filepath.Dir(s.directory), S(r.Info, "cwd"), e) {
-				e[k] = v
-			}
-			storeLimitEntry(e)
-			s.emitLocked(M{"type": "entry", "sessionId": id, "entry": e})
-			s.noteSessionDetails(id, sessionEntryDetails(e)&^previousDetails)
-			s.touchLocked(r, e, false)
-			s.dirty[id] = true
+	if S(r.Info, "provider") == "codex" {
+		patch = protectCodexAgentStatus(e, patch)
+		if len(patch) == 0 {
 			return
 		}
 	}
-}
-func (s *Store) Delta(id, entryID, field, text string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if text == "" || s.closed || field != "text" && field != "output" {
-		return
+	previousDetails := sessionEntryDetails(e)
+	s.flushDeltasLocked(id, entryID)
+	for k, v := range patch {
+		e[k] = clone(v)
 	}
-	r := s.records[id]
-	if r == nil {
-		return
-	}
-	for _, e := range r.Entries {
-		if S(e, "id") == entryID {
-			limit := storeMaxText
-			if field == "output" {
-				limit = storeMaxOutput
-			}
-			next, clipped := storeClip(S(e, field)+text, limit)
-			e[field] = next
-			s.dirty[id] = true
-			resetKey := storeDeltaKey{id, entryID, ""}
-			if s.deltas[resetKey] == nil {
-				key := storeDeltaKey{id, entryID, field}
-				if clipped {
-					s.flushDeltasLocked(id, entryID)
-					key = resetKey
-					text = ""
-				}
-				if pending := s.deltas[key]; pending != nil {
-					pending.text += text
-				} else {
-					s.deltas[key] = &storePendingDelta{key: key, text: text}
-					s.deltaOrder = append(s.deltaOrder, key)
-				}
-			}
-			s.scheduleDeltasLocked()
-			return
-		}
-	}
-}
-func (s *Store) ReplaceEntries(id string, entries []M) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.replaceEntriesLocked(id, entries)
+	EnrichEntryMedia(filepath.Dir(s.directory), S(r.Info, "cwd"), e)
+	storeLimitEntry(e)
+	s.publishEntryLocked(id, e, previousDetails)
+	s.touchLocked(r, e, false)
 }
 
-func (s *Store) replaceEntriesLocked(id string, entries []M) {
-	if r := s.records[id]; r != nil {
-		s.flushDeltasLocked(id, "")
-		r.Entries = clone(entries)
-		if r.Entries == nil {
-			r.Entries = []M{}
-		}
-		for _, entry := range r.Entries {
-			storeLimitEntry(entry)
-		}
-		r.Entries = trimTimeline(r.Entries, storeMaxEntries)
-		s.dirty[id] = true
-		s.emitLocked(M{"type": "entries_removed", "sessionId": id, "fromId": ""})
-		e := lastPreviewMessage(r.Entries)
-		s.setPreviewLocked(r, e, int64(N(e, "ts")))
+func (s *Store) publishEntryLocked(id string, e M, previousDetails detailChange) {
+	s.emitLocked(M{"type": "entry", "sessionId": id, "entry": e})
+	s.noteSessionDetails(id, sessionEntryDetails(e)&^previousDetails)
+	s.dirty[id] = true
+}
+func (s *Store) Delta(id, entryID, field, text string) {
+	limit := storeStreamLimits[field]
+	if text == "" || limit == 0 {
+		return
 	}
+	s.editRecord(id, func(rec *Record) {
+		if s.closed {
+			return
+		}
+		e := rec.entry(entryID)
+		if e == nil {
+			return
+		}
+		next, clipped := storeClip(S(e, field)+text, limit)
+		e[field] = next
+		s.dirty[id] = true
+		key := storeDeltaKey{sessionID: id, entryID: entryID}
+		if _, resetPending := s.deltas[key]; !resetPending {
+			if clipped {
+				s.flushDeltasLocked(id, entryID)
+				text = ""
+			} else {
+				key.field = field
+			}
+			if _, pending := s.deltas[key]; !pending {
+				s.deltaOrder = append(s.deltaOrder, key)
+			}
+			s.deltas[key] += text
+		}
+		s.scheduleDeltasLocked()
+	})
+}
+func (s *Store) ReplaceEntries(id string, entries []M) {
+	s.editRecord(id, func(rec *Record) { s.replaceEntriesLocked(id, rec, entries) })
+}
+
+func (s *Store) replaceEntriesLocked(id string, rec *Record, entries []M) {
+	s.setTimelineLocked(id, rec, normalizeTimeline(clone(entries)))
+	s.refreshTimelinePreviewLocked(rec)
+}
+
+func normalizeTimeline(entries []M) []M {
+	if entries == nil {
+		return []M{}
+	}
+	for _, entry := range entries {
+		storeLimitEntry(entry)
+	}
+	return trimTimeline(entries, storeMaxEntries)
+}
+
+func (s *Store) setTimelineLocked(id string, r *Record, entries []M) {
+	s.flushDeltasLocked(id, "")
+	r.Entries = entries
+	s.dirty[id] = true
+	s.emitLocked(M{"type": "entries_removed", "sessionId": id, "fromId": ""})
+}
+
+// A nil replacement keeps the row. An empty replacement removes it.
+func (s *Store) rewriteTimelineLocked(id string, rec *Record, replace func(M) []M) {
+	var entries []M
+	for i, entry := range rec.Entries {
+		if replacement := replace(entry); replacement != nil {
+			if entries == nil {
+				entries = append(make([]M, 0, len(rec.Entries)), rec.Entries[:i]...)
+			}
+			entries = append(entries, replacement...)
+		} else if entries != nil {
+			entries = append(entries, entry)
+		}
+	}
+	if entries != nil {
+		s.setTimelineLocked(id, rec, trimTimeline(entries, storeMaxEntries))
+	}
+}
+
+func (s *Store) refreshTimelinePreviewLocked(r *Record) {
+	entry := lastPreviewMessage(r.Entries)
+	s.setPreviewLocked(r, entry, int64(N(entry, "ts")))
 }
 
 func isTimelineMessage(entry M) bool {
@@ -651,25 +750,29 @@ func isTimelineMessage(entry M) bool {
 	return kind == "user" || kind == "assistant"
 }
 
-func trimTimeline(entries []M, limit int) []M {
-	excess := len(entries) - limit
-	if excess <= 0 {
-		return entries
-	}
+// API windows retain all rows with a selected ID, including duplicates in older histories.
+// Storage limits apply to individual rows and protect only parents with nonempty IDs.
+func retainTimeline(entries []M, recent, excess int, groupByID bool, pin func(M) bool) []M {
 	byID := make(map[string]int, len(entries))
 	for i, entry := range entries {
-		if id := S(entry, "id"); id != "" {
+		if id := S(entry, "id"); groupByID || id != "" {
 			byID[id] = i
 		}
 	}
 	protected := make([]bool, len(entries))
-	recentStart := max(0, len(entries)-min(limit, storeRecentActivity))
-	for i, entry := range entries {
-		if i < recentStart && !isTimelineMessage(entry) {
-			continue
+	key := func(i int) int {
+		if groupByID {
+			return byID[S(entries[i], "id")]
 		}
-		for !protected[i] {
-			protected[i] = true
+		return i
+	}
+	keep := func(i int) {
+		for !groupByID || entries[i] != nil {
+			id := key(i)
+			if protected[id] {
+				break
+			}
+			protected[id] = true
 			parent, ok := byID[S(entries[i], "parent")]
 			if !ok {
 				break
@@ -677,12 +780,19 @@ func trimTimeline(entries []M, limit int) []M {
 			i = parent
 		}
 	}
-
-	// Keep recent activity, conversation messages and their ancestors ahead of old diagnostic rows.
+	first := len(entries) - recent
+	for i := first; i < len(entries); i++ {
+		keep(i)
+	}
+	for i, entry := range entries[:first] {
+		if pin(entry) {
+			keep(i)
+		}
+	}
 	kept := entries[:0]
 	for i, entry := range entries {
-		if excess > 0 && !protected[i] {
-			excess--
+		if !protected[key(i)] && (groupByID || excess > 0) {
+			excess = max(0, excess-1)
 			continue
 		}
 		kept = append(kept, entry)
@@ -691,84 +801,55 @@ func trimTimeline(entries []M, limit int) []M {
 	return kept[excess:]
 }
 
+func trimTimeline(entries []M, limit int) []M {
+	excess := len(entries) - limit
+	if excess <= 0 {
+		return entries
+	}
+	return retainTimeline(entries, max(0, min(limit, storeRecentActivity)), excess, false, isTimelineMessage)
+}
+
 func (s *Store) hasEntry(id, entryID string) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if r := s.records[id]; r != nil {
-		for _, entry := range r.Entries {
-			if S(entry, "id") == entryID {
-				return true
-			}
-		}
-	}
-	return false
+	return s.records[id].entryIndex(entryID) >= 0
 }
 
 // Reconcile the visible Desktop history window without discarding earlier turns or local entries.
-func (s *Store) reconcileDesktopEntries(id string, order []string, removed map[string]bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	r := s.records[id]
-	if r == nil || len(r.Entries) == 0 {
-		return
-	}
-	byID := make(map[string]M, len(order))
-	for _, entryID := range order {
-		byID[entryID] = nil
-	}
-	slots := make([]int, 0, len(order))
-	entries := make([]M, 0, len(r.Entries))
-	for _, entry := range r.Entries {
-		entryID := S(entry, "id")
-		if removed[entryID] {
-			continue
+func (s *Store) reconcileDesktopEntries(id string, order []string, byID map[string]M, removed map[string]bool) {
+	s.editRecord(id, func(r *Record) {
+		if len(r.Entries) == 0 {
+			return
 		}
-		if _, tracked := byID[entryID]; tracked && S(entry, "parent") == "" {
-			byID[entryID] = entry
-			slots = append(slots, len(entries))
+		slots := make([]int, 0, len(order))
+		entries := make([]M, 0, len(r.Entries))
+		for _, entry := range r.Entries {
+			entryID := S(entry, "id")
+			if removed[entryID] {
+				continue
+			}
+			if _, tracked := byID[entryID]; tracked && S(entry, "parent") == "" {
+				byID[entryID] = entry
+				slots = append(slots, len(entries))
+			}
+			entries = append(entries, entry)
 		}
-		entries = append(entries, entry)
-	}
-	changed := len(entries) != len(r.Entries)
-	position := 0
-	for _, entryID := range order {
-		if entry := byID[entryID]; entry != nil {
-			index := slots[position]
-			changed = changed || S(entries[index], "id") != entryID
-			entries[index] = entry
-			delete(byID, entryID)
-			position++
+		changed := len(entries) != len(r.Entries)
+		position := 0
+		for _, entryID := range order {
+			if entry := byID[entryID]; entry != nil {
+				index := slots[position]
+				changed = changed || S(entries[index], "id") != entryID
+				entries[index] = entry
+				delete(byID, entryID)
+				position++
+			}
 		}
-	}
-	if changed {
-		s.flushDeltasLocked(id, "")
-		r.Entries = entries
-		s.dirty[id] = true
-		s.emitLocked(M{"type": "entries_removed", "sessionId": id, "fromId": ""})
-	}
-	e := lastPreviewMessage(r.Entries)
-	s.setPreviewLocked(r, e, int64(N(e, "ts")))
-}
-
-func (s *Store) TruncateFrom(id, entryID string) []M {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	r := s.records[id]
-	if r == nil {
-		return nil
-	}
-	for i, e := range r.Entries {
-		if S(e, "id") == entryID {
-			s.flushDeltasLocked(id, "")
-			removed := clone(r.Entries[i:])
-			r.Entries = r.Entries[:i]
-			s.dirty[id] = true
-			s.emitLocked(M{"type": "entries_removed", "sessionId": id, "fromId": entryID})
-			s.setPreviewLocked(r, lastPreviewMessage(r.Entries), nowMS())
-			return removed
+		if changed {
+			s.setTimelineLocked(id, r, entries)
 		}
-	}
-	return nil
+		s.refreshTimelinePreviewLocked(r)
+	})
 }
 
 type transcriptUserRepair struct {
@@ -782,50 +863,23 @@ func (s *Store) repairTranscriptUserEntries(id string, repairs map[string]transc
 	if len(repairs) == 0 {
 		return
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	r := s.records[id]
-	if r == nil {
-		return
-	}
-	existing := make(map[string]bool, len(r.Entries))
-	for _, entry := range r.Entries {
-		existing[S(entry, "id")] = true
-	}
-	entries := make([]M, 0, len(r.Entries))
-	changed := false
-	for _, entry := range r.Entries {
-		repair, match := repairs[S(entry, "id")]
-		if match {
-			if parts := repair.apply(entry, existing); parts != nil {
-				entries = append(entries, parts...)
-				changed = true
-				continue
-			}
+	s.editRecord(id, func(r *Record) {
+		existing := make(map[string]bool, len(r.Entries))
+		for _, entry := range r.Entries {
+			existing[S(entry, "id")] = true
 		}
-		entries = append(entries, entry)
-	}
-	if changed {
-		s.flushDeltasLocked(id, "")
-		r.Entries = trimTimeline(entries, storeMaxEntries)
-		s.dirty[id] = true
-		s.emitLocked(M{"type": "entries_removed", "sessionId": id, "fromId": ""})
-	}
+		s.rewriteTimelineLocked(id, r, func(entry M) []M { return repairs[S(entry, "id")].apply(entry, existing) })
+	})
 }
 
 func (repair transcriptUserRepair) apply(entry M, existing map[string]bool) []M {
 	if S(entry, "kind") != "user" || S(entry, "title") != "From PC" || S(entry, "text") != repair.original || S(entry, "messageOrigin") == "peer" || B(entry, "streaming") {
 		return nil
 	}
-	split := len(repair.parts) > 1
-	if split {
-		for _, part := range repair.parts[1:] {
-			if id := S(part, "id"); id == "" || existing[id] {
-				split = false
-				break
-			}
-		}
-	}
+	split := len(repair.parts) > 1 && !slices.ContainsFunc(repair.parts[1:], func(part M) bool {
+		id := S(part, "id")
+		return id == "" || existing[id]
+	})
 	addImages := len(repair.media) > 0 && !claudeHasReferences(entry["media"])
 	addVideos := len(repair.videos) > 0 && !claudeHasReferences(entry["videos"])
 	if !split && !addImages && !addVideos {
@@ -881,14 +935,11 @@ func (s *Store) Flush() error {
 	defer s.persistMu.Unlock()
 	s.mu.Lock()
 	s.flushDeltasLocked("", "")
-	ids := make([]string, 0, len(s.dirty))
-	for id := range s.dirty {
-		ids = append(ids, id)
-	}
+	ids := slices.Collect(stdmaps.Keys(s.dirty))
 	s.mu.Unlock()
 	for _, id := range ids {
 		s.mu.Lock()
-		record := snapshotRecord(s.records[id])
+		record := snapshotRecord(s.records[id], true)
 		delete(s.dirty, id)
 		s.mu.Unlock()
 		if record != nil {
@@ -909,15 +960,10 @@ func (s *Store) Close() error {
 		<-s.done
 		s.mu.Lock()
 		s.closed = true
-		if s.deltaTimer != nil {
-			s.deltaTimer.Stop()
-			s.deltaTimer = nil
-			s.deltaEpoch++
-		}
+		s.stopDeltaTimerLocked()
 		s.flushDeltasLocked("", "")
 		for listener := range s.listeners {
-			close(listener)
-			delete(s.listeners, listener)
+			s.unsubscribeLocked(listener)
 		}
 		s.mu.Unlock()
 	})
@@ -932,10 +978,7 @@ func storeClip(value string, limit int) (string, bool) {
 	start := len(value)
 	for start > 0 {
 		r, n := utf8.DecodeLastRuneInString(value[:start])
-		cost := 1
-		if r > 0xffff {
-			cost = 2
-		}
+		cost := utf16.RuneLen(r)
 		if units+cost > limit {
 			break
 		}
@@ -948,12 +991,9 @@ func storeClip(value string, limit int) (string, bool) {
 	return storeTruncatedPrefix + value[start:], true
 }
 func storeLimitEntry(entry M) {
-	for _, pair := range []struct {
-		field string
-		limit int
-	}{{"text", storeMaxText}, {"output", storeMaxOutput}} {
-		if value, ok := entry[pair.field].(string); ok {
-			entry[pair.field], _ = storeClip(value, pair.limit)
+	for field, limit := range storeStreamLimits {
+		if value, ok := entry[field].(string); ok {
+			entry[field], _ = storeClip(value, limit)
 		}
 	}
 }
@@ -961,50 +1001,45 @@ func (s *Store) scheduleDeltasLocked() {
 	if s.deltaTimer != nil || s.closed {
 		return
 	}
-	s.deltaEpoch++
-	epoch := s.deltaEpoch
-	s.deltaTimer = time.AfterFunc(storeDeltaInterval, func() {
+	var timer *time.Timer
+	timer = time.AfterFunc(storeDeltaInterval, func() {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		if s.closed || s.deltaEpoch != epoch {
+		if s.deltaTimer != timer {
 			return
 		}
 		s.deltaTimer = nil
 		s.flushDeltasLocked("", "")
 	})
+	s.deltaTimer = timer
 }
 func (s *Store) flushDeltasLocked(sessionID, entryID string) {
 	if len(s.deltas) == 0 {
 		return
 	}
-	remaining := s.deltaOrder[:0]
-	for _, key := range s.deltaOrder {
-		pending := s.deltas[key]
-		if pending == nil {
-			continue
-		}
+	s.deltaOrder = slices.DeleteFunc(s.deltaOrder, func(key storeDeltaKey) bool {
 		if sessionID != "" && key.sessionID != sessionID || entryID != "" && key.entryID != entryID {
-			remaining = append(remaining, key)
-			continue
+			return false
 		}
+		text := s.deltas[key]
 		delete(s.deltas, key)
 		if key.field == "" {
-			if record := s.records[key.sessionID]; record != nil {
-				for _, entry := range record.Entries {
-					if S(entry, "id") == key.entryID {
-						s.emitLocked(M{"type": "entry", "sessionId": key.sessionID, "entry": entry})
-						break
-					}
-				}
+			if entry := s.records[key.sessionID].entry(key.entryID); entry != nil {
+				s.emitLocked(M{"type": "entry", "sessionId": key.sessionID, "entry": entry})
 			}
 		} else {
-			s.emitLocked(M{"type": "delta", "sessionId": key.sessionID, "entryId": key.entryID, "field": key.field, "text": pending.text})
+			s.emitLocked(M{"type": "delta", "sessionId": key.sessionID, "entryId": key.entryID, "field": key.field, "text": text})
 		}
+		return true
+	})
+	if len(s.deltas) == 0 {
+		s.stopDeltaTimerLocked()
 	}
-	s.deltaOrder = remaining
-	if len(s.deltas) == 0 && s.deltaTimer != nil {
+}
+
+func (s *Store) stopDeltaTimerLocked() {
+	if s.deltaTimer != nil {
 		s.deltaTimer.Stop()
 		s.deltaTimer = nil
-		s.deltaEpoch++
 	}
 }

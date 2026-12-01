@@ -2,8 +2,8 @@ package host
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/base64"
-	"encoding/json"
 	"fmt"
 	"io"
 	"mime"
@@ -12,39 +12,44 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
 )
 
-var mediaImages = map[string]string{".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp", ".bmp": "image/bmp", ".svg": "image/svg+xml"}
-var mediaVideos = map[string]string{".mp4": "video/mp4", ".m4v": "video/mp4", ".mov": "video/quicktime", ".webm": "video/webm", ".mkv": "video/x-matroska", ".avi": "video/x-msvideo", ".3gp": "video/3gpp", ".3gpp": "video/3gpp"}
+var mediaFormats = map[string]string{
+	".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif",
+	".webp": "image/webp", ".bmp": "image/bmp", ".svg": "image/svg+xml",
+	".mp4": "video/mp4", ".m4v": "video/mp4", ".mov": "video/quicktime", ".webm": "video/webm",
+	".mkv": "video/x-matroska", ".avi": "video/x-msvideo", ".3gp": "video/3gpp", ".3gpp": "video/3gpp",
+}
 var mediaNonLocal = regexp.MustCompile(`(?i)^(https?|data|content):`)
 var mediaDriveURL = regexp.MustCompile(`^[\\/]+([A-Za-z]:[\\/])`)
+var mediaExternalLink = regexp.MustCompile(`(?i)^(https?|mailto|tel):`)
+var mediaSlashDrive = regexp.MustCompile(`^/[A-Za-z]:`)
 
-const mediaVideoLimit = 512 * 1024 * 1024
+const mediaImageLimit = 40 << 20
+const mediaVideoLimit = 512 << 20
 
 const mediaTextExtensions = " txt md markdown json jsonl yaml yml toml ini cfg conf log csv tsv xml svg html htm css scss js mjs cjs ts tsx jsx py rb go rs java kt kts c h cpp hpp cs swift php sh bash zsh ps1 bat cmd sql gradle properties env gitignore dockerfile makefile lua r dart vue svelte "
 
 func mediaMime(path string) string {
 	ext := strings.ToLower(filepath.Ext(path))
-	if v := mediaImages[ext]; v != "" {
-		return v
-	}
-	if v := mediaVideos[ext]; v != "" {
+	if v := mediaFormats[ext]; v != "" {
 		return v
 	}
 	if strings.Contains(mediaTextExtensions, " "+strings.TrimPrefix(ext, ".")+" ") {
-		if ext == ".json" {
+		switch ext {
+		case ".json":
 			return "application/json"
-		}
-		if ext == ".md" {
+		case ".md":
 			return "text/markdown"
-		}
-		if ext == ".html" || ext == ".htm" {
+		case ".html", ".htm":
 			return "text/html"
+		default:
+			return "text/plain"
 		}
-		return "text/plain"
 	}
 	if v := mime.TypeByExtension(ext); v != "" {
 		return strings.SplitN(v, ";", 2)[0]
@@ -53,8 +58,7 @@ func mediaMime(path string) string {
 }
 func MediaID(path string) string { return base64.RawURLEncoding.EncodeToString([]byte(path)) }
 func mediaPath(raw, cwd string) string {
-	p := strings.TrimSpace(raw)
-	p = strings.TrimPrefix(p, "@")
+	p := strings.TrimPrefix(strings.TrimSpace(raw), "@")
 	if len(p) >= 2 && ((p[0] == '"' && p[len(p)-1] == '"') || (p[0] == '\'' && p[len(p)-1] == '\'')) {
 		p = p[1 : len(p)-1]
 	}
@@ -75,6 +79,10 @@ func mediaPath(raw, cwd string) string {
 	if p[0] == '/' || p[0] == '\\' {
 		p = mediaDriveURL.ReplaceAllString(p, "$1")
 	}
+	return mediaAbsolutePath(p, cwd)
+}
+
+func mediaAbsolutePath(p, cwd string) string {
 	if !filepath.IsAbs(p) {
 		if cwd == "" {
 			return ""
@@ -83,33 +91,37 @@ func mediaPath(raw, cwd string) string {
 	}
 	return filepath.Clean(p)
 }
-func mediaAvailable(path string, video bool) bool {
-	st, err := os.Stat(path)
-	if err != nil || !st.Mode().IsRegular() {
-		return false
-	}
-	limit := int64(40 * 1024 * 1024)
+func mediaFileInfo(path string, video bool) os.FileInfo {
+	limit := int64(mediaImageLimit)
 	if video {
 		limit = mediaVideoLimit
 	}
-	return st.Size() <= limit
+	if st, err := os.Stat(path); err == nil && st.Mode().IsRegular() && st.Size() <= limit {
+		return st
+	}
+	return nil
 }
 func MediaFromPath(raw, cwd string) string {
-	path := mediaPath(raw, cwd)
-	ext := strings.ToLower(filepath.Ext(path))
-	if mediaImages[ext] == "" || ext == ".svg" || !mediaAvailable(path, false) {
-		return ""
-	}
-	return MediaID(path)
+	return localMediaID(mediaPath(raw, cwd), "image")
 }
-func VideoFromPath(raw, cwd string) string {
-	path := mediaPath(raw, cwd)
-	if mediaVideos[strings.ToLower(filepath.Ext(path))] == "" || !mediaAvailable(path, true) {
+func mediaKind(ext string) string {
+	if ext == ".svg" {
 		return ""
 	}
-	return MediaID(path)
+	kind, _, _ := strings.Cut(mediaFormats[ext], "/")
+	return kind
+}
+func localMediaID(path, expected string) string {
+	if mediaKind(strings.ToLower(filepath.Ext(path))) == expected && mediaFileInfo(path, expected == "video") != nil {
+		return MediaID(path)
+	}
+	return ""
 }
 func MediaFromBase64(dataDir, data, contentType string) string {
+	return MediaID(storeBase64Image(dataDir, data, contentType))
+}
+
+func storeBase64Image(dataDir, data, contentType string) string {
 	if at := strings.Index(data, ","); strings.HasPrefix(data, "data:") && at >= 0 {
 		data = data[at+1:]
 	}
@@ -117,12 +129,12 @@ func MediaFromBase64(dataDir, data, contentType string) string {
 		return ""
 	}
 	bytes, err := base64.StdEncoding.DecodeString(data)
-	if err != nil || len(bytes) > 40*1024*1024 {
+	if err != nil || len(bytes) > mediaImageLimit {
 		return ""
 	}
 	ext := ".png"
-	for k, v := range mediaImages {
-		if v == contentType && k != ".svg" {
+	for k, v := range mediaFormats {
+		if v == contentType && strings.HasPrefix(v, "image/") && k != ".svg" {
 			ext = k
 			break
 		}
@@ -132,111 +144,117 @@ func MediaFromBase64(dataDir, data, contentType string) string {
 		return ""
 	}
 	path := filepath.Join(directory, fileDigest(bytes)[:32]+ext)
-	if _, err = os.Stat(path); err != nil {
-		if os.WriteFile(path, bytes, 0600) != nil {
-			return ""
-		}
+	if _, err = os.Stat(path); err != nil && os.WriteFile(path, bytes, 0600) != nil {
+		return ""
 	}
-	return MediaID(path)
+	return path
 }
 
 var mediaQuoted = regexp.MustCompile(`(?:@)?["']([^"'\r\n]+)["']`)
 var mediaMarkdown = regexp.MustCompile(`!?\[[^\]]*\]\(\s*<?([^)>]+)>?\s*\)`)
-var mediaBare = regexp.MustCompile("[^\\s`'\"<>|*?()\\[\\]]+\\.(?i:png|jpe?g|gif|webp|bmp|mp4|m4v|mov|webm|mkv|avi|3gpp?)\\b")
+var mediaBare = regexp.MustCompile("([^\\s`'\"<>|*?()\\[\\]]+\\.(?i:png|jpe?g|gif|webp|bmp|mp4|m4v|mov|webm|mkv|avi|3gpp?))\\b")
+
+type mediaReferences struct{ images, videos []string }
+
+func (refs *mediaReferences) group(kind string) *[]string {
+	switch kind {
+	case "image":
+		return &refs.images
+	case "video":
+		return &refs.videos
+	}
+	return nil
+}
+
+func (refs *mediaReferences) add(path string, limit int) {
+	kind := mediaKind(strings.ToLower(filepath.Ext(path)))
+	if out := refs.group(kind); out != nil && (limit == 0 || len(*out) < limit) && mediaFileInfo(path, kind == "video") != nil {
+		if id := MediaID(path); limit == 0 || !slices.Contains(*out, id) {
+			*out = append(*out, id)
+		}
+	}
+}
+
+func (refs mediaReferences) attach(entry M) M {
+	return refs.write(entry, false)
+}
+
+func (refs mediaReferences) write(entry M, merge bool) M {
+	for _, field := range [...]struct {
+		key string
+		ids []string
+	}{{"media", refs.images}, {"videos", refs.videos}} {
+		ids := field.ids
+		if merge {
+			var existing []string
+			switch entry[field.key].(type) {
+			case []string, []any:
+				existing = providerAnswerList(entry[field.key])
+			}
+			seen := make(map[string]bool, len(existing)+len(ids))
+			for _, id := range existing {
+				seen[id] = true
+			}
+			ids = slices.DeleteFunc(ids, func(id string) bool {
+				duplicate := seen[id]
+				seen[id] = true
+				return duplicate
+			})
+			ids = slices.Concat(existing, ids)
+		}
+		if len(ids) != 0 {
+			entry[field.key] = ids
+		}
+	}
+	return entry
+}
+
+func appendUniqueMedia(ids []string, id string) []string {
+	if id != "" && !slices.Contains(ids, id) {
+		return append(ids, id)
+	}
+	return ids
+}
 
 func MediaInText(text, cwd string) ([]string, []string) {
-	images, videos := []string{}, []string{}
-	seen := map[string]bool{}
-	paths := []string{}
-	for _, re := range []*regexp.Regexp{mediaQuoted, mediaMarkdown} {
+	refs := mediaReferences{[]string{}, []string{}}
+	for _, re := range []*regexp.Regexp{mediaQuoted, mediaMarkdown, mediaBare} {
 		for _, m := range re.FindAllStringSubmatch(text, 64) {
-			paths = append(paths, strings.TrimSpace(m[1]))
+			refs.add(mediaPath(m[1], cwd), 12)
 		}
 	}
-	paths = append(paths, mediaBare.FindAllString(text, 64)...)
-	for _, p := range paths {
-		if id := MediaFromPath(p, cwd); id != "" && !seen[id] && len(images) < 12 {
-			seen[id] = true
-			images = append(images, id)
-		}
-		if id := VideoFromPath(p, cwd); id != "" && !seen[id] && len(videos) < 12 {
-			seen[id] = true
-			videos = append(videos, id)
-		}
-	}
-	return images, videos
+	return refs.images, refs.videos
 }
 func EnrichEntryMedia(dataDir, cwd string, entry M) M {
 	text := S(entry, "text") + "\n" + S(entry, "output") + "\n" + S(entry, "detail") + "\n" + S(entry, "title")
 	images, videos := MediaInText(text, cwd)
+	refs := mediaReferences{images, videos}
 	if strings.EqualFold(S(entry, "tool"), "Read") {
 		paths := append([]string{S(entry, "path"), S(entry, "title")}, providerAnswerList(entry["files"])...)
-		for _, path := range paths {
-			if image := MediaFromPath(path, cwd); image != "" {
-				images = append(images, image)
-			}
-			if video := VideoFromPath(path, cwd); video != "" {
-				videos = append(videos, video)
-			}
+		for _, raw := range paths {
+			refs.add(mediaPath(raw, cwd), 0)
 		}
 	}
-	merge := func(key string, ids []string) {
-		seen := map[string]bool{}
-		out := []string{}
-		switch v := entry[key].(type) {
-		case []string:
-			out = append(out, v...)
-		case []any:
-			for _, x := range v {
-				if s, ok := x.(string); ok {
-					out = append(out, s)
-				}
-			}
-		}
-		for _, v := range out {
-			seen[v] = true
-		}
-		for _, v := range ids {
-			if !seen[v] {
-				out = append(out, v)
-				seen[v] = true
-			}
-		}
-		if len(out) > 0 {
-			entry[key] = out
-		}
-	}
-	merge("media", images)
-	merge("videos", videos)
-	return entry
+	return refs.write(entry, true)
 }
 
 var mediaLineFragment = regexp.MustCompile(`(?i)#L(\d+)(?:-L?\d+)?$`)
 var mediaLineColon = regexp.MustCompile(`^(.*?):(\d+)(?::\d+)?$`)
 
-func mediaResolveLink(raw, cwd string) (string, any) {
+func mediaResolveLink(raw, cwd string) (string, any, os.FileInfo) {
 	p := strings.TrimSpace(raw)
-	if p == "" || regexp.MustCompile(`(?i)^(https?|mailto|tel):`).MatchString(p) {
-		return "", nil
+	if p == "" || mediaExternalLink.MatchString(p) {
+		return "", nil, nil
 	}
 	fileURI := strings.HasPrefix(strings.ToLower(p), "file://")
-	absolute := func(value string) string {
-		if !filepath.IsAbs(value) {
-			if cwd == "" {
-				return ""
-			}
-			value = filepath.Join(cwd, value)
-		}
-		return filepath.Clean(value)
-	}
 	if !fileURI {
-		literal := absolute(p)
-		if _, err := os.Stat(literal); err == nil {
-			return literal, nil
+		literal := mediaAbsolutePath(p, cwd)
+		if st, err := os.Stat(literal); err == nil {
+			return literal, nil, st
 		}
 	}
 	p = strings.TrimPrefix(p, "file://")
-	if regexp.MustCompile(`^/[A-Za-z]:`).MatchString(p) {
+	if mediaSlashDrive.MatchString(p) {
 		p = p[1:]
 	}
 	var line any
@@ -250,27 +268,26 @@ func mediaResolveLink(raw, cwd string) (string, any) {
 			p = decoded
 		}
 	}
-	direct := absolute(p)
-	if _, err := os.Stat(direct); err == nil {
-		return direct, line
+	direct := mediaAbsolutePath(p, cwd)
+	if st, err := os.Stat(direct); err == nil {
+		return direct, line, st
 	}
 	if m := mediaLineColon.FindStringSubmatch(p); m != nil {
-		q := absolute(m[1])
-		if _, err := os.Stat(q); err == nil {
+		q := mediaAbsolutePath(m[1], cwd)
+		if st, err := os.Stat(q); err == nil {
 			n, _ := strconv.Atoi(m[2])
-			return q, n
+			return q, n, st
 		}
 	}
-	return direct, line
+	return direct, line, nil
 }
 func mediaLinkInfo(raw, cwd string) (M, error) {
-	path, line := mediaResolveLink(raw, cwd)
+	path, line, st := mediaResolveLink(raw, cwd)
 	if path == "" {
 		return nil, fileProblem(400, "This link is not a file on the PC")
 	}
 	info := M{"path": path, "name": filepath.Base(path), "line": line, "mime": mediaMime(path), "exists": false, "kind": "missing", "size": 0, "mtime": 0}
-	st, err := os.Stat(path)
-	if err != nil {
+	if st == nil {
 		return info, nil
 	}
 	info["exists"] = true
@@ -283,13 +300,8 @@ func mediaLinkInfo(raw, cwd string) (M, error) {
 		return info, nil
 	}
 	ext := strings.ToLower(filepath.Ext(path))
-	if mediaVideos[ext] != "" {
-		info["kind"] = "video"
-		info["mediaId"] = MediaID(path)
-		return info, nil
-	}
-	if mediaImages[ext] != "" && ext != ".svg" {
-		info["kind"] = "image"
+	if kind := mediaKind(ext); kind != "" {
+		info["kind"] = kind
 		info["mediaId"] = MediaID(path)
 		return info, nil
 	}
@@ -327,7 +339,7 @@ const uploadLimit = 512 * 1024 * 1024
 
 func uploadName(raw string) (string, error) {
 	name := strings.TrimSpace(raw)
-	if name == "" || name == "." || name == ".." || len(name) > 240 || strings.ContainsAny(name, "/\\") {
+	if len(name) > 240 || !relativeFileName(name) {
 		return "", fileProblem(400, "Invalid filename")
 	}
 	if err := fileInput(name); err != nil {
@@ -342,39 +354,44 @@ func uploadStoredName(name string) string {
 		}
 		return r
 	}, name)
-	name = strings.TrimRight(name, ". ")
-	if name == "" {
-		name = "attachment"
-	}
+	name = cmp.Or(strings.TrimRight(name, ". "), "attachment")
 	if fileReservedName.MatchString(name) {
 		name = "_" + name
 	}
 	return name
 }
 func uploadBinary(r *http.Request) bool {
-	return strings.EqualFold(strings.TrimSpace(strings.SplitN(r.Header.Get("Content-Type"), ";", 2)[0]), "application/octet-stream")
+	contentType, _, _ := strings.Cut(r.Header.Get("Content-Type"), ";")
+	return strings.EqualFold(strings.TrimSpace(contentType), "application/octet-stream")
 }
 
-func uploadRequestInfo(r *http.Request) (string, string, error) {
-	name, err := uploadName(r.URL.Query().Get("name"))
+func uploadRequestInfo(r *http.Request) (uploadMetadata, error) {
+	query := r.URL.Query()
+	name, err := uploadName(query.Get("name"))
 	if err != nil {
-		return "", "", err
+		return uploadMetadata{}, err
 	}
-	contentType := r.URL.Query().Get("mime")
+	contentType := query.Get("mime")
 	if contentType == "" {
 		contentType = mediaMime(name)
 	}
 	if len(contentType) > 160 || !uploadMIMEPattern.MatchString(contentType) {
-		return "", "", fileProblem(400, "Invalid file format")
+		return uploadMetadata{}, fileProblem(400, "Invalid file format")
 	}
-	return name, strings.ToLower(contentType), nil
+	return uploadMetadata{Name: name, MIME: strings.ToLower(contentType), Size: -1}, nil
 }
 
-func receiveUpload(dataDir string, r *http.Request) (M, error) {
+func uploadPayloadPath(dir, name string) string {
+	return filepath.Join(dir, "file", uploadStoredName(name))
+}
+
+func uploadMetadataPath(dir string) string { return filepath.Join(dir, "metadata.json") }
+
+func receiveUpload(dataDir string, r *http.Request) (published M, err error) {
 	if !uploadBinary(r) {
-		return nil, fileProblem(415, "Please send files in binary format")
+		return nil, errUploadMediaType
 	}
-	name, contentType, err := uploadRequestInfo(r)
+	meta, err := uploadRequestInfo(r)
 	if err != nil {
 		return nil, err
 	}
@@ -386,44 +403,37 @@ func receiveUpload(dataDir string, r *http.Request) (M, error) {
 	if err = os.MkdirAll(filepath.Join(directory, "file"), 0700); err != nil {
 		return nil, err
 	}
-	success := false
 	defer func() {
-		if !success {
+		if published == nil {
 			_ = os.RemoveAll(directory)
 		}
 	}()
-	path := filepath.Join(directory, "file", uploadStoredName(name))
-	f, err := os.OpenFile(path+".part", os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-	if err != nil {
-		return nil, err
-	}
-	size, copyErr := io.Copy(f, io.LimitReader(r.Body, legacyUploadLimit+1))
-	closeErr := f.Close()
-	if size > legacyUploadLimit {
+	path := uploadPayloadPath(directory, meta.Name)
+	transfer := copyExclusiveFile(path+".part", 0600, io.LimitReader(r.Body, legacyUploadLimit+1))
+	if transfer.size > legacyUploadLimit {
 		return nil, fileProblem(413, "File is too large (up to 50 MB)")
 	}
-	if copyErr != nil {
-		return nil, fileProblem(400, "File transfer interrupted")
+	if transfer.copyError != nil {
+		return nil, errUploadInterrupted
 	}
-	if closeErr != nil {
-		return nil, closeErr
+	if transfer.storageError != nil {
+		return nil, transfer.storageError
 	}
-	if r.ContentLength >= 0 && size != r.ContentLength {
-		return nil, fileProblem(400, "File transfer interrupted")
+	if r.ContentLength >= 0 && transfer.size != r.ContentLength {
+		return nil, errUploadInterrupted
 	}
 	if err = os.Rename(path+".part", path); err != nil {
 		return nil, err
 	}
-	file := M{"id": id, "name": name, "size": size, "mime": contentType}
-	meta, err := json.Marshal(file)
-	if err != nil {
+	return publishUploadMetadata(directory, id, meta, transfer.size)
+}
+
+func publishUploadMetadata(dir, id string, meta uploadMetadata, size int64) (M, error) {
+	metadata := M{"id": id, "name": meta.Name, "mime": meta.MIME, "size": size}
+	if err := atomicJSON(uploadMetadataPath(dir), metadata); err != nil {
 		return nil, err
 	}
-	if err = os.WriteFile(filepath.Join(directory, "metadata.json"), meta, 0600); err != nil {
-		return nil, err
-	}
-	success = true
-	return file, nil
+	return metadata, nil
 }
 func (a *App) attachmentStorage() string {
 	if a.Config.AttachmentStorage != "" {
@@ -434,21 +444,16 @@ func (a *App) attachmentStorage() string {
 
 var attachmentNotFound = fileProblem(404, "Attachment not found. Please choose the file again")
 
-func findUpload(dataDir, id string) (M, error) {
-	directory := filepath.Join(dataDir, "attachments", id)
-	data, err := os.ReadFile(filepath.Join(directory, "metadata.json"))
-	if err != nil {
-		return nil, attachmentNotFound
-	}
-	var meta M
-	if json.Unmarshal(data, &meta) != nil || S(meta, "id") != id {
+func readPublishedUpload(directory, id string) (M, error) {
+	meta, err := readJSONFile[M](uploadMetadataPath(directory))
+	if err != nil || S(meta, "id") != id {
 		return nil, attachmentNotFound
 	}
 	name, err := uploadName(S(meta, "name"))
 	if err != nil {
 		return nil, err
 	}
-	path := filepath.Join(directory, "file", uploadStoredName(name))
+	path := uploadPayloadPath(directory, name)
 	st, err := os.Stat(path)
 	if err != nil || !st.Mode().IsRegular() || st.Size() != int64(N(meta, "size")) || st.Size() > uploadLimit {
 		return nil, attachmentNotFound
@@ -467,6 +472,7 @@ func ResolveUploads(dataDir string, value any, fallback ...string) ([]M, error) 
 		return nil, fileProblem(400, "Up to 10 attachments can be specified")
 	}
 	seen := map[string]bool{}
+	directories := slices.Concat([]string{dataDir}, fallback)
 	for _, raw := range ids {
 		id, ok := raw.(string)
 		if !ok || !uploadIDPattern.MatchString(id) {
@@ -476,13 +482,14 @@ func ResolveUploads(dataDir string, value any, fallback ...string) ([]M, error) 
 			continue
 		}
 		seen[id] = true
-		meta, err := findUpload(dataDir, id)
-		for _, directory := range fallback {
-			if err != attachmentNotFound {
-				break
+		var meta M
+		var err error
+		for i, directory := range directories {
+			if i != 0 && directory == dataDir {
+				continue
 			}
-			if directory != dataDir {
-				meta, err = findUpload(directory, id)
+			if meta, err = readPublishedUpload(filepath.Join(directory, "attachments", id), id); err != attachmentNotFound {
+				break
 			}
 		}
 		if err != nil {
@@ -529,83 +536,70 @@ func boundedRawFileRange(r *http.Request, etag string) bool {
 	return err1 == nil && err2 == nil && start <= end && end-start < rawFilePageLimit
 }
 
+func rawFileRoute(mux *http.ServeMux, pattern string, status int, fn func(*http.Request) (any, error)) {
+	routeResponse(mux, pattern, status, fileError, func(_ http.ResponseWriter, r *http.Request) (any, error) { return fn(r) })
+}
+
+func streamFileRoute(mux *http.ServeMux, pattern string, serve func(http.ResponseWriter, *http.Request) error) {
+	routeResponse(mux, pattern, handlerWritesResponse, fileError, func(w http.ResponseWriter, r *http.Request) (any, error) { return nil, serve(w, r) })
+}
+
 func registerMedia(a *App, mux *http.ServeMux) {
 	storage := a.attachmentStorage()
-	fileRoute(a, mux, "GET /api/file", func(r *http.Request, _ *Record, _ M) (any, error) {
-		cwd := ""
-		if rec := a.Store.infoRecord(r.URL.Query().Get("session")); rec != nil {
-			cwd = S(rec.Info, "cwd")
+	link := func(r *http.Request) (raw, cwd string) {
+		query := r.URL.Query()
+		if rec := a.Store.infoRecord(query.Get("session")); rec != nil {
+			return query.Get("link"), S(rec.Info, "cwd")
 		}
-		return mediaLinkInfo(r.URL.Query().Get("link"), cwd)
+		return query.Get("link"), ""
+	}
+	rawFileRoute(mux, "GET /api/file", http.StatusOK, func(r *http.Request) (any, error) {
+		return mediaLinkInfo(link(r))
 	})
-	mux.HandleFunc("GET /api/file/raw", func(w http.ResponseWriter, r *http.Request) {
-		cwd := ""
-		if rec := a.Store.infoRecord(r.URL.Query().Get("session")); rec != nil {
-			cwd = S(rec.Info, "cwd")
+	streamFileRoute(mux, "GET /api/file/raw", func(w http.ResponseWriter, r *http.Request) error {
+		path, _, st := mediaResolveLink(link(r))
+		missing := fileProblem(404, "File not found")
+		if st == nil || !st.Mode().IsRegular() {
+			return missing
 		}
-		path, _ := mediaResolveLink(r.URL.Query().Get("link"), cwd)
-		st, err := os.Stat(path)
-		if err != nil || !st.Mode().IsRegular() {
-			fileError(w, fileProblem(404, "File not found"))
-			return
-		}
-		f, err := os.Open(path)
+		f, st, err := openRegularFile(path, missing, missing)
 		if err != nil {
-			fileError(w, err)
-			return
+			return err
 		}
 		defer f.Close()
-		st, err = f.Stat()
-		if err != nil || !st.Mode().IsRegular() {
-			fileError(w, fileProblem(404, "File not found"))
-			return
-		}
 		etag := fmt.Sprintf(`"%x-%x"`, st.Size(), st.ModTime().UnixNano())
 		if st.Size() > rawFileLimit && !boundedRawFileRange(r, etag) {
-			fileError(w, fileProblem(413, "File is too large (up to 60 MB)"))
-			return
+			return fileProblem(413, "File is too large (up to 60 MB)")
 		}
 		w.Header().Set("Content-Type", mediaMime(path))
 		w.Header().Set("Content-Disposition", "attachment; filename*=UTF-8''"+url.PathEscape(filepath.Base(path)))
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("ETag", etag)
 		http.ServeContent(w, r, filepath.Base(path), st.ModTime(), io.NewSectionReader(f, 0, st.Size()))
+		return nil
 	})
-	mux.HandleFunc("POST /api/uploads", func(w http.ResponseWriter, r *http.Request) {
-		file, err := receiveUpload(storage, r)
-		if err != nil {
-			fileError(w, err)
-			return
-		}
-		writeJSON(w, 200, file)
+	rawFileRoute(mux, "POST /api/uploads", http.StatusOK, func(r *http.Request) (any, error) {
+		return receiveUpload(storage, r)
 	})
 	registerChunkedUploads(storage, mux)
-	mux.HandleFunc("GET /api/media/{mediaID}", func(w http.ResponseWriter, r *http.Request) {
+	streamFileRoute(mux, "GET /api/media/{mediaID}", func(w http.ResponseWriter, r *http.Request) error {
 		decoded, err := base64.RawURLEncoding.DecodeString(r.PathValue("mediaID"))
-		if err != nil {
-			fileError(w, fileProblem(404, "Image not found"))
-			return
-		}
 		path := string(decoded)
-		if !filepath.IsAbs(path) {
-			fileError(w, fileProblem(404, "Image not found"))
-			return
+		if err != nil || !filepath.IsAbs(path) {
+			return fileProblem(404, "Image not found")
 		}
-		ext := strings.ToLower(filepath.Ext(path))
-		video := mediaVideos[ext] != ""
-		available := (video || mediaImages[ext] != "") && mediaAvailable(path, video)
-		if video && !available {
+		format := mediaFormats[strings.ToLower(filepath.Ext(path))]
+		video := strings.HasPrefix(format, "video/")
+		var st os.FileInfo
+		if format != "" {
+			st = mediaFileInfo(path, video)
+		}
+		if video && st == nil {
 			path = sentVideoFile(a.DataDir, path)
-			available = mediaAvailable(path, true)
+			st = mediaFileInfo(path, true)
 		}
-		if !available {
-			fileError(w, fileProblem(404, "Media file not found"))
-			return
-		}
-		st, err := os.Stat(path)
-		if err != nil {
-			fileError(w, err)
-			return
+		if st == nil {
+			return fileProblem(404, "Media file not found")
 		}
 		w.Header().Set("Content-Type", mediaMime(path))
 		w.Header().Set("Cache-Control", "private, max-age=60")
@@ -613,10 +607,10 @@ func registerMedia(a *App, mux *http.ServeMux) {
 		w.Header().Set("ETag", fmt.Sprintf(`W/"%x-%x"`, st.Size(), st.ModTime().UnixMilli()))
 		f, err := os.Open(path)
 		if err != nil {
-			fileError(w, err)
-			return
+			return err
 		}
 		defer f.Close()
 		http.ServeContent(w, r, filepath.Base(path), st.ModTime(), f)
+		return nil
 	})
 }

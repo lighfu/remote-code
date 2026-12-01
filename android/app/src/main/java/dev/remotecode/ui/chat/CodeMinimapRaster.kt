@@ -26,7 +26,7 @@ internal fun <T> codeMinimapRaster(
         for (index in first until limit) {
             when (markAt(index)) {
                 '+' -> added = true
-                '-' -> removed = true
+                '-', '−' -> removed = true
                 '±' -> { added = true; removed = true }
                 '@' -> metadata = true
             }

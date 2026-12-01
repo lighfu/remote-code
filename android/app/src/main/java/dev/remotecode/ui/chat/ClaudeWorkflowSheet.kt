@@ -47,9 +47,11 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import androidx.compose.runtime.LaunchedEffect
 import dev.remotecode.R
 import dev.remotecode.data.AgentWorkflowCounts
 import dev.remotecode.data.AgentWorkflowRow
@@ -60,6 +62,12 @@ import dev.remotecode.data.agentWorkflow
 import dev.remotecode.data.isAgentTool
 import dev.remotecode.ui.common.relativeTime
 import dev.remotecode.ui.theme.Extra
+import dev.remotecode.data.Repository
+import dev.remotecode.data.ConnectionIdentity
+import dev.remotecode.data.isActiveAgent
+import dev.remotecode.ui.common.UiRead
+import dev.remotecode.data.workflowEntries
+import dev.remotecode.ui.common.pollWhileActive
 
 private const val WorkflowMaxIndent = 5
 private val WorkflowLaneSpacing = 11.dp
@@ -70,15 +78,34 @@ private val WorkflowHeaderHeight = 54.dp
 private val CollapsedWorkflowBranches = listSaver<Set<String>, String>(save = { it.toList() }, restore = { it.toSet() })
 
 @Composable
-internal fun ClaudeWorkflowSheet(
-    entries: List<Entry>,
+internal fun SessionClaudeWorkflowSheet(
+    repo: Repository,
+    sessionId: String,
+    serverIdentity: ConnectionIdentity?,
+    connected: Boolean,
+    running: Boolean,
+    timeline: List<Entry>,
     onDismiss: () -> Unit,
+    canJumpToEntry: (String) -> Boolean,
     onJumpToEntry: (String) -> Unit,
-    canJumpToEntry: (String) -> Boolean = { true },
-    loading: Boolean = false,
-    refreshError: Boolean = false,
     openAgent: OpenAgentAction,
 ) {
+    var snapshot by remember(sessionId, serverIdentity) { mutableStateOf<List<Entry>?>(null) }
+    val reader = remember(sessionId, serverIdentity) { UiRead(R.string.chat_workflow_unavailable) }
+    val latestWorkflow = remember(timeline) { timeline.lastOrNull { it.tool == "Workflow" }?.id }
+    LaunchedEffect(sessionId, serverIdentity, connected, running, latestWorkflow) {
+        if (!connected || serverIdentity == null) return@LaunchedEffect
+        val target = repo.serverAt(serverIdentity) ?: return@LaunchedEffect
+        reader.error = null
+        pollWhileActive({ 2_500 }) {
+            reader.load(clearError = false) { snapshot = repo.api.claudeWorkflow(sessionId, target) }
+            if (reader.error != null || !running && snapshot.orEmpty().none { it.kind == "tool" && it.isActiveAgent }) return@LaunchedEffect
+        }
+    }
+
+    val entries = remember(snapshot, timeline) { workflowEntries(snapshot, timeline) }
+    val unavailable = reader.error != null
+    val loading = connected && serverIdentity != null && snapshot == null && !unavailable
     val workflow = remember(entries) { agentWorkflow(entries) }
     val listState = rememberLazyListState()
     var collapsed by rememberSaveable(stateSaver = CollapsedWorkflowBranches) { mutableStateOf(emptySet<String>()) }
@@ -90,6 +117,104 @@ internal fun ClaudeWorkflowSheet(
         }
     }
 
+    @Composable
+    fun WorkflowNode(row: AgentWorkflowRow) {
+        val entry = row.entry
+        val id = entry.id
+        val isCollapsed = id in collapsed
+        val showDetails = selected == id
+        val colors = MaterialTheme.colorScheme
+        val typography = MaterialTheme.typography
+        val isPhase = entry.tool == "WorkflowPhase"
+        val hasChildren = row.childCount > 0
+        val showStatus = !isPhase || row.state != AgentWorkflowState.UNKNOWN
+        val childCountLabel = if (hasChildren) stringResource(R.string.chat_workflow_children, row.childCount) else null
+        val stateColor = when (row.state) {
+            AgentWorkflowState.ACTIVE -> colors.primary
+            AgentWorkflowState.COMPLETED -> Extra.colors.success
+            AgentWorkflowState.FAILED -> colors.error
+            AgentWorkflowState.CANCELLED, AgentWorkflowState.UNKNOWN -> colors.onSurfaceVariant
+        }
+        val (icon, fallbackTitle) = when (entry.tool) {
+            "Workflow" -> Icons.Rounded.AccountTree to R.string.chat_workflow_title
+            "WorkflowPhase" -> Icons.Rounded.Layers to R.string.chat_workflow_phase
+            else -> Icons.Rounded.SmartToy to R.string.chat_subagent
+        }
+        val title = entry.title?.takeIf { it.isNotBlank() } ?: stringResource(fallbackTitle)
+        val preview = (entry.progress?.takeIf { it.isNotBlank() } ?: entry.output?.takeIf { it.isNotBlank() })
+            ?.takeUnless { it == title }
+        Surface(
+            Modifier.fillMaxWidth().workflowConnectors(row, hasChildren && !isCollapsed, colors.outline.copy(alpha = 0.8f)),
+            shape = RoundedCornerShape(14.dp),
+            color = when {
+                entry.tool == "Workflow" -> colors.surfaceContainerHighest
+                hasChildren || isPhase || showDetails -> colors.surfaceContainerHigh
+                else -> colors.surfaceContainer
+            },
+        ) {
+            Column {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Row(
+                        Modifier.weight(1f)
+                            .clickable(role = Role.Button, onClickLabel = stringResource(R.string.chat_workflow_details), onClick = { selected = if (showDetails) null else id })
+                            .heightIn(min = WorkflowHeaderHeight)
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            icon,
+                            contentDescription = null,
+                            modifier = Modifier.size(20.dp),
+                            tint = stateColor,
+                        )
+                        Column(Modifier.weight(1f)) {
+                            Text(title, style = typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            val labels = listOfNotNull(
+                                if (showStatus) stringResource(agentStateLabel(entry, row.state, workflow = true)) else null,
+                                childCountLabel?.takeIf { isPhase || isCollapsed },
+                                if (row.depth > WorkflowMaxIndent) stringResource(R.string.chat_workflow_depth, row.depth + 1) else null,
+                                entry.activityAt?.takeIf { it > 0 }?.let { relativeTime(it) },
+                            )
+                            if (labels.isNotEmpty()) Text(
+                                labels.joinToString(" · "),
+                                style = typography.labelSmall,
+                                color = if (showStatus) stateColor else colors.onSurfaceVariant,
+                            )
+                            if (!showDetails && preview != null) {
+                                Text(
+                                    preview,
+                                    style = typography.bodySmall,
+                                    color = colors.onSurfaceVariant,
+                                    maxLines = if (entry.tool == "Workflow") 2 else 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            entry.agentUsage?.let { WorkflowUsageLine(it) }
+                        }
+                    }
+                    if (entry.isAgentTool) AgentChatButton(entry, openAgent)
+                    if (childCountLabel != null) {
+                        IconButton(
+                            onClick = { collapsed = if (id in collapsed) collapsed - id else collapsed + id },
+                            modifier = Modifier.semantics { stateDescription = childCountLabel },
+                        ) {
+                            Icon(
+                                if (isCollapsed) Icons.Rounded.ExpandMore else Icons.Rounded.ExpandLess,
+                                stringResource(if (isCollapsed) R.string.chat_workflow_expand_branch else R.string.chat_workflow_collapse_branch),
+                            )
+                        }
+                    }
+                }
+                if (showDetails) {
+                    HorizontalDivider(color = colors.outlineVariant)
+                    val target = listOf(id, row.rootId).firstOrNull(canJumpToEntry)
+                    WorkflowNodeDetails(entry, selectedResult, target?.let { { onJumpToEntry(it) } })
+                }
+            }
+        }
+    }
+
     ChatEntrySheet(onDismiss) {
         Column(Modifier.fillMaxWidth().fillMaxHeight(0.9f)) {
             Row(
@@ -97,13 +222,7 @@ internal fun ClaudeWorkflowSheet(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(
-                        stringResource(R.string.chat_workflow_title),
-                        style = MaterialTheme.typography.headlineSmall,
-                        modifier = Modifier.semantics { heading() },
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    WorkflowHeading(stringResource(R.string.chat_workflow_title), MaterialTheme.typography.headlineSmall)
                     if (groups.isNotEmpty()) WorkflowSummary(workflow.counts)
                 }
                 IconButton(onClick = onDismiss) { Icon(Icons.Rounded.Close, stringResource(R.string.chat_close)) }
@@ -112,7 +231,7 @@ internal fun ClaudeWorkflowSheet(
                 Box(Modifier.fillMaxWidth().padding(28.dp), contentAlignment = Alignment.Center) { LoadingIndicator() }
             } else if (groups.isEmpty()) {
                 Text(
-                    stringResource(if (refreshError) R.string.chat_workflow_unavailable else R.string.chat_workflow_empty),
+                    stringResource(if (unavailable) R.string.chat_workflow_unavailable else R.string.chat_workflow_empty),
                     modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -128,40 +247,24 @@ internal fun ClaudeWorkflowSheet(
                                 Modifier.fillMaxWidth().padding(start = WorkflowFirstLane + WorkflowCardGap, top = 12.dp, bottom = 8.dp),
                                 verticalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
-                                Text(
-                                    group.prompt?.text?.takeIf { it.isNotBlank() }
-                                        ?: stringResource(R.string.chat_workflow_earlier),
-                                    style = MaterialTheme.typography.titleSmall,
-                                    modifier = Modifier.semantics { heading() },
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis,
+                                WorkflowHeading(
+                                    group.prompt?.text?.takeIf { it.isNotBlank() } ?: stringResource(R.string.chat_workflow_earlier),
+                                    MaterialTheme.typography.titleSmall,
                                 )
                                 if (groups.size > 1) WorkflowSummary(group.counts)
                             }
                         }
-                        items(group.rows(collapsed), key = { "workflow-node/${it.entry.id}" }) { row ->
-                            val id = row.entry.id
-                            val showDetails = selected == id
-                            WorkflowNode(
-                                row = row,
-                                isCollapsed = id in collapsed,
-                                showDetails = showDetails,
-                                result = if (showDetails) selectedResult else null,
-                                onToggleBranch = {
-                                    collapsed = if (id in collapsed) collapsed - id else collapsed + id
-                                },
-                                onToggleDetails = { selected = if (showDetails) null else id },
-                                openAgent = openAgent.takeIf { row.entry.isAgentTool },
-                                onJump = if (showDetails) {
-                                    listOf(id, row.rootId).firstOrNull(canJumpToEntry)?.let { target -> { onJumpToEntry(target) } }
-                                } else null,
-                            )
-                        }
+                        items(group.rows(collapsed), key = { "workflow-node/${it.entry.id}" }) { WorkflowNode(it) }
                     }
                 }
             }
         }
     }
+}
+
+@Composable
+private fun WorkflowHeading(text: String, style: TextStyle) {
+    Text(text, style = style, modifier = Modifier.semantics { heading() }, maxLines = 2, overflow = TextOverflow.Ellipsis)
 }
 
 @Composable
@@ -176,108 +279,6 @@ private fun WorkflowSummary(counts: AgentWorkflowCounts) {
         style = MaterialTheme.typography.labelMedium,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
     )
-}
-
-@Composable
-private fun WorkflowNode(
-    row: AgentWorkflowRow,
-    isCollapsed: Boolean,
-    showDetails: Boolean,
-    result: String?,
-    onToggleBranch: () -> Unit,
-    onToggleDetails: () -> Unit,
-    openAgent: OpenAgentAction?,
-    onJump: (() -> Unit)?,
-) {
-    val entry = row.entry
-    val colors = MaterialTheme.colorScheme
-    val typography = MaterialTheme.typography
-    val isPhase = entry.tool == "WorkflowPhase"
-    val hasChildren = row.childCount > 0
-    val showStatus = !isPhase || row.state != AgentWorkflowState.UNKNOWN
-    val showChildCount = hasChildren && (isPhase || isCollapsed)
-    val showDepth = row.depth > WorkflowMaxIndent
-    val childCountLabel = if (hasChildren) stringResource(R.string.chat_workflow_children, row.childCount) else null
-    val stateColor = when (row.state) {
-        AgentWorkflowState.ACTIVE -> colors.primary
-        AgentWorkflowState.COMPLETED -> Extra.colors.success
-        AgentWorkflowState.FAILED -> colors.error
-        AgentWorkflowState.CANCELLED, AgentWorkflowState.UNKNOWN -> colors.onSurfaceVariant
-    }
-    val (icon, fallbackTitle) = when (entry.tool) {
-        "Workflow" -> Icons.Rounded.AccountTree to R.string.chat_workflow_title
-        "WorkflowPhase" -> Icons.Rounded.Layers to R.string.chat_workflow_phase
-        else -> Icons.Rounded.SmartToy to R.string.chat_subagent
-    }
-    val title = entry.title?.takeIf { it.isNotBlank() } ?: stringResource(fallbackTitle)
-    val preview = (entry.progress?.takeIf { it.isNotBlank() } ?: entry.output?.takeIf { it.isNotBlank() })
-        ?.takeUnless { it == title }
-    Surface(
-        Modifier.fillMaxWidth().workflowConnectors(row, hasChildren && !isCollapsed, colors.outline.copy(alpha = 0.8f)),
-        shape = RoundedCornerShape(14.dp),
-        color = when {
-            entry.tool == "Workflow" -> colors.surfaceContainerHighest
-            hasChildren || isPhase || showDetails -> colors.surfaceContainerHigh
-            else -> colors.surfaceContainer
-        },
-    ) {
-        Column {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Row(
-                    Modifier.weight(1f)
-                        .clickable(role = Role.Button, onClickLabel = stringResource(R.string.chat_workflow_details), onClick = onToggleDetails)
-                        .heightIn(min = WorkflowHeaderHeight)
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Icon(
-                        icon,
-                        contentDescription = null,
-                        modifier = Modifier.size(20.dp),
-                        tint = stateColor,
-                    )
-                    Column(Modifier.weight(1f)) {
-                        Text(title, style = typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                        val labels = listOfNotNull(
-                            if (showStatus) stringResource(workflowStateLabel(row)) else null,
-                            if (showChildCount) childCountLabel else null,
-                            if (showDepth) stringResource(R.string.chat_workflow_depth, row.depth + 1) else null,
-                            entry.activityAt?.takeIf { it > 0 }?.let { relativeTime(it) },
-                        )
-                        if (labels.isNotEmpty()) Text(
-                            labels.joinToString(" · "),
-                            style = typography.labelSmall,
-                            color = if (showStatus) stateColor else colors.onSurfaceVariant,
-                        )
-                        if (!showDetails && preview != null) {
-                            Text(
-                                preview,
-                                style = typography.bodySmall,
-                                color = colors.onSurfaceVariant,
-                                maxLines = if (entry.tool == "Workflow") 2 else 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                        entry.agentUsage?.let { WorkflowUsageLine(it) }
-                    }
-                }
-                openAgent?.let { AgentChatButton(entry, it) }
-                if (childCountLabel != null) {
-                    IconButton(onClick = onToggleBranch, modifier = Modifier.semantics { stateDescription = childCountLabel }) {
-                        Icon(
-                            if (isCollapsed) Icons.Rounded.ExpandMore else Icons.Rounded.ExpandLess,
-                            stringResource(if (isCollapsed) R.string.chat_workflow_expand_branch else R.string.chat_workflow_collapse_branch),
-                        )
-                    }
-                }
-            }
-            if (showDetails) {
-                HorizontalDivider(color = colors.outlineVariant)
-                WorkflowNodeDetails(entry, result, onJump)
-            }
-        }
-    }
 }
 
 @Composable
@@ -319,17 +320,6 @@ private fun Modifier.workflowConnectors(row: AgentWorkflowRow, childrenVisible: 
     }.padding(start = inset, bottom = WorkflowRowGap)
 }
 
-private fun workflowStateLabel(row: AgentWorkflowRow): Int = when (row.state) {
-    AgentWorkflowState.ACTIVE -> when (row.entry.status) {
-        "waiting", "pending", "queued", "awaiting_input", "awaiting_approval", "paused" -> R.string.chat_waiting
-        else -> R.string.chat_working
-    }
-    AgentWorkflowState.COMPLETED -> R.string.chat_completed
-    AgentWorkflowState.FAILED -> R.string.chat_failed
-    AgentWorkflowState.CANCELLED -> R.string.chat_entry_extras_012
-    AgentWorkflowState.UNKNOWN -> R.string.chat_workflow_status_unknown
-}
-
 @Composable
 private fun WorkflowNodeDetails(entry: Entry, result: String?, onJump: (() -> Unit)?) {
     val progress = entry.progress?.takeIf { it.isNotBlank() }
@@ -342,13 +332,7 @@ private fun WorkflowNodeDetails(entry: Entry, result: String?, onJump: (() -> Un
         }
         LabeledToolCode(R.string.chat_entry_extras_009, detail, maxHeight = 200, wrapLines = true)
         LabeledToolCode(R.string.chat_entry_extras_005, output, maxHeight = 280, wrapLines = true)
-        if (progress == null && detail == null && output == null) {
-            Text(
-                stringResource(R.string.chat_entry_extras_013),
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
+        if (progress == null && detail == null && output == null) EmptyToolDetails()
         if (onJump != null) {
             FilledTonalButton(onClick = onJump) { Text(stringResource(R.string.chat_workflow_show_entry)) }
         }

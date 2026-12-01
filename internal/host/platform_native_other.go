@@ -22,9 +22,6 @@ func platformDialPipe(path string) (net.Conn, error)       { return net.Dial("un
 func platformCommand(ctx context.Context, path string, args ...string) *exec.Cmd {
 	return exec.CommandContext(ctx, path, args...)
 }
-func HostCommand(ctx context.Context, path string, args ...string) *exec.Cmd {
-	return platformCommand(ctx, path, args...)
-}
 func platformDetached(path string, args ...string) *exec.Cmd { return exec.Command(path, args...) }
 func platformKillProcess(pid int) error {
 	p, e := os.FindProcess(pid)
@@ -46,10 +43,6 @@ func platformPTY(executable, cwd string, cols, rows int, env []string, args ...s
 	return nil, errors.New("interactive terminals require Windows ConPTY")
 }
 
-type platformProcess struct {
-	PID, Parent   uint32
-	Name, Command string
-}
-
 func platformProcesses() ([]platformProcess, error) { return nil, nil }
+func platformProcessCommand(uint32) string          { return "" }
 func runConsoleBridge(args []string) error          { return errors.New("console bridge requires Windows") }

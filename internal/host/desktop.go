@@ -1,6 +1,7 @@
 package host
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -8,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"image/png"
-	"io"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -54,6 +54,7 @@ type desktopBackend struct {
 	captureMethods func([]desktopDisplay) []string
 	frame          func(display string, options desktopFrameOptions) (desktopFrame, error)
 	input          func(desktopInput) error
+	audio          desktopAudioCapture
 }
 
 type desktopFrameOptions struct {
@@ -99,18 +100,12 @@ var desktopCursorState struct {
 }
 
 func parseDesktopFrameQuery(query url.Values) (string, desktopFrameOptions, error) {
-	target := query.Get("display")
-	if target == "" {
-		target = "all"
-	}
+	target := cmp.Or(query.Get("display"), "all")
 	detail, cursor := query.Get("detail"), query.Get("cursor")
-	opts := desktopFrameOptions{capture: query.Get("capture"), codec: query.Get("codec"), highDetail: detail == "high", native: detail == "native", separateCursor: cursor == "separate"}
 	// Older clients requested GDI frames without specifying a capture method.
-	if opts.capture == "" {
-		opts.capture = "gdi"
-	}
-	if opts.codec == "" {
-		opts.codec = "jpeg"
+	opts := desktopFrameOptions{
+		capture: cmp.Or(query.Get("capture"), "gdi"), codec: cmp.Or(query.Get("codec"), "jpeg"),
+		highDetail: detail == "high", native: detail == "native", separateCursor: cursor == "separate",
 	}
 	if len(target) > 256 || (detail != "" && detail != "normal" && !opts.highDetail && !opts.native) ||
 		(opts.capture != "auto" && opts.capture != "gdi" && opts.capture != "dxgi") ||
@@ -188,14 +183,13 @@ func writeDesktopFrameHeaders(h http.Header, frame desktopFrame, codec string) {
 	h.Set("X-Remote-Code-Desktop-Capture", frame.capture)
 	h.Set("X-Remote-Code-Desktop-Frame-Ms", strconv.FormatFloat(float64(frame.elapsed)/float64(time.Millisecond), 'f', 2, 64))
 	h.Set("X-Remote-Code-Desktop-Cursor-Revision", strconv.FormatUint(frame.revision, 10))
-	if frame.cursorPosition != "" {
-		h.Set("X-Remote-Code-Desktop-Cursor-Position", frame.cursorPosition)
-	}
-	if frame.cursor != "" {
-		h.Set("X-Remote-Code-Desktop-Cursor", frame.cursor)
-	}
-	if frame.etag != "" {
-		h.Set("ETag", frame.etag)
+	for _, field := range [...]struct{ name, value string }{
+		{"X-Remote-Code-Desktop-Cursor-Position", frame.cursorPosition},
+		{"X-Remote-Code-Desktop-Cursor", frame.cursor}, {"ETag", frame.etag},
+	} {
+		if field.value != "" {
+			h.Set(field.name, field.value)
+		}
 	}
 	if len(frame.regions) > 0 {
 		h.Set("X-Remote-Code-Desktop-Base-ETag", frame.baseETag)
@@ -224,20 +218,37 @@ func desktopCoordinate(body M, key string) (float64, error) {
 	return value, nil
 }
 
+func desktopCoordinates(body M, xKey, yKey string) (x, y float64, err error) {
+	if x, err = desktopCoordinate(body, xKey); err == nil {
+		y, err = desktopCoordinate(body, yKey)
+	}
+	return
+}
+
+func desktopPositiveInteger(value any) (int64, bool) {
+	n, ok := value.(float64)
+	if !ok || !(n >= 1 && n <= (1<<53)-1) {
+		return 0, false
+	}
+	return int64(n), n == float64(int64(n))
+}
+
+var desktopKeyCodes = map[string]uint16{
+	"enter": 0x0d, "tab": 0x09, "backspace": 0x08, "escape": 0x1b,
+	"left": 0x25, "up": 0x26, "right": 0x27, "down": 0x28, "delete": 0x2e,
+	"printScreen": 0x2c,
+}
+
 func readDesktopInput(w http.ResponseWriter, r *http.Request) (desktopInput, error) {
-	r.Body = http.MaxBytesReader(w, r.Body, 32<<10)
-	defer r.Body.Close()
-	decoder := json.NewDecoder(r.Body)
 	var body M
-	if err := decoder.Decode(&body); err != nil {
-		var tooLarge *http.MaxBytesError
-		if errors.As(err, &tooLarge) {
+	if err := decodeJSONBody(w, r, desktopInputBodyLimit, &body); err != nil {
+		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
 			return desktopInput{}, &HTTPError{http.StatusRequestEntityTooLarge, "Desktop input is too large"}
 		}
+		if err == errTrailingJSON {
+			return desktopInput{}, errors.New("Unexpected data after desktop input")
+		}
 		return desktopInput{}, errors.New("Expected a desktop input object")
-	}
-	if decoder.Decode(new(json.RawMessage)) != io.EOF {
-		return desktopInput{}, errors.New("Unexpected data after desktop input")
 	}
 	return parseDesktopInput(body)
 }
@@ -245,11 +256,11 @@ func readDesktopInput(w http.ResponseWriter, r *http.Request) (desktopInput, err
 func parseDesktopInput(body M) (desktopInput, error) {
 	input := desktopInput{Display: S(body, "display"), Layout: S(body, "layout"), Type: S(body, "type")}
 	if raw, present := body["frameAt"]; present {
-		at, ok := raw.(float64)
-		if !ok || at <= 0 || at > (1<<53)-1 || at != float64(int64(at)) {
+		at, ok := desktopPositiveInteger(raw)
+		if !ok {
 			return input, errors.New("Invalid desktop frame timestamp")
 		}
-		input.FrameAt = int64(at)
+		input.FrameAt = at
 	}
 	if input.Display == "" || len(input.Display) > 256 || input.Layout == "" || len(input.Layout) > 128 {
 		return input, errors.New("Desktop input requires a display and frame layout")
@@ -262,9 +273,7 @@ func parseDesktopInput(body M) (desktopInput, error) {
 		}
 	case "key":
 		input.Key = S(body, "key")
-		switch input.Key {
-		case "enter", "backspace", "tab", "escape", "left", "right", "up", "down", "delete", "altTab", "printScreen":
-		default:
+		if _, ok := desktopKeyCodes[input.Key]; !ok && input.Key != "altTab" {
 			return input, errors.New("Unknown desktop key")
 		}
 	case "cursorClick", "cursorDoubleClick", "cursorRightClick", "cursorScroll", "cursorDragStart", "cursorDragEnd":
@@ -278,19 +287,11 @@ func parseDesktopInput(body M) (desktopInput, error) {
 		input.X, input.Y = x, y
 	case "click", "doubleClick", "rightClick", "drag", "scroll":
 		var err error
-		if input.X, err = desktopCoordinate(body, "x"); err != nil {
-			return input, err
+		if input.X, input.Y, err = desktopCoordinates(body, "x", "y"); err == nil && input.Type == "drag" {
+			input.EndX, input.EndY, err = desktopCoordinates(body, "endX", "endY")
 		}
-		if input.Y, err = desktopCoordinate(body, "y"); err != nil {
+		if err != nil {
 			return input, err
-		}
-		if input.Type == "drag" {
-			if input.EndX, err = desktopCoordinate(body, "endX"); err != nil {
-				return input, err
-			}
-			if input.EndY, err = desktopCoordinate(body, "endY"); err != nil {
-				return input, err
-			}
 		}
 	default:
 		return input, errors.New("Unknown desktop input type")
@@ -313,17 +314,15 @@ func parseDesktopInput(body M) (desktopInput, error) {
 }
 
 func desktopHTTPError(err error) *HTTPError {
-	if errors.Is(err, errDesktopPaused) {
+	switch {
+	case errors.Is(err, errDesktopPaused):
 		return &HTTPError{http.StatusLocked, err.Error()}
-	}
-	if errors.Is(err, errDesktopFramePending) {
+	case errors.Is(err, errDesktopFramePending):
 		return &HTTPError{http.StatusTooManyRequests, err.Error()}
-	}
-	if errors.Is(err, errDesktopDisplayChanged) {
+	case errors.Is(err, errDesktopDisplayChanged):
 		return &HTTPError{http.StatusConflict, err.Error()}
 	}
-	var httpErr *HTTPError
-	if errors.As(err, &httpErr) {
+	if httpErr, ok := errors.AsType[*HTTPError](err); ok {
 		return httpErr
 	}
 	return &HTTPError{http.StatusServiceUnavailable, err.Error()}
@@ -341,6 +340,26 @@ func desktopError(w http.ResponseWriter, r *http.Request, err error) {
 	apiError(w, failure)
 }
 
+func registerDesktopRoute(mux *http.ServeMux, pattern, feature string, supported bool, handler http.HandlerFunc) {
+	if !supported {
+		handler = func(w http.ResponseWriter, _ *http.Request) {
+			apiError(w, &HTTPError{http.StatusNotImplemented, feature + " requires Windows"})
+		}
+	}
+	mux.HandleFunc(pattern, handler)
+}
+
+func registerDesktopJSON(mux *http.ServeMux, pattern, feature string, supported bool, run func(http.ResponseWriter, *http.Request) (any, error)) {
+	registerDesktopRoute(mux, pattern, feature, supported, func(w http.ResponseWriter, r *http.Request) {
+		value, err := run(w, r)
+		if err != nil {
+			desktopError(w, r, err)
+		} else if value != nil {
+			writeJSON(w, http.StatusOK, value)
+		}
+	})
+}
+
 func registerDesktop(mux *http.ServeMux, backend desktopBackend, serverDone ...<-chan struct{}) func() {
 	inputState := desktopInputState{apply: backend.input}
 	var shutdown <-chan struct{}
@@ -349,30 +368,17 @@ func registerDesktop(mux *http.ServeMux, backend desktopBackend, serverDone ...<
 	}
 	captureGate := make(desktopGate, 1)
 	registerDesktopStream(mux, backend, captureGate, shutdown)
-	registerDesktopAudio(mux, backend.supported, captureDesktopAudio, shutdown)
+	registerDesktopAudio(mux, backend.supported && backend.audio != nil, backend.audio, shutdown)
 	registerDesktopMotion(mux, backend.supported, &inputState, shutdown)
-	supported := func(w http.ResponseWriter) bool {
-		if !backend.supported {
-			apiError(w, &HTTPError{http.StatusNotImplemented, "Remote desktop requires Windows"})
-		}
-		return backend.supported
-	}
-	mux.HandleFunc("GET /api/desktop/displays", func(w http.ResponseWriter, r *http.Request) {
-		if !supported(w) {
-			return
-		}
+	registerDesktopJSON(mux, "GET /api/desktop/displays", "Remote desktop", backend.supported, func(_ http.ResponseWriter, _ *http.Request) (any, error) {
 		displays, err := backend.displays()
 		if err != nil {
-			desktopError(w, r, err)
-			return
+			return nil, err
 		}
-		writeJSON(w, http.StatusOK, M{"displays": displays, "layout": desktopLayoutID(displays), "captureMethods": backend.captureMethods(displays),
-			"codecs": []string{"jpeg", "png"}, "touchpad": true, "liveDrag": true, "motionStream": true, "clipboard": true, "audio": true, "nativeResolution": true, "cursorMetadata": true, "conditionalFrames": true, "frameStream": true, "regionFrames": true, "streamBitrate": true, "compressionControls": true})
+		return M{"displays": displays, "layout": desktopLayoutID(displays), "captureMethods": backend.captureMethods(displays),
+			"codecs": []string{"jpeg", "png"}, "touchpad": true, "liveDrag": true, "motionStream": true, "clipboard": true, "audio": true, "nativeResolution": true, "cursorMetadata": true, "conditionalFrames": true, "frameStream": true, "regionFrames": true, "streamBitrate": true, "compressionControls": true}, nil
 	})
-	mux.HandleFunc("GET /api/desktop/frame", func(w http.ResponseWriter, r *http.Request) {
-		if !supported(w) {
-			return
-		}
+	registerDesktopRoute(mux, "GET /api/desktop/frame", "Remote desktop", backend.supported, func(w http.ResponseWriter, r *http.Request) {
 		target, opts, err := parseDesktopFrameQuery(r.URL.Query())
 		if err != nil {
 			desktopError(w, r, err)
@@ -396,10 +402,7 @@ func registerDesktop(mux *http.ServeMux, backend desktopBackend, serverDone ...<
 		w.Header().Set("Content-Length", strconv.Itoa(len(frame.data)))
 		_, _ = w.Write(frame.data)
 	})
-	mux.HandleFunc("POST /api/desktop/input", func(w http.ResponseWriter, r *http.Request) {
-		if !supported(w) {
-			return
-		}
+	registerDesktopRoute(mux, "POST /api/desktop/input", "Remote desktop", backend.supported, func(w http.ResponseWriter, r *http.Request) {
 		input, err := readDesktopInput(w, r)
 		if err != nil {
 			apiError(w, err)

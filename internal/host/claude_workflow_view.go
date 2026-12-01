@@ -12,14 +12,48 @@ const (
 )
 
 func isClaudeWorkflowEntry(entry M) bool {
-	if S(entry, "kind") != "tool" {
-		return false
+	return S(entry, "kind") == "tool" && claudeWorkflowTool(S(entry, "tool"))
+}
+
+func copyClaudeTextFields(dst, src M, limit int, fields ...string) {
+	for _, field := range fields {
+		if value := S(src, field); value != "" {
+			if limit > 0 {
+				value = providerTruncate(value, limit)
+			}
+			dst[field] = value
+		}
 	}
-	switch S(entry, "tool") {
-	case "Agent", "Task", "Workflow":
-		return true
+}
+
+func updateClaudeWorkflowProgress[T int64 | float64](entry M, progress string, stamp T, limit int) {
+	if float64(stamp) > N(entry, "activityAt") || S(entry, "progress") == "" {
+		if progress != "" {
+			if limit > 0 {
+				progress = providerTruncate(progress, limit)
+			}
+			entry["progress"] = progress
+		}
+		if stamp > 0 {
+			entry["activityAt"] = stamp
+		}
 	}
-	return false
+}
+
+func updateClaudeWorkflowAgentDetails(entry M, detail, progress string, stamp int64, usage *claudeWorkflowUsage) {
+	if detail != "" && S(entry, "detail") == "" {
+		entry["detail"] = detail
+	}
+	if usage != nil {
+		entry["agentUsage"] = usage
+	}
+	updateClaudeWorkflowProgress(entry, progress, stamp, 0)
+}
+
+func applyClaudeWorkflowStatus(entry M, status string) {
+	if status != "" && status != "unknown" || S(entry, "status") == "" {
+		entry["status"] = status
+	}
 }
 
 func (a *App) claudeWorkflow(sid string) ([]M, error) {
@@ -61,52 +95,37 @@ func (s *Store) claudeWorkflowSnapshot(sid string) (string, []M, bool) {
 	for _, entry := range record.Entries {
 		id := S(entry, "id")
 		byID[id] = entry
-		if id == "" || !(isClaudeWorkflowEntry(entry) || S(entry, "kind") == "user" && S(entry, "parent") == "") {
+		workflow := isClaudeWorkflowEntry(entry)
+		if id == "" || !(workflow || S(entry, "kind") == "user" && S(entry, "parent") == "") {
 			continue
 		}
-		if S(entry, "kind") == "user" && S(entry, "title") == "From PC" {
-			if text, events := splitClaudeTaskNotifications(S(entry, "text")); len(events) > 0 {
-				if text == "" {
-					continue
-				}
-				entry = snapshotMap(entry)
-				entry["text"] = text
-			}
+		text := claudeStoredTaskNotificationText(entry, nil)
+		if text == "" && S(entry, "text") != "" {
+			continue
 		}
 		projected := M{"id": id, "kind": S(entry, "kind"), "ts": N(entry, "ts")}
-		for _, field := range []string{"parent", "tool", "title", "status", "messageOrigin", "claudeTaskId", "claudeWorkflowRunId"} {
-			if value := S(entry, field); value != "" {
-				projected[field] = value
-			}
+		copyClaudeTextFields(projected, entry, 0, "parent", "tool", "title", "status", "messageOrigin", "claudeTaskId", "claudeWorkflowRunId")
+		if text != "" {
+			projected["text"] = providerTruncate(text, 600)
 		}
-		for _, field := range []string{"detail", "progress", "output", "text"} {
-			if value := S(entry, field); value != "" {
-				limit := 4_000
-				switch {
-				case field == "progress":
-					limit = claudeWorkflowAgentActivityLimit
-				case field == "text":
-					limit = 600
-				case field == "detail" && isClaudeWorkflowAgent(entry):
-					limit = claudeWorkflowAgentDetailLimit
-				case field == "output" && isClaudeWorkflowAgent(entry):
-					limit = claudeWorkflowAgentResultLimit
-				}
-				projected[field] = providerTruncate(value, limit)
-			}
+		copyClaudeTextFields(projected, entry, claudeWorkflowAgentActivityLimit, "progress")
+		if isClaudeWorkflowAgent(entry) {
+			copyClaudeTextFields(projected, entry, claudeWorkflowAgentDetailLimit, "detail")
+			copyClaudeTextFields(projected, entry, claudeWorkflowAgentResultLimit, "output")
+		} else {
+			copyClaudeTextFields(projected, entry, 4_000, "detail", "output")
 		}
 		for _, field := range []string{"streaming", "ok", "claudeTaskResumed"} {
 			if value, ok := entry[field].(bool); ok {
 				projected[field] = value
 			}
 		}
-		if stamp := N(entry, "activityAt"); stamp > 0 {
-			projected["activityAt"] = stamp
+		for _, field := range []string{"activityAt", "claudeTaskStatusAt"} {
+			if stamp := N(entry, field); stamp > 0 {
+				projected[field] = stamp
+			}
 		}
-		if stamp := N(entry, "claudeTaskStatusAt"); stamp > 0 {
-			projected["claudeTaskStatusAt"] = stamp
-		}
-		if isClaudeWorkflowEntry(entry) {
+		if workflow {
 			workByID[id] = projected
 		}
 		entries = append(entries, projected)
@@ -156,12 +175,7 @@ func addClaudeWorkflowTimelineActivity(entries []M, workByID map[string]M) {
 		}
 		if activity != "" {
 			seenActivity[parentID] = true
-			if stamp > N(parent, "activityAt") || S(parent, "progress") == "" {
-				parent["progress"] = providerTruncate(activity, claudeWorkflowAgentActivityLimit)
-				if stamp > 0 {
-					parent["activityAt"] = stamp
-				}
-			}
+			updateClaudeWorkflowProgress(parent, activity, stamp, claudeWorkflowAgentActivityLimit)
 		}
 	}
 }
@@ -180,52 +194,55 @@ func reconcileClaudeWorkflow(entries []M, runs []claudeWorkflowRun) []M {
 		}
 	}
 	for _, run := range runs {
+		prefix := claudeWorkflowEntryPrefix + run.ID
 		root := workflowByRun[run.ID]
 		if root == nil && run.TaskID != "" {
 			root = workflowByTask[run.TaskID]
 			delete(workflowByTask, run.TaskID)
 		}
 		if root == nil {
-			root = M{"id": "claude-workflow:" + run.ID, "kind": "tool", "tool": "Workflow", "ts": run.StartedAt}
+			root = M{"id": prefix, "kind": "tool", "tool": "Workflow", "ts": run.StartedAt}
 			entries = append(entries, root)
 		}
 		if run.Name != "" {
 			root["title"] = providerTruncate(run.Name, 200)
 		}
-		if run.Status != "" && run.Status != "unknown" || S(root, "status") == "" {
-			root["status"] = run.Status
-		}
+		applyClaudeWorkflowStatus(root, run.Status)
 		if run.Summary != "" {
 			root["output"] = providerTruncate(run.Summary, 4_000)
 		}
 		rootID := S(root, "id")
-		prefix := "claude-workflow:" + run.ID
-		phases := make(map[string]M)
-		phaseStates := make(map[string]claudeWorkflowPhaseStates)
+		type workflowPhaseProjection struct {
+			entry  M
+			states claudeWorkflowPhaseStates
+		}
+		phases := make(map[string]*workflowPhaseProjection)
+		phaseFor := func(name string) *workflowPhaseProjection {
+			phase := phases[name]
+			if phase == nil {
+				entry := M{"id": prefix + ":phase:" + name, "kind": "tool", "tool": "WorkflowPhase", "parent": rootID, "title": name, "ts": run.StartedAt}
+				phase = &workflowPhaseProjection{entry: entry}
+				phases[name] = phase
+				entries = append(entries, phase.entry)
+			}
+			return phase
+		}
 		for _, phase := range run.Phases {
 			if phase.Title == "" || phases[phase.Title] != nil {
 				continue
 			}
-			entry := workflowPhase(prefix, rootID, phase.Title, run.StartedAt)
-			entry["detail"] = providerTruncate(phase.Detail, 4_000)
-			phases[phase.Title] = entry
-			entries = append(entries, entry)
+			phaseFor(phase.Title).entry["detail"] = providerTruncate(phase.Detail, 4_000)
 		}
 		for _, worker := range run.Workers {
 			parent := rootID
-			var phase M
+			var phase *workflowPhaseProjection
 			if worker.Phase != "" {
-				phase = phases[worker.Phase]
-				if phase == nil {
-					phase = workflowPhase(prefix, rootID, worker.Phase, run.StartedAt)
-					phases[worker.Phase] = phase
-					entries = append(entries, phase)
-				}
-				parent = S(phase, "id")
+				phase = phaseFor(worker.Phase)
+				parent = S(phase.entry, "id")
 			}
 			entry := agentByTask[worker.ID]
 			if entry == nil {
-				entry = M{"id": prefix + ":agent:" + worker.ID, "kind": "tool", "tool": "Agent", "ts": run.StartedAt}
+				entry = M{"id": prefix + claudeWorkflowEntryAgent + worker.ID, "kind": "tool", "tool": "Agent", "ts": run.StartedAt}
 				entries = append(entries, entry)
 			}
 			if existing := S(entry, "parent"); existing == "" || existing == rootID {
@@ -238,33 +255,18 @@ func reconcileClaudeWorkflow(entries []M, runs []claudeWorkflowRun) []M {
 			if claudeWorkflowAgentID.MatchString(worker.ID) {
 				entry["claudeWorkflowAgentId"] = worker.ID
 			}
-			if worker.Status != "" && worker.Status != "unknown" || S(entry, "status") == "" {
-				entry["status"] = worker.Status
-			}
+			applyClaudeWorkflowStatus(entry, worker.Status)
 			if phase != nil && S(entry, "parent") == parent {
-				phaseStates[worker.Phase] |= claudeWorkflowPhaseState(S(entry, "status"))
+				phase.states |= claudeWorkflowPhaseState(S(entry, "status"))
 			}
-			if worker.Detail != "" && S(entry, "detail") == "" {
-				entry["detail"] = worker.Detail
-			}
-			if worker.Usage != nil {
-				entry["agentUsage"] = worker.Usage
-			}
-			if float64(worker.ActivityAt) > N(entry, "activityAt") || S(entry, "progress") == "" {
-				if worker.Progress != "" {
-					entry["progress"] = worker.Progress
-				}
-				if worker.ActivityAt > 0 {
-					entry["activityAt"] = worker.ActivityAt
-				}
-			}
+			updateClaudeWorkflowAgentDetails(entry, worker.Detail, worker.Progress, worker.ActivityAt, worker.Usage)
 			if worker.Output != "" {
 				entry["output"] = providerTruncate(worker.Output, claudeWorkflowAgentResultLimit)
 			}
 		}
-		for name, states := range phaseStates {
-			if status := states.status(claudeTaskFinished(S(root, "status"))); status != "" {
-				phases[name]["status"] = status
+		for _, phase := range phases {
+			if status := phase.states.status(claudeTaskFinished(S(root, "status"))); status != "" {
+				phase.entry["status"] = status
 			}
 		}
 	}
@@ -284,9 +286,10 @@ const (
 )
 
 func claudeWorkflowPhaseState(status string) claudeWorkflowPhaseStates {
-	switch status {
-	case "running", "pending", "waiting", "queued", "awaiting_input", "awaiting_approval", "paused":
+	if status != "starting" && claudeAgentActive(status) {
 		return claudePhaseRunning
+	}
+	switch status {
 	case "error":
 		return claudePhaseFailed
 	case "cancelled", "declined":
@@ -313,8 +316,4 @@ func (states claudeWorkflowPhaseStates) status(runFinished bool) string {
 	default:
 		return ""
 	}
-}
-
-func workflowPhase(prefix, parent, name string, startedAt int64) M {
-	return M{"id": prefix + ":phase:" + name, "kind": "tool", "tool": "WorkflowPhase", "parent": parent, "title": name, "ts": startedAt}
 }

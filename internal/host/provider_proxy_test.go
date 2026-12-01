@@ -27,8 +27,12 @@ func init() {
 			if err = ws.ReadJSON(&m); err != nil {
 				os.Exit(0)
 			}
-			if S(m, "method") == "exit" {
+			switch S(m, "method") {
+			case "exit":
 				os.Exit(7)
+			case "malformed":
+				_ = ws.WriteMessage(websocket.TextMessage, []byte("{malformed WS frame"))
+				continue
 			}
 			_ = ws.WriteJSON(M{"id": m["id"], "result": M{"echo": providerMap(m["params"])["payload"]}})
 		}
@@ -62,5 +66,19 @@ func TestSharedDaemonWebSocketOverNativeStdio(t *testing.T) {
 	}
 	if _, err = wire.request(ctx, "exit", M{}); err == nil {
 		t.Fatal("proxy process exit was not propagated")
+	}
+	malformed, err := startProviderProxy(ctx, exe, func(M) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer malformed.close()
+	_, _ = malformed.request(ctx, "malformed", M{})
+	select {
+	case <-malformed.done:
+		if malformed.exitErr.Error() != "Invalid JSON from shared daemon" {
+			t.Fatalf("malformed proxy frame exit: %v", malformed.exitErr)
+		}
+	case <-ctx.Done():
+		t.Fatal("malformed proxy frame should close the wire")
 	}
 }

@@ -25,13 +25,13 @@ func providerModes(name string) []M {
 }
 
 type providerSide struct {
-	mu   sync.Mutex
-	text strings.Builder
-	onText func(string)
+	mu       sync.Mutex
+	text     strings.Builder
+	onText   func(string)
 	lastSent time.Time
-	done chan error
-	once sync.Once
-	wire *providerWire
+	done     chan error
+	once     sync.Once
+	wire     *providerWire
 }
 
 func (p *nativeProvider) codexSideQuestion(ctx context.Context, rec *Record, body M) (any, error) {
@@ -106,23 +106,18 @@ func (p *nativeProvider) codexSideQuestion(ctx context.Context, rec *Record, bod
 		return nil, errors.New("Agent process exited before answering the quick question")
 	}
 }
-func (p *nativeProvider) codexSideMessage(msg M, params M) bool {
+func (p *nativeProvider) codexSideMessage(method string, msg M, params M) bool {
 	p.mu.Lock()
 	side := p.sides[S(params, "threadId")]
 	p.mu.Unlock()
 	if side == nil {
 		return false
 	}
-	method := S(msg, "method")
 	if id := msg["id"]; id != nil {
 		// Side turns cannot run tools or wait for the main conversation's approval.
 		switch method {
-		case "item/commandExecution/requestApproval", "item/fileChange/requestApproval":
-			_ = side.wire.reply(id, M{"decision": "decline"})
-		case "item/permissions/requestApproval":
-			_ = side.wire.reply(id, M{"permissions": M{}, "scope": "turn"})
-		case "item/tool/requestUserInput":
-			_ = side.wire.reply(id, M{"answers": M{}})
+		case "item/commandExecution/requestApproval", "item/fileChange/requestApproval", codexPermissionRequest, codexUserInputRequest:
+			_ = side.wire.reply(id, codexConfirmationResponse(method, nil, nil, "decline", false))
 		case "mcpServer/elicitation/request":
 			_ = side.wire.reply(id, M{"action": "decline", "content": nil, "_meta": nil})
 		default:
