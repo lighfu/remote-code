@@ -25,7 +25,7 @@ func fileFixture(t *testing.T) (string, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return real, path
+	return real, filepath.Join(real, filepath.Base(path))
 }
 func TestProjectSavePreservesEncodingAndRejectsStaleRevision(t *testing.T) {
 	root, path := fileFixture(t)
