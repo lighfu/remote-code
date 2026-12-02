@@ -43,6 +43,8 @@ try {
         Start-Sleep -Milliseconds 100
     }
     if (!$healthy) { throw 'Native server did not become healthy.' }
+    $listeners = @(Get-NetTCPConnection -OwningProcess $child.Id -LocalPort $port -State Listen)
+    if ($listeners.Count -ne 1 -or $listeners[0].LocalAddress -cne '127.0.0.1') { throw 'LAN-disabled server must listen only on 127.0.0.1.' }
     $app = Invoke-RestMethod "http://127.0.0.1:$port/api/app" -Headers @{ Authorization="Bearer $token" } -TimeoutSec 2
     if (!$app.available -or $app.sha256 -notmatch '\A[a-f0-9]{64}\z') { throw 'Bundled APK metadata unavailable.' }
     $apkPath = Join-Path $fixture 'downloaded.apk'

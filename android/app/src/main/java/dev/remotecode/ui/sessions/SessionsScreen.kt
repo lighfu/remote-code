@@ -1,6 +1,11 @@
 package dev.remotecode.ui.sessions
 
 import dev.remotecode.R
+import dev.remotecode.ui.common.launchSnackbarRequest
+import dev.remotecode.ui.common.runUiRequest
+import dev.remotecode.ui.common.ButtonIconLabel
+import dev.remotecode.ui.common.ConnectedToggleGroup
+import dev.remotecode.ui.chat.ConversationRenameDialog
 
 import dev.remotecode.i18n.appString
 import androidx.compose.ui.res.stringResource
@@ -13,7 +18,6 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -39,7 +43,6 @@ import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.Unarchive
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
 import androidx.compose.material3.Button
 import androidx.compose.material3.ListItem
@@ -52,13 +55,10 @@ import androidx.compose.material3.LargeFlexibleTopAppBar
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialShapes
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SegmentedListItem
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.ToggleFloatingActionButton
 import androidx.compose.material3.ToggleFloatingActionButtonDefaults.animateIcon
 import androidx.compose.material3.TopAppBarDefaults
@@ -91,10 +91,13 @@ import dev.remotecode.RemoteCodeApp
 import dev.remotecode.data.ConnState
 import dev.remotecode.data.Providers
 import dev.remotecode.data.ServerConfig
-import dev.remotecode.data.connectionIdentity
 import dev.remotecode.data.routeLabel
 import dev.remotecode.data.SessionInfo
 import dev.remotecode.ui.common.ProviderBadge
+import dev.remotecode.ui.common.BrandIcon
+import dev.remotecode.ui.common.ConfirmationDialog
+import dev.remotecode.ui.common.SegmentedRow
+import dev.remotecode.ui.common.ShapedDecorativeIcon
 import dev.remotecode.ui.common.relativeTime
 import dev.remotecode.ui.common.shortPath
 import dev.remotecode.ui.common.statusLabel
@@ -152,33 +155,32 @@ fun SessionsScreen(
 
     fun act(block: suspend (ServerConfig) -> Unit) {
         val target = sessionTarget() ?: return
-        scope.launch {
-            runCatching { block(target) }.onFailure { snackbar.showSnackbar(it.message ?: appString(R.string.screen_sessions_001)) }
-        }
+        scope.launchSnackbarRequest(snackbar, R.string.screen_sessions_001) { block(target) }
     }
 
     // 取り消し猶予中の削除を一覧から隠す。
     val pendingDelete = remember { androidx.compose.runtime.mutableStateListOf<String>() }
     val swipeHaptics = dev.remotecode.ui.common.rememberHaptics()
 
+    suspend fun offerUndo(label: Int, title: String): Boolean {
+        snackbar.currentSnackbarData?.dismiss()
+        return snackbar.showSnackbar(
+            appString(label, title), actionLabel = appString(R.string.screen_sessions_004),
+            duration = androidx.compose.material3.SnackbarDuration.Long,
+        ) == androidx.compose.material3.SnackbarResult.ActionPerformed
+    }
+
     fun swipeArchive(s: SessionInfo) {
         val target = sessionTarget() ?: return
         val to = !s.archived
         swipeHaptics.confirm()
         scope.launch {
-            try {
-                repo.api.patch(s.id, archived = to, expectedServer = target)
-            } catch (e: Exception) {
-                snackbar.showSnackbar(e.message ?: appString(R.string.screen_sessions_001))
+            runUiRequest(R.string.screen_sessions_001, catchCancellation = true, onError = {
+                snackbar.showSnackbar(it)
                 return@launch
-            }
-            snackbar.currentSnackbarData?.dismiss()
-            val r = snackbar.showSnackbar(
-                if (to) appString(R.string.screen_sessions_002, s.title) else appString(R.string.screen_sessions_003, s.title),
-                actionLabel = appString(R.string.screen_sessions_004),
-                duration = androidx.compose.material3.SnackbarDuration.Long,
-            )
-            if (r == androidx.compose.material3.SnackbarResult.ActionPerformed) {
+            }) { repo.api.patch(s.id, archived = to, expectedServer = target) }
+            val label = if (to) R.string.screen_sessions_002 else R.string.screen_sessions_003
+            if (offerUndo(label, s.title)) {
                 runCatching { repo.api.patch(s.id, archived = !to, expectedServer = target) }.onFailure { snackbar.showSnackbar(it.message ?: appString(R.string.screen_sessions_005)) }
             }
         }
@@ -190,13 +192,8 @@ fun SessionsScreen(
         swipeHaptics.reject()
         pendingDelete += s.id
         scope.launch {
-            snackbar.currentSnackbarData?.dismiss()
             val undone = try {
-                snackbar.showSnackbar(
-                    appString(R.string.screen_sessions_006, s.title),
-                    actionLabel = appString(R.string.screen_sessions_004),
-                    duration = androidx.compose.material3.SnackbarDuration.Long,
-                ) == androidx.compose.material3.SnackbarResult.ActionPerformed
+                offerUndo(R.string.screen_sessions_006, s.title)
             } catch (e: kotlinx.coroutines.CancellationException) {
                 false
             }
@@ -218,9 +215,106 @@ fun SessionsScreen(
     val showBackgroundCommands = settings?.showBackgroundCommands == true && conn is ConnState.Connected
     fun isActive(s: SessionInfo) = s.isRunning || (showBackgroundCommands && s.isBackgroundCommandOnly)
     val visible = sessions.filter { it.archived == showArchived && it.id !in pendingDelete }
-    val waiting = visible.filter { it.isWaiting }
-    val running = visible.filter { isActive(it) && !it.isWaiting }
-    val rest = visible.filter { !it.isWaiting && !isActive(it) }
+    val (waiting, idle) = visible.partition { it.isWaiting }
+    val (running, rest) = idle.partition(::isActive)
+
+    @Composable
+    fun SwipeableSessionRow(
+        s: SessionInfo, index: Int, count: Int, backgroundCommandOnly: Boolean, modifier: Modifier,
+    ) {
+        val state = androidx.compose.material3.rememberSwipeToDismissBoxState()
+        LaunchedEffect(state.currentValue) {
+            when (state.currentValue) {
+                androidx.compose.material3.SwipeToDismissBoxValue.StartToEnd -> swipeArchive(s)
+                androidx.compose.material3.SwipeToDismissBoxValue.EndToStart -> swipeDelete(s)
+                else -> return@LaunchedEffect
+            }
+            state.snapTo(androidx.compose.material3.SwipeToDismissBoxValue.Settled)
+        }
+        androidx.compose.material3.SwipeToDismissBox(
+            state = state,
+            modifier = modifier,
+            backgroundContent = {
+                val dir = state.dismissDirection
+                if (dir == androidx.compose.material3.SwipeToDismissBoxValue.Settled) return@SwipeToDismissBox
+                val deleting = dir == androidx.compose.material3.SwipeToDismissBoxValue.EndToStart
+                val scheme = MaterialTheme.colorScheme
+                val (icon, label) = if (deleting) Icons.Rounded.Delete to R.string.screen_sessions_032 else archivePresentation(s.archived)
+                val bg = if (deleting) scheme.errorContainer else scheme.tertiaryContainer
+                val fg = if (deleting) scheme.onErrorContainer else scheme.onTertiaryContainer
+                Row(
+                    Modifier
+                        .fillMaxSize()
+                        .clip(MaterialTheme.shapes.large)
+                        .background(bg)
+                        .padding(horizontal = 24.dp),
+                    horizontalArrangement = if (deleting) Arrangement.End else Arrangement.Start,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    val part: @Composable (Boolean) -> Unit = { text ->
+                        if (text) Text(appString(label), color = fg, style = MaterialTheme.typography.labelLarge)
+                        else Icon(icon, null, tint = fg)
+                    }
+                    part(deleting)
+                    Spacer(Modifier.size(8.dp))
+                    part(!deleting)
+                }
+            },
+        ) {
+            SegmentedRow(
+                s.title, index, count, onClick = { onOpen(s.id) }, onLongClick = { menuFor = s },
+                onLongClickLabel = appString(R.string.screen_sessions_034),
+                leadingContent = { ProviderBadge(s.provider, running = s.isRunning || backgroundCommandOnly, waiting = s.isWaiting) },
+                overlineContent = if (s.cwd.isBlank()) null else {
+                    { Text(shortPath(s.cwd), maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                },
+                supportingContent = {
+                    if (s.preview.isNotBlank()) Text(s.preview, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                },
+                trailingContent = {
+                    Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(relativeTime(s.updatedAt), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        when {
+                            s.pending > 0 -> Badge(containerColor = MaterialTheme.colorScheme.error) { Text("${s.pending}") }
+                            backgroundCommandOnly -> Text(
+                                stringResource(R.string.session_background_command_running),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                            s.isRunning || s.status == "error" -> Text(
+                                statusLabel(s.status, s.pending),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (s.status == "error") MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                    }
+                },
+            )
+        }
+    }
+
+    fun androidx.compose.foundation.lazy.LazyListScope.section(
+        title: String?, list: List<SessionInfo>, showBackgroundCommands: Boolean = false,
+    ) {
+        if (list.isEmpty()) return
+        if (title != null) {
+            item(key = "h-$title") {
+                Text(
+                    title,
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.padding(start = 8.dp, top = 16.dp, bottom = 6.dp),
+                )
+            }
+        }
+        itemsIndexed(list, key = { _, s -> s.id }) { i, s ->
+            SwipeableSessionRow(
+                s, i, list.size,
+                backgroundCommandOnly = showBackgroundCommands && s.isBackgroundCommandOnly,
+                modifier = Modifier.animateItem(),
+            )
+        }
+    }
 
     Scaffold(
         modifier = Modifier.nestedScroll(scroll.nestedScrollConnection),
@@ -262,21 +356,13 @@ fun SessionsScreen(
                     }
                 },
             ) {
-                FloatingActionButtonMenuItem(
-                    onClick = { fabOpen = false; newFor = Providers.CLAUDE },
-                    text = { Text(stringResource(R.string.screen_sessions_018)) },
-                    icon = { dev.remotecode.ui.common.BrandIcon(Providers.CLAUDE, 24.dp) },
-                )
-                FloatingActionButtonMenuItem(
-                    onClick = { fabOpen = false; newFor = Providers.CODEX },
-                    text = { Text(stringResource(R.string.screen_sessions_019)) },
-                    icon = { dev.remotecode.ui.common.BrandIcon(Providers.CODEX, 24.dp) },
-                )
-                FloatingActionButtonMenuItem(
-                    onClick = { fabOpen = false; newFor = Providers.ANTIGRAVITY },
-                    text = { Text(stringResource(R.string.screen_sessions_020)) },
-                    icon = { dev.remotecode.ui.common.BrandIcon(Providers.ANTIGRAVITY, 24.dp) },
-                )
+                newSessionLabels.forEach { (provider, label) ->
+                    FloatingActionButtonMenuItem(
+                        onClick = { fabOpen = false; newFor = provider },
+                        text = { Text(stringResource(label)) },
+                        icon = { BrandIcon(provider, 24.dp) },
+                    )
+                }
                 FloatingActionButtonMenuItem(
                     onClick = { fabOpen = false; onHistory() },
                     text = { Text(stringResource(R.string.screen_sessions_015)) },
@@ -296,7 +382,7 @@ fun SessionsScreen(
                         usage,
                         onOpenUsage = onOpenUsage,
                         onRefresh = {
-                            sessionTarget()?.takeIf { it.connectionIdentity() == serverIdentity }?.let { target ->
+                            repo.serverAt(serverIdentity)?.takeIf { it.token == displayedServer }?.let { target ->
                                 scope.launch { repo.refreshUsage(force = true, expectedServer = target) }
                             }
                         },
@@ -312,7 +398,7 @@ fun SessionsScreen(
                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
             )
             if (conn is ConnState.Failed || conn is ConnState.Idle) {
-                PairingCard(conn, onPairing = onPairing, onRetry = { repo.reconnectNow() })
+                PairingCard((conn as? ConnState.Failed)?.message, onPairing = onPairing, onRetry = { repo.reconnectNow() })
             }
             if (!showArchived) {
                 HomeTabs(tab, attention = waiting.size + running.size) {
@@ -329,12 +415,7 @@ fun SessionsScreen(
                     header = {
                         usageHeader()
                         item(key = "__pc_history_heading") {
-                            Text(
-                                stringResource(R.string.screen_sessions_021),
-                                style = MaterialTheme.typography.labelLarge,
-                                color = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.padding(start = 8.dp, end = 8.dp, top = 12.dp, bottom = 8.dp).semantics { heading() },
-                            )
+                            SessionListHeading(R.string.screen_sessions_021)
                         }
                     },
                 )
@@ -343,11 +424,10 @@ fun SessionsScreen(
                     isRefreshing = refreshing,
                     onRefresh = {
                         refreshing = true
-                        scope.launch {
-                            runCatching { repo.refreshSessions() }.onFailure { snackbar.showSnackbar(it.message ?: appString(R.string.screen_sessions_022)) }
+                        scope.launchSnackbarRequest(snackbar, R.string.screen_sessions_022, onHandled = {
                             if (conn !is ConnState.Connected) repo.reconnectNow()
                             refreshing = false
-                        }
+                        }) { repo.refreshSessions() }
                     },
                     modifier = Modifier.weight(1f).fillMaxSize(),
                 ) {
@@ -359,20 +439,15 @@ fun SessionsScreen(
                         usageHeader()
                         if (!showArchived) {
                             item(key = "__app_conversations_heading") {
-                                Text(
-                                    stringResource(R.string.screen_sessions_023),
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.padding(start = 8.dp, end = 8.dp, top = 12.dp, bottom = 8.dp).semantics { heading() },
-                                )
+                                SessionListHeading(R.string.screen_sessions_023)
                             }
                         }
                         if (visible.isEmpty()) {
                             item(key = "__empty") { EmptyState(conn, showArchived) }
                         } else {
-                            section(appString(R.string.screen_sessions_024), waiting, onOpen, ::swipeArchive, ::swipeDelete) { menuFor = it }
-                            section(appString(R.string.screen_sessions_025), running, onOpen, ::swipeArchive, ::swipeDelete, showBackgroundCommands) { menuFor = it }
-                            section(if (waiting.isEmpty() && running.isEmpty()) null else appString(R.string.screen_sessions_026), rest, onOpen, ::swipeArchive, ::swipeDelete) { menuFor = it }
+                            section(appString(R.string.screen_sessions_024), waiting)
+                            section(appString(R.string.screen_sessions_025), running, showBackgroundCommands)
+                            section(if (waiting.isEmpty() && running.isEmpty()) null else appString(R.string.screen_sessions_026), rest)
                         }
                     }
                 }
@@ -392,206 +467,61 @@ fun SessionsScreen(
     }
 
     menuFor?.let { s ->
-        SessionMenu(
-            s,
-            onDismiss = { menuFor = null },
-            onRename = { menuFor = null; renameFor = s },
-            onArchive = { menuFor = null; act { repo.api.patch(s.id, archived = !s.archived, expectedServer = it) } },
-            onDetach = { menuFor = null; act { repo.api.detach(s.id, expectedServer = it) } },
-            onDelete = { menuFor = null; deleteFor = s },
-        )
+        ModalBottomSheet(modifier = dev.remotecode.ui.common.hapticArea(), onDismissRequest = { menuFor = null }) {
+            Column(Modifier.padding(bottom = 24.dp)) {
+                Row(Modifier.padding(horizontal = 24.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    ProviderBadge(s.provider, running = s.isRunning, waiting = s.isWaiting, size = 40.dp)
+                    Spacer(Modifier.size(14.dp))
+                    Column {
+                        Text(s.title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(s.cwd, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+                MenuRow(Icons.Rounded.Edit, appString(R.string.screen_sessions_027), onClick = { menuFor = null; renameFor = s })
+                val (archiveIcon, archiveLabel) = archivePresentation(s.archived)
+                MenuRow(archiveIcon, appString(archiveLabel), onClick = { menuFor = null; act { repo.api.patch(s.id, archived = !s.archived, expectedServer = it) } })
+                if (s.live) MenuRow(Icons.Rounded.PowerSettingsNew, appString(R.string.screen_sessions_035), onClick = { menuFor = null; act { repo.api.detach(s.id, expectedServer = it) } })
+                MenuRow(Icons.Rounded.Delete, appString(R.string.screen_sessions_036), danger = true, onClick = { menuFor = null; deleteFor = s })
+            }
+        }
     }
     renameFor?.let { s ->
-        var title by remember(s.id) { mutableStateOf(s.title) }
-        AlertDialog(modifier = dev.remotecode.ui.common.hapticArea(), 
-            onDismissRequest = { renameFor = null },
-            title = { Text(stringResource(R.string.screen_sessions_027)) },
-            text = { OutlinedTextField(value = title, onValueChange = { title = it }, singleLine = true) },
-            confirmButton = { Button(onClick = { renameFor = null; act { repo.api.patch(s.id, title = title, expectedServer = it) } }) { Text(stringResource(R.string.screen_sessions_028)) } },
-            dismissButton = { TextButton(onClick = { renameFor = null }) { Text(stringResource(R.string.screen_sessions_029)) } },
-        )
+        androidx.compose.runtime.key(s.id) {
+            ConversationRenameDialog(
+                s.title, R.string.screen_sessions_027, R.string.screen_sessions_028, R.string.screen_sessions_029,
+                onDismiss = { renameFor = null },
+            ) { title -> act { repo.api.patch(s.id, title = title, expectedServer = it) } }
+        }
     }
     deleteFor?.let { s ->
-        AlertDialog(modifier = dev.remotecode.ui.common.hapticArea(), 
-            onDismissRequest = { deleteFor = null },
-            title = { Text(stringResource(R.string.screen_sessions_030)) },
-            text = { Text(stringResource(R.string.screen_sessions_031, s.title, Providers.label(s.provider))) },
-            confirmButton = { Button(onClick = { deleteFor = null; act { repo.api.delete(s.id, expectedServer = it) } }) { Text(stringResource(R.string.screen_sessions_032)) } },
-            dismissButton = { TextButton(onClick = { deleteFor = null }) { Text(stringResource(R.string.screen_sessions_029)) } },
-        )
+        ConfirmationDialog(
+            stringResource(R.string.screen_sessions_030),
+            stringResource(R.string.screen_sessions_032),
+            stringResource(R.string.screen_sessions_029),
+            onDismiss = { deleteFor = null },
+            onConfirm = { deleteFor = null; act { repo.api.delete(s.id, expectedServer = it) } },
+        ) { Text(stringResource(R.string.screen_sessions_031, s.title, Providers.label(s.provider))) }
     }
 }
 
-private fun androidx.compose.foundation.lazy.LazyListScope.section(
-    title: String?,
-    list: List<SessionInfo>,
-    onOpen: (String) -> Unit,
-    onArchive: (SessionInfo) -> Unit,
-    onDelete: (SessionInfo) -> Unit,
-    showBackgroundCommands: Boolean = false,
-    onLongPress: (SessionInfo) -> Unit,
-) {
-    if (list.isEmpty()) return
-    if (title != null) {
-        item(key = "h-$title") {
-            Text(
-                title,
-                style = MaterialTheme.typography.labelLarge,
-                color = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.padding(start = 8.dp, top = 16.dp, bottom = 6.dp),
-            )
-        }
-    }
-    itemsIndexed(list, key = { _, s -> s.id }) { i, s ->
-        SwipeableSessionRow(
-            s, i, list.size,
-            backgroundCommandOnly = showBackgroundCommands && s.isBackgroundCommandOnly,
-            onOpen = { onOpen(s.id) },
-            onLongPress = { onLongPress(s) },
-            onArchive = { onArchive(s) },
-            onDelete = { onDelete(s) },
-            modifier = Modifier.animateItem(),
-        )
-    }
-}
+private val newSessionLabels = listOf(
+    Providers.CLAUDE to R.string.screen_sessions_018,
+    Providers.CODEX to R.string.screen_sessions_019,
+    Providers.ANTIGRAVITY to R.string.screen_sessions_020,
+)
 
 @Composable
-private fun SwipeableSessionRow(
-    s: SessionInfo,
-    index: Int,
-    count: Int,
-    backgroundCommandOnly: Boolean,
-    onOpen: () -> Unit,
-    onLongPress: () -> Unit,
-    onArchive: () -> Unit,
-    onDelete: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val state = androidx.compose.material3.rememberSwipeToDismissBoxState()
-    LaunchedEffect(state.currentValue) {
-        when (state.currentValue) {
-            androidx.compose.material3.SwipeToDismissBoxValue.StartToEnd -> { onArchive(); state.snapTo(androidx.compose.material3.SwipeToDismissBoxValue.Settled) }
-            androidx.compose.material3.SwipeToDismissBoxValue.EndToStart -> { onDelete(); state.snapTo(androidx.compose.material3.SwipeToDismissBoxValue.Settled) }
-            else -> Unit
-        }
-    }
-    androidx.compose.material3.SwipeToDismissBox(
-        state = state,
-        modifier = modifier,
-        backgroundContent = {
-            val dir = state.dismissDirection
-            val archive = dir == androidx.compose.material3.SwipeToDismissBoxValue.StartToEnd
-            val del = dir == androidx.compose.material3.SwipeToDismissBoxValue.EndToStart
-            val bg = when {
-                archive -> MaterialTheme.colorScheme.tertiaryContainer
-                del -> MaterialTheme.colorScheme.errorContainer
-                else -> androidx.compose.ui.graphics.Color.Transparent
-            }
-            val fg = if (del) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onTertiaryContainer
-            Row(
-                Modifier
-                    .fillMaxSize()
-                    .clip(MaterialTheme.shapes.large)
-                    .background(bg)
-                    .padding(horizontal = 24.dp),
-                horizontalArrangement = if (del) Arrangement.End else Arrangement.Start,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                if (archive || del) {
-                    val label = when {
-                        del -> appString(R.string.screen_sessions_032)
-                        s.archived -> appString(R.string.screen_sessions_033)
-                        else -> appString(R.string.screen_sessions_008)
-                    }
-                    val icon = when {
-                        del -> Icons.Rounded.Delete
-                        s.archived -> Icons.Rounded.Unarchive
-                        else -> Icons.Rounded.Archive
-                    }
-                    if (del) Text(label, color = fg, style = MaterialTheme.typography.labelLarge)
-                    if (del) Spacer(Modifier.size(8.dp))
-                    Icon(icon, null, tint = fg)
-                    if (!del) Spacer(Modifier.size(8.dp))
-                    if (!del) Text(label, color = fg, style = MaterialTheme.typography.labelLarge)
-                }
-            }
-        },
-    ) {
-        SessionRow(s, index, count, backgroundCommandOnly, onClick = onOpen, onLongClick = onLongPress)
-    }
+private fun SessionListHeading(@androidx.annotation.StringRes label: Int) {
+    Text(
+        stringResource(label),
+        style = MaterialTheme.typography.labelLarge,
+        color = MaterialTheme.colorScheme.primary,
+        modifier = Modifier.padding(start = 8.dp, end = 8.dp, top = 12.dp, bottom = 8.dp).semantics { heading() },
+    )
 }
 
-@Composable
-private fun SessionRow(
-    s: SessionInfo,
-    index: Int,
-    count: Int,
-    backgroundCommandOnly: Boolean,
-    onClick: () -> Unit,
-    onLongClick: () -> Unit,
-) {
-    SegmentedListItem(
-        onClick = onClick,
-        onLongClick = onLongClick,
-        onLongClickLabel = appString(R.string.screen_sessions_034),
-        shapes = ListItemDefaults.segmentedShapes(index = index, count = count),
-        colors = ListItemDefaults.segmentedColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
-        leadingContent = { ProviderBadge(s.provider, running = s.isRunning || backgroundCommandOnly, waiting = s.isWaiting) },
-        overlineContent = if (s.cwd.isBlank()) null else {
-            { Text(shortPath(s.cwd), maxLines = 1, overflow = TextOverflow.Ellipsis) }
-        },
-        supportingContent = {
-            if (s.preview.isNotBlank()) Text(s.preview, maxLines = 2, overflow = TextOverflow.Ellipsis)
-        },
-        trailingContent = {
-            Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(relativeTime(s.updatedAt), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                when {
-                    s.pending > 0 -> Badge(containerColor = MaterialTheme.colorScheme.error) { Text("${s.pending}") }
-                    backgroundCommandOnly -> Text(
-                        stringResource(R.string.session_background_command_running),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.primary,
-                    )
-                    s.isRunning || s.status == "error" -> Text(
-                        statusLabel(s.status, s.pending),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = if (s.status == "error") MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
-                    )
-                }
-            }
-        },
-    ) {
-        Text(s.title, maxLines = 1, overflow = TextOverflow.Ellipsis)
-    }
-}
-
-@Composable
-private fun SessionMenu(
-    s: SessionInfo,
-    onDismiss: () -> Unit,
-    onRename: () -> Unit,
-    onArchive: () -> Unit,
-    onDetach: () -> Unit,
-    onDelete: () -> Unit,
-) {
-    ModalBottomSheet(modifier = dev.remotecode.ui.common.hapticArea(), onDismissRequest = onDismiss) {
-        Column(Modifier.padding(bottom = 24.dp)) {
-            Row(Modifier.padding(horizontal = 24.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                ProviderBadge(s.provider, running = s.isRunning, waiting = s.isWaiting, size = 40.dp)
-                Spacer(Modifier.size(14.dp))
-                Column {
-                    Text(s.title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text(s.cwd, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-            }
-            MenuRow(Icons.Rounded.Edit, appString(R.string.screen_sessions_027), onClick = onRename)
-            MenuRow(if (s.archived) Icons.Rounded.Unarchive else Icons.Rounded.Archive, if (s.archived) appString(R.string.screen_sessions_033) else appString(R.string.screen_sessions_008), onClick = onArchive)
-            if (s.live) MenuRow(Icons.Rounded.PowerSettingsNew, appString(R.string.screen_sessions_035), onClick = onDetach)
-            MenuRow(Icons.Rounded.Delete, appString(R.string.screen_sessions_036), danger = true, onClick = onDelete)
-        }
-    }
-}
+private fun archivePresentation(archived: Boolean) =
+    if (archived) Icons.Rounded.Unarchive to R.string.screen_sessions_033 else Icons.Rounded.Archive to R.string.screen_sessions_008
 
 @Composable
 private fun MenuRow(icon: androidx.compose.ui.graphics.vector.ImageVector, label: String, danger: Boolean = false, onClick: () -> Unit) {
@@ -605,53 +535,37 @@ private fun MenuRow(icon: androidx.compose.ui.graphics.vector.ImageVector, label
 
 @Composable
 private fun EmptyState(conn: ConnState, archived: Boolean) {
-    run {
-        run {
-            Column(
-                Modifier.fillMaxWidth().padding(top = 40.dp, start = 32.dp, end = 32.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(16.dp),
-            ) {
-                Box(
-                    Modifier
-                        .size(120.dp)
-                        .clip((if (conn is ConnState.Failed) MaterialShapes.Puffy else MaterialShapes.Sunny).toShape())
-                        .background(MaterialTheme.colorScheme.secondaryContainer),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        if (conn is ConnState.Failed) Icons.Rounded.CloudOff else Icons.Rounded.AutoAwesome,
-                        null,
-                        Modifier.size(48.dp),
-                        tint = MaterialTheme.colorScheme.onSecondaryContainer,
-                    )
-                }
-                Text(
-                    when {
-                        conn is ConnState.Failed -> appString(R.string.screen_sessions_037)
-                        archived -> appString(R.string.screen_sessions_038)
-                        else -> appString(R.string.screen_sessions_039)
-                    },
-                    style = MaterialTheme.typography.titleLarge,
-                )
-                Text(
-                    when {
-                        conn is ConnState.Failed -> appString(R.string.screen_sessions_040)
-                        archived -> ""
-                        else -> appString(R.string.screen_sessions_041)
-                    },
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Spacer(Modifier.height(8.dp))
-                Row {}
-            }
-        }
+    val failed = conn is ConnState.Failed
+    val (title, message) = when {
+        failed -> R.string.screen_sessions_037 to R.string.screen_sessions_040
+        archived -> R.string.screen_sessions_038 to null
+        else -> R.string.screen_sessions_039 to R.string.screen_sessions_041
+    }
+    Column(
+        Modifier.fillMaxWidth().padding(top = 40.dp, start = 32.dp, end = 32.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
+        ShapedDecorativeIcon(
+            if (failed) Icons.Rounded.CloudOff else Icons.Rounded.AutoAwesome,
+            (if (failed) MaterialShapes.Puffy else MaterialShapes.Sunny).toShape(), 120.dp,
+            MaterialTheme.colorScheme.secondaryContainer, MaterialTheme.colorScheme.onSecondaryContainer,
+            iconModifier = Modifier.size(48.dp),
+        )
+        Text(appString(title), style = MaterialTheme.typography.titleLarge)
+        Text(
+            message?.let { appString(it) }.orEmpty(),
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Spacer(Modifier.height(8.dp))
+        Row {}
     }
 }
 
 @Composable
-private fun PairingCard(conn: ConnState, onPairing: () -> Unit, onRetry: () -> Unit) {
+private fun PairingCard(message: String?, onPairing: () -> Unit, onRetry: () -> Unit) {
+    val color = MaterialTheme.colorScheme.onErrorContainer
     androidx.compose.material3.Card(
         colors = androidx.compose.material3.CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
         shape = androidx.compose.foundation.shape.RoundedCornerShape(20.dp),
@@ -659,12 +573,12 @@ private fun PairingCard(conn: ConnState, onPairing: () -> Unit, onRetry: () -> U
     ) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(androidx.compose.material.icons.Icons.Rounded.LinkOff, null, tint = MaterialTheme.colorScheme.onErrorContainer)
+                Icon(Icons.Rounded.LinkOff, null, tint = color)
                 androidx.compose.foundation.layout.Spacer(Modifier.size(10.dp))
                 Column {
-                    Text(stringResource(R.string.screen_sessions_037), style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onErrorContainer)
-                    if (conn is ConnState.Failed) {
-                        Text(conn.message, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onErrorContainer, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Text(stringResource(R.string.screen_sessions_037), style = MaterialTheme.typography.titleSmall, color = color)
+                    if (message != null) {
+                        Text(message, style = MaterialTheme.typography.bodySmall, color = color, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     }
                 }
             }
@@ -679,29 +593,17 @@ private fun PairingCard(conn: ConnState, onPairing: () -> Unit, onRetry: () -> U
 @Composable
 private fun HomeTabs(tab: String, attention: Int, onSelect: (String) -> Unit) {
     val haptics = dev.remotecode.ui.common.rememberHaptics()
-    Row(
-        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
-        horizontalArrangement = Arrangement.spacedBy(androidx.compose.material3.ButtonGroupDefaults.ConnectedSpaceBetween),
-    ) {
-        listOf("history" to appString(R.string.screen_sessions_021), "sessions" to appString(R.string.screen_sessions_023)).forEachIndexed { i, (id, label) ->
-            androidx.compose.material3.ToggleButton(
-                checked = tab == id,
-                onCheckedChange = { if (tab != id) { haptics.tick(); onSelect(id) } },
-                shapes = if (i == 0) androidx.compose.material3.ButtonGroupDefaults.connectedLeadingButtonShapes() else androidx.compose.material3.ButtonGroupDefaults.connectedTrailingButtonShapes(),
-                modifier = Modifier.weight(1f),
-            ) {
-                Icon(
-                    if (id == "history") androidx.compose.material.icons.Icons.Rounded.History else androidx.compose.material.icons.Icons.AutoMirrored.Rounded.Chat,
-                    null,
-                    Modifier.size(18.dp),
-                )
-                androidx.compose.foundation.layout.Spacer(Modifier.size(androidx.compose.material3.ButtonDefaults.IconSpacing))
-                Text(label)
-                if (id == "sessions" && attention > 0) {
-                    androidx.compose.foundation.layout.Spacer(Modifier.size(6.dp))
-                    Badge { Text("$attention") }
-                }
-            }
+    val options = listOf("history" to appString(R.string.screen_sessions_021), "sessions" to appString(R.string.screen_sessions_023))
+    ConnectedToggleGroup(
+        options, selected = { tab == it.first },
+        onSelect = { (id) -> if (tab != id) { haptics.tick(); onSelect(id) } },
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+    ) { (id, label) ->
+        val icon = if (id == "history") Icons.Rounded.History else Icons.AutoMirrored.Rounded.Chat
+        ButtonIconLabel(icon, label, spacing = androidx.compose.material3.ButtonDefaults.IconSpacing)
+        if (id == "sessions" && attention > 0) {
+            androidx.compose.foundation.layout.Spacer(Modifier.size(6.dp))
+            Badge { Text("$attention") }
         }
     }
 }

@@ -3,7 +3,6 @@ package host
 import (
 	"encoding/json"
 	"math"
-	"os"
 	"strings"
 )
 
@@ -20,7 +19,7 @@ const (
 	codexContextCount
 )
 
-var codexContextLabels = [codexContextCount]struct{ id, name string }{
+var codexContextLabels = [codexContextCount]contextCategoryLabel{
 	codexContextSystem:    {"codex_system", "System prompt (Codex basic instructions)"},
 	codexContextTools:     {"codex_tools", "Tool definitions"},
 	codexContextWorld:     {"codex_world", "Environment info (AGENTS.md, etc.)"},
@@ -30,50 +29,6 @@ var codexContextLabels = [codexContextCount]struct{ id, name string }{
 	codexContextToolRuns:  {"codex_toolRuns", "Tool execution (calls and results)"},
 	codexContextReasoning: {"codex_reasoning", "Thinking"},
 	codexContextImages:    {"codex_images", "Images"},
-}
-
-type codexContextSnapshot struct {
-	used, window float64
-	model        string
-	weights      [codexContextCount]int64
-}
-
-func codexContextBreakdown(threadID string, config M) (codexContextSnapshot, error) {
-	path := analyticsPath("codex", threadID)
-	if path == "" {
-		return codexContextSnapshot{}, os.ErrNotExist
-	}
-	s := analyticsStateFor(path)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, err := s.read("codex", path, config); err != nil {
-		return codexContextSnapshot{}, err
-	}
-	return codexContextSnapshot{s.used, s.window, s.model, s.codexContext.weights}, nil
-}
-
-func (s codexContextSnapshot) categories(used float64) []M {
-	var total int64
-	for _, weight := range s.weights {
-		total += weight
-	}
-	if total == 0 || used <= 0 {
-		return nil
-	}
-	var categories []M
-	var weightSoFar, tokensSoFar int64
-	for i, weight := range s.weights {
-		if weight <= 0 {
-			continue
-		}
-		weightSoFar += weight
-		// Round the cumulative shares so the categories add up to measured usage.
-		next := int64(math.Round(used * float64(weightSoFar) / float64(total)))
-		label := codexContextLabels[i]
-		categories = append(categories, M{"id": label.id, "name": label.name, "tokens": next - tokensSoFar, "kind": "estimated", "color": ""})
-		tokensSoFar = next
-	}
-	return categories
 }
 
 type codexContextWeights struct {

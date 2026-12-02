@@ -2,6 +2,10 @@ package host
 
 import "context"
 
+func claudeUserInput(external, id string, content any) M {
+	return M{"type": "user", "session_id": external, "origin": M{"kind": "human"}, "parent_tool_use_id": nil, "uuid": id, "message": M{"role": "user", "content": content}}
+}
+
 func (p *nativeProvider) sendClaudeRemoteUser(ctx context.Context, sid string, wire *providerWire, entry, message M, clientMessageID string) error {
 	entry["ts"] = nowMS()
 	// The matching echo can arrive first and carry the generic PC label.
@@ -36,29 +40,25 @@ func lastClaudeRemoteResult(rec *Record) string {
 }
 
 func (s *Store) recordClaudeRemoteSend(sid string, entry M, lastResult string, accepted bool) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	rec := s.records[sid]
-	if rec == nil {
-		return accepted
-	}
-	if !accepted {
-		// The stream or transcript can confirm the exact UUID before the POST reply.
-		for i := len(rec.Entries) - 1; i >= 0; i-- {
-			echo := rec.Entries[i]
-			if S(echo, "id") == S(entry, "id") && S(echo, "kind") == "user" && S(echo, "parent") == "" {
-				accepted = true
-				break
+	return editStoredRecord(s, sid, accepted, func(rec *Record) bool {
+		if !accepted {
+			// The stream or transcript can confirm the exact UUID before the POST reply.
+			for i := len(rec.Entries) - 1; i >= 0; i-- {
+				echo := rec.Entries[i]
+				if S(echo, "id") == S(entry, "id") && S(echo, "kind") == "user" && S(echo, "parent") == "" {
+					accepted = true
+					break
+				}
+			}
+			if !accepted {
+				return false
 			}
 		}
-		if !accepted {
-			return false
+		s.addEntryLocked(sid, entry, false, true)
+		// A reply may arrive after the turn finishes or asks for approval.
+		if B(rec.Info, "live") && S(rec.Info, "status") != "waiting" && N(rec.Info, "pending") == 0 && lastClaudeRemoteResult(rec) == lastResult {
+			s.applyInfoPatchLocked(sid, rec, M{"status": "running"}, true)
 		}
-	}
-	s.addEntryLocked(sid, entry, false, true)
-	// A reply may arrive after the turn finishes or asks for approval.
-	if B(rec.Info, "live") && S(rec.Info, "status") != "waiting" && N(rec.Info, "pending") == 0 && lastClaudeRemoteResult(rec) == lastResult {
-		s.updateLocked(sid, M{"status": "running"}, true)
-	}
-	return true
+		return true
+	})
 }

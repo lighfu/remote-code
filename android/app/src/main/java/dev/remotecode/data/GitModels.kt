@@ -44,7 +44,9 @@ data class GitFile(
     val sizeBytes: Long? = null,
     val modifiedAt: Long? = null,
     val lineStatsPartial: Boolean = false,
-)
+) {
+    internal val hasWorkingTreeChanges: Boolean get() = unstaged || untracked || conflict
+}
 
 @Serializable
 data class GitRemote(val name: String = "", val url: String = "")

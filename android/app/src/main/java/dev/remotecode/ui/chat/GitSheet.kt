@@ -1,11 +1,17 @@
 package dev.remotecode.ui.chat
 
+import dev.remotecode.ui.common.ActionMenu
+import dev.remotecode.ui.common.ActionMenuItem
+import dev.remotecode.ui.common.runUiRequest
 import dev.remotecode.R
+import dev.remotecode.ui.common.copyPlainText
+import dev.remotecode.ui.common.BackScaffold
+import dev.remotecode.ui.common.UiSubmission
+import dev.remotecode.ui.common.ConfirmationDialog
+import dev.remotecode.ui.common.FullWidthDialog
 import dev.remotecode.i18n.appString
 import androidx.compose.ui.res.stringResource
 
-import android.content.ClipData
-import android.content.ClipboardManager
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -25,8 +31,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.ArrowBack
-import androidx.compose.material.icons.automirrored.rounded.WrapText
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.automirrored.rounded.Sort
 import androidx.compose.material.icons.rounded.Check
@@ -50,28 +54,22 @@ import androidx.compose.material.icons.rounded.PlaylistRemove
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.WarningAmber
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.IconToggleButton
 import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
-import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
 import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -88,10 +86,9 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import dev.remotecode.RemoteCodeApp
 import dev.remotecode.data.ConnState
+import dev.remotecode.data.ConnectionIdentity
 import dev.remotecode.data.GitBranch
 import dev.remotecode.data.GitDiff
 import dev.remotecode.data.GitFile
@@ -102,12 +99,18 @@ import dev.remotecode.data.branchLabel
 import dev.remotecode.data.connectionIdentity
 import dev.remotecode.data.projectFileSize
 import dev.remotecode.data.refreshOnChanges
-import dev.remotecode.ui.common.AppDropdownMenu
 import java.text.DateFormat
 import java.util.Date
 import dev.remotecode.ui.theme.Mono
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
+
+@Composable
+private fun gitLocationMatches(sessionId: String, server: ConnectionIdentity?, cwd: String?): Pair<Boolean, Boolean> {
+    val repo = RemoteCodeApp.instance.repository
+    val active by repo.activeServerIdentity.collectAsState()
+    val sessions by repo.sessions.collectAsState()
+    return (server != null && active == server) to (cwd != null && sessions.firstOrNull { it.id == sessionId }?.cwd == cwd)
+}
 
 /** 閲覧だけでは作業ツリーやリモートを変更しない。 */
 @Composable
@@ -115,23 +118,19 @@ fun GitSheet(sessionId: String, onDismiss: () -> Unit) {
     val repo = RemoteCodeApp.instance.repository
     val scope = rememberCoroutineScope()
     val states by repo.git.collectAsState()
-    val settings by repo.settings.collectAsState()
     val connection by repo.connection.collectAsState()
-    val route by repo.route.collectAsState()
-    val sessions by repo.sessions.collectAsState()
     val openedServer = remember(sessionId) { repo.api.server?.connectionIdentity() }
     val openedCwd = remember(sessionId, openedServer) { repo.session(sessionId)?.cwd }
-    val activeServer = remember(settings?.server, route, connection) { repo.api.server?.connectionIdentity() }
-    val sameServer = openedServer != null && activeServer == openedServer
-    val sameProject = openedCwd != null && sessions.firstOrNull { it.id == sessionId }?.cwd == openedCwd
+    val (sameServer, sameProject) = gitLocationMatches(sessionId, openedServer, openedCwd)
+    val sameLocation = sameServer && sameProject
     val status = states[sessionId]
     var fileSort by rememberSaveable(sessionId) { mutableStateOf(GitFileSort.Name) }
     var ascending by rememberSaveable(sessionId) { mutableStateOf(true) }
     val sortedFiles = remember(status?.files, fileSort, ascending) { fileSort.sorted(status?.files.orEmpty(), ascending) }
-    val connected = connection is ConnState.Connected && sameServer && sameProject
+    val connected = connection is ConnState.Connected && sameLocation
     var tab by remember(sessionId, openedServer) { mutableIntStateOf(0) }
     var epoch by remember(sessionId, openedServer) { mutableIntStateOf(0) }
-    var busy by remember(sessionId, openedServer) { mutableStateOf(false) }
+    val update = remember(sessionId, openedServer) { UiSubmission(scope) }
     var error by remember(sessionId, openedServer) { mutableStateOf<String?>(null) }
     var selected by remember(sessionId, openedServer) { mutableStateOf(emptySet<String>()) }
     var message by remember(sessionId, openedServer) { mutableStateOf("") }
@@ -142,124 +141,98 @@ fun GitSheet(sessionId: String, onDismiss: () -> Unit) {
     var createBranch by remember(sessionId, openedServer) { mutableStateOf(false) }
     var chooseRemote by remember(sessionId, openedServer) { mutableStateOf(false) }
     val snackbar = remember { SnackbarHostState() }
-    val canOperate = connected && status?.isRepo == true && status.error == null && !busy
+    val canOperate = connected && status?.isRepo == true && status.error == null && !update.running
     val draftTarget = remember(status?.files, selected) { gitDraftTarget(status?.files.orEmpty(), selected) }
-    var generating by remember(sessionId, openedServer, connected, status?.root, status?.head, status?.branch, draftTarget) { mutableStateOf(false) }
+    val generate = remember(sessionId, openedServer, connected, status?.root, status?.head, status?.branch, draftTarget) { UiSubmission(scope) }
     var candidate by remember(sessionId, openedServer, connected, status?.root, status?.head, status?.branch, draftTarget) { mutableStateOf<String?>(null) }
 
     fun validConnection(): Boolean = openedServer != null && openedCwd != null && repo.api.server?.connectionIdentity() == openedServer &&
         repo.connection.value is ConnState.Connected && repo.session(sessionId)?.cwd == openedCwd
 
+    fun UiSubmission.gitRequest(label: Int, operation: suspend () -> Unit) =
+        launch(onStart = { error = null }, onError = { error = it.message ?: appString(label) }, request = operation)
+
     fun requestDraft() {
-        if (!canOperate || generating || draftTarget.files.isEmpty()) return
+        if (!canOperate || generate.running || draftTarget.files.isEmpty()) return
         val target = repo.api.server?.takeIf { it.connectionIdentity() == openedServer } ?: return
-        val snapshot = status ?: return
+        val snapshot = status
         fun verifyTarget() {
             val current = repo.git.value[sessionId]
             check(validConnection() && current?.isRepo == true && current.error == null &&
                 current.root == snapshot.root && current.branch == snapshot.branch && current.head == snapshot.head &&
                 gitDraftTarget(current.files, selected) == draftTarget) { appString(R.string.git_draft_changed) }
         }
-        generating = true
-        error = null
-        scope.launch {
-            try {
-                repo.refreshGit(sessionId, force = true)
-                verifyTarget()
-                val draft = generateGitDraft(draftTarget, fetch = { path, staged ->
-                    check(validConnection()) { appString(R.string.chat_git_sheet_005) }
-                    repo.api.gitDiff(sessionId, path, staged, target)
-                })
-                verifyTarget()
-                candidate = draft
-            } catch (e: CancellationException) { throw e }
-            catch (e: Exception) { error = e.message ?: appString(R.string.git_draft_changed) }
-            finally { generating = false }
+        generate.gitRequest(R.string.git_draft_changed) {
+            repo.refreshGit(sessionId, force = true)
+            verifyTarget()
+            val draft = generateGitDraft(draftTarget, fetch = { path, staged ->
+                check(validConnection()) { appString(R.string.chat_git_sheet_005) }
+                repo.api.gitDiff(sessionId, path, staged, target)
+            })
+            verifyTarget()
+            candidate = draft
         }
     }
 
-    fun refresh() {
-        if (busy || !validConnection()) return
-        busy = true
-        error = null
-        scope.launch {
-            try { repo.refreshGit(sessionId, force = true); epoch++ }
-            catch (e: CancellationException) { throw e }
-            catch (e: Exception) { error = e.message ?: appString(R.string.chat_git_sheet_056) }
-            finally { busy = false }
-        }
+    fun request(failure: Int, operation: suspend () -> Unit) {
+        if (!update.running && validConnection()) update.gitRequest(failure, operation)
+    }
+
+    fun refresh() = request(R.string.chat_git_sheet_056) {
+        repo.refreshGit(sessionId, force = true)
+        epoch++
     }
 
     fun action(
         name: String, paths: List<String> = emptyList(), commitMessage: String = "", branch: String = "",
         remote: String? = null, setUpstream: Boolean = false,
     ) {
-        if (busy || !validConnection() || status?.error != null || status?.isRepo != true) return
-        busy = true
-        error = null
-        scope.launch {
-            try {
-                val result = repo.gitAction(sessionId, name, paths = paths, message = commitMessage, branch = branch, remote = remote, setUpstream = setUpstream)
-                if (!validConnection()) return@launch
-                selected = emptySet()
-                if (name == "commit") message = ""
-                epoch++
-                scope.launch { snackbar.showSnackbar(result.message.ifBlank { appString(R.string.chat_git_sheet_058) }) }
-            } catch (e: CancellationException) { throw e }
-            catch (e: Exception) { error = e.message ?: appString(R.string.chat_git_sheet_057) }
-            finally { busy = false }
+        if (status?.error != null || status?.isRepo != true) return
+        request(R.string.chat_git_sheet_057) {
+            val result = repo.gitAction(sessionId, name, paths = paths, message = commitMessage, branch = branch, remote = remote, setUpstream = setUpstream)
+            if (!validConnection()) return@request
+            selected = emptySet()
+            if (name == "commit") message = ""
+            epoch++
+            scope.launch { snackbar.showSnackbar(result.message.ifBlank { appString(R.string.chat_git_sheet_058) }) }
         }
     }
 
     LaunchedEffect(sessionId, openedServer) {
-        if (validConnection()) {
-            try { repo.refreshGit(sessionId) }
-            catch (e: CancellationException) { throw e }
-            catch (e: Exception) { error = e.message ?: appString(R.string.chat_git_sheet_056) }
+        if (validConnection()) runUiRequest(R.string.chat_git_sheet_056, { error = it }) {
+            repo.refreshGit(sessionId)
         }
     }
     LaunchedEffect(sessionId, tab, epoch, connected) {
         if (!connected || status?.isRepo != true || tab == 0) return@LaunchedEffect
         loadingTab = true
-        try {
+        runUiRequest(R.string.chat_git_sheet_055, { error = it }, { loadingTab = false }) {
             if (tab == 1) logs = repo.api.gitLog(sessionId) else branches = repo.api.gitBranches(sessionId)
-        } catch (e: CancellationException) { throw e }
-        catch (e: Exception) { error = e.message ?: appString(R.string.chat_git_sheet_055) }
-        finally { loadingTab = false }
+        }
     }
     LaunchedEffect(status?.files) {
         val present = status?.files?.map { it.path }?.toSet().orEmpty()
         selected = selected.intersect(present)
     }
 
-    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+    FullWidthDialog(onDismiss) {
         candidate?.let { draft ->
-            AlertDialog(
-                onDismissRequest = { candidate = null },
-                title = { Text(stringResource(R.string.git_draft_title)) },
-                text = { CodeBlock(draft, diff = false, maxHeight = 280, wrapLines = true) },
-                confirmButton = {
-                    Button(onClick = { if (validConnection()) message = draft; candidate = null }, enabled = canOperate) {
-                        Text(stringResource(if (message.isBlank()) R.string.git_draft_use else R.string.git_draft_replace))
-                    }
-                },
-                dismissButton = { TextButton(onClick = { candidate = null }) { Text(stringResource(R.string.chat_cancel_short)) } },
-            )
+            ConfirmationDialog(
+                title = stringResource(R.string.git_draft_title),
+                confirm = stringResource(if (message.isBlank()) R.string.git_draft_use else R.string.git_draft_replace),
+                cancel = stringResource(R.string.chat_cancel_short), onDismiss = { candidate = null },
+                onConfirm = { if (validConnection()) message = draft; candidate = null },
+                enabled = canOperate, modifier = Modifier,
+            ) { CodeBlock(draft, maxHeight = 280, wrapLines = true) }
         }
         Surface(Modifier.fillMaxSize()) {
-            Scaffold(
-                modifier = Modifier.systemBarsPadding(),
-                snackbarHost = { SnackbarHost(snackbar) },
-                topBar = {
-                    TopAppBar(
-                        title = { Column { Text("Git"); if (sameServer && status?.isRepo == true) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) { Icon(Icons.Rounded.AccountTree, null, Modifier.size(14.dp)); Text(status.branchLabel(), style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis) } } },
-                        navigationIcon = { IconButton(onClick = onDismiss) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, stringResource(R.string.chat_close)) } },
-                        actions = { IconButton(onClick = ::refresh, enabled = connected && !busy) { if (busy) LoadingIndicator(Modifier.size(22.dp)) else Icon(Icons.Rounded.Refresh, stringResource(R.string.chat_git_sheet_054)) } },
-                    )
-                },
+            BackScaffold(
+                onDismiss, R.string.chat_close, modifier = Modifier.systemBarsPadding(), snackbar = snackbar,
+                title = { Column { Text("Git"); if (sameServer && status?.isRepo == true) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) { Icon(Icons.Rounded.AccountTree, null, Modifier.size(14.dp)); Text(status.branchLabel(), style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis) } } },
+                actions = { IconButton(onClick = ::refresh, enabled = connected && !update.running) { if (update.running) LoadingIndicator(Modifier.size(22.dp)) else Icon(Icons.Rounded.Refresh, stringResource(R.string.chat_git_sheet_054)) } },
             ) { padding ->
                 Column(Modifier.fillMaxSize().padding(padding)) {
-                    if (!sameServer || !sameProject) {
+                    if (!sameLocation) {
                         Text(if (!sameServer) stringResource(R.string.chat_git_sheet_053) else stringResource(R.string.chat_git_sheet_052), Modifier.padding(20.dp), color = MaterialTheme.colorScheme.error)
                     } else {
                         val failure = error ?: status?.error
@@ -271,9 +244,10 @@ fun GitSheet(sessionId: String, onDismiss: () -> Unit) {
                             else -> {
                                 GitOverview(status)
                                 FlowRow(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                    FilledTonalButton(onClick = { action("fetch") }, enabled = canOperate && status.remotes.isNotEmpty(), contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)) { GitActionLabel(Icons.Rounded.CloudDownload, appString(R.string.chat_git_sheet_047)) }
-                                    FilledTonalButton(onClick = { action("pull") }, enabled = canOperate && !status.detached && status.upstream != null, contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)) { GitActionLabel(Icons.Rounded.ArrowDownward, appString(R.string.chat_git_sheet_046)) }
-                                    Button(onClick = { if (status.upstream.isNullOrBlank()) chooseRemote = true else action("push") }, enabled = canOperate && !status.detached && status.head != null && status.remotes.isNotEmpty(), contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)) { GitActionLabel(Icons.Rounded.CloudUpload, appString(R.string.chat_git_sheet_026)) }
+                                    val actionPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
+                                    FilledTonalButton(onClick = { action("fetch") }, enabled = canOperate && status.remotes.isNotEmpty(), contentPadding = actionPadding) { GitActionLabel(Icons.Rounded.CloudDownload, appString(R.string.chat_git_sheet_047)) }
+                                    FilledTonalButton(onClick = { action("pull") }, enabled = canOperate && !status.detached && status.upstream != null, contentPadding = actionPadding) { GitActionLabel(Icons.Rounded.ArrowDownward, appString(R.string.chat_git_sheet_046)) }
+                                    Button(onClick = { if (status.upstream.isNullOrBlank()) chooseRemote = true else action("push") }, enabled = canOperate && !status.detached && status.head != null && status.remotes.isNotEmpty(), contentPadding = actionPadding) { GitActionLabel(Icons.Rounded.CloudUpload, appString(R.string.chat_git_sheet_026)) }
                                 }
                                 TabRow(selectedTabIndex = tab) {
                                     listOf(appString(R.string.chat_git_sheet_045, status.changedFiles), appString(R.string.chat_git_sheet_044), appString(R.string.chat_git_sheet_043)).forEachIndexed { index, label ->
@@ -287,9 +261,9 @@ fun GitSheet(sessionId: String, onDismiss: () -> Unit) {
                                         item("commit") {
                                             Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) { Icon(Icons.Rounded.Commit, null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.primary); Text(stringResource(R.string.chat_git_sheet_042, status.stagedFiles), style = MaterialTheme.typography.titleSmall) }
-                                                OutlinedTextField(value = message, onValueChange = { message = it }, label = { Text(stringResource(R.string.chat_git_sheet_041)) }, modifier = Modifier.fillMaxWidth(), minLines = 2, maxLines = 5, enabled = !busy)
-                                                OutlinedButton(onClick = ::requestDraft, enabled = canOperate && !generating && draftTarget.files.isNotEmpty()) {
-                                                    if (generating) LoadingIndicator(Modifier.size(18.dp)) else Icon(Icons.Rounded.AutoAwesome, null, Modifier.size(18.dp))
+                                                OutlinedTextField(value = message, onValueChange = { message = it }, label = { Text(stringResource(R.string.chat_git_sheet_041)) }, modifier = Modifier.fillMaxWidth(), minLines = 2, maxLines = 5, enabled = !update.running)
+                                                OutlinedButton(onClick = ::requestDraft, enabled = canOperate && !generate.running && draftTarget.files.isNotEmpty()) {
+                                                    if (generate.running) LoadingIndicator(Modifier.size(18.dp)) else Icon(Icons.Rounded.AutoAwesome, null, Modifier.size(18.dp))
                                                     Text(stringResource(draftTarget.scope.label, draftTarget.files.size), Modifier.padding(start = 8.dp))
                                                 }
                                                 if (status.conflictedFiles > 0) Text(stringResource(R.string.chat_git_sheet_040), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
@@ -300,18 +274,18 @@ fun GitSheet(sessionId: String, onDismiss: () -> Unit) {
                                             val chosen = status.files.filter { it.path in selected }
                                             Column(Modifier.padding(horizontal = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                                 Row(verticalAlignment = Alignment.CenterVertically) {
-                                                    Checkbox(checked = selected.size == status.files.size, onCheckedChange = { selected = if (it) status.files.map { file -> file.path }.toSet() else emptySet() }, enabled = !busy)
+                                                    Checkbox(checked = selected.size == status.files.size, onCheckedChange = { selected = if (it) status.files.map { file -> file.path }.toSet() else emptySet() }, enabled = !update.running)
                                                     Text(stringResource(R.string.chat_git_sheet_037, selected.size), Modifier.weight(1f), style = MaterialTheme.typography.labelLarge)
                                                 }
                                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
-                                                    OutlinedButton(onClick = { action("stage", paths = chosen.filter { it.unstaged || it.untracked || it.conflict }.map { it.path }) }, enabled = canOperate && chosen.any { it.unstaged || it.untracked || it.conflict }) { GitActionLabel(Icons.Rounded.PlaylistAdd, appString(R.string.chat_git_sheet_036)) }
+                                                    OutlinedButton(onClick = { action("stage", paths = chosen.filter(GitFile::hasWorkingTreeChanges).map { it.path }) }, enabled = canOperate && chosen.any(GitFile::hasWorkingTreeChanges)) { GitActionLabel(Icons.Rounded.PlaylistAdd, appString(R.string.chat_git_sheet_036)) }
                                                     OutlinedButton(onClick = { action("unstage", paths = chosen.filter { it.staged }.map { it.path }) }, enabled = canOperate && chosen.any { it.staged }) { GitActionLabel(Icons.Rounded.PlaylistRemove, appString(R.string.chat_git_sheet_035)) }
                                                     GitSortControls(fileSort, ascending, { fileSort = it }, { ascending = !ascending })
                                                 }
                                             }
                                         }
                                         items(sortedFiles, key = { it.path }) { file ->
-                                            GitFileRow(file, fileSort, file.path in selected, !busy, { checked -> selected = if (checked) selected + file.path else selected - file.path }, { staged -> diff = file.path to staged })
+                                            GitFileRow(file, fileSort, file.path in selected, !update.running, { checked -> selected = if (checked) selected + file.path else selected - file.path }, { staged -> diff = file.path to staged })
                                         }
                                         if (status.files.isEmpty()) item("clean") { Row(Modifier.padding(20.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) { Icon(Icons.Rounded.CheckCircle, null, Modifier.size(24.dp), tint = MaterialTheme.colorScheme.primary); Text(stringResource(R.string.chat_git_sheet_034), color = MaterialTheme.colorScheme.onSurfaceVariant) } }
                                         item("space") { Box(Modifier.padding(bottom = 14.dp)) }
@@ -340,23 +314,23 @@ fun GitSheet(sessionId: String, onDismiss: () -> Unit) {
             }
         }
     }
-    if (chooseRemote && sameServer && sameProject && status != null) {
+    if (chooseRemote && sameLocation && status != null) {
         var remote by remember { mutableStateOf(status.remotes.firstOrNull { it.name == "origin" }?.name ?: status.remotes.firstOrNull()?.name.orEmpty()) }
-        AlertDialog(
-            onDismissRequest = { chooseRemote = false }, title = { Text(stringResource(R.string.chat_git_sheet_028)) }, icon = { Icon(Icons.Rounded.CloudUpload, null) },
-            text = { Column { Text(stringResource(R.string.chat_git_sheet_027, status.branchLabel())); status.remotes.forEach { item -> Row(verticalAlignment = Alignment.CenterVertically) { RadioButton(selected = remote == item.name, onClick = { remote = item.name }); Text(item.name) } } } },
-            confirmButton = { Button(onClick = { chooseRemote = false; action("push", remote = remote, setUpstream = true) }, enabled = canOperate && remote.isNotBlank()) { GitActionLabel(Icons.Rounded.CloudUpload, appString(R.string.chat_git_sheet_026)) } },
-            dismissButton = { TextButton(onClick = { chooseRemote = false }) { Text(stringResource(R.string.chat_cancel_short)) } },
-        )
+        ConfirmationDialog(
+            stringResource(R.string.chat_git_sheet_028), appString(R.string.chat_git_sheet_026), stringResource(R.string.chat_cancel_short),
+            onDismiss = { chooseRemote = false }, onConfirm = { chooseRemote = false; action("push", remote = remote, setUpstream = true) },
+            enabled = canOperate && remote.isNotBlank(), modifier = Modifier,
+            icon = { Icon(Icons.Rounded.CloudUpload, null) }, confirmContent = { GitActionLabel(Icons.Rounded.CloudUpload, it) },
+        ) { Column { Text(stringResource(R.string.chat_git_sheet_027, status.branchLabel())); status.remotes.forEach { item -> Row(verticalAlignment = Alignment.CenterVertically) { RadioButton(selected = remote == item.name, onClick = { remote = item.name }); Text(item.name) } } } }
     }
-    if (createBranch && sameServer && sameProject) {
+    if (createBranch && sameLocation) {
         var name by remember { mutableStateOf("") }
-        AlertDialog(
-            onDismissRequest = { createBranch = false }, title = { Text(stringResource(R.string.chat_git_sheet_025)) }, icon = { Icon(Icons.Rounded.AccountTree, null) },
-            text = { OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text(stringResource(R.string.chat_git_sheet_024)) }, singleLine = true) },
-            confirmButton = { Button(onClick = { createBranch = false; action("branch", branch = name.trim()) }, enabled = canOperate && name.isNotBlank()) { GitActionLabel(Icons.Rounded.Add, appString(R.string.chat_git_sheet_023)) } },
-            dismissButton = { TextButton(onClick = { createBranch = false }) { Text(stringResource(R.string.chat_cancel_short)) } },
-        )
+        ConfirmationDialog(
+            stringResource(R.string.chat_git_sheet_025), appString(R.string.chat_git_sheet_023), stringResource(R.string.chat_cancel_short),
+            onDismiss = { createBranch = false }, onConfirm = { createBranch = false; action("branch", branch = name.trim()) },
+            enabled = canOperate && name.isNotBlank(), modifier = Modifier,
+            icon = { Icon(Icons.Rounded.AccountTree, null) }, confirmContent = { GitActionLabel(Icons.Rounded.Add, it) },
+        ) { OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text(stringResource(R.string.chat_git_sheet_024)) }, singleLine = true) }
     }
     diff?.let { target -> GitDiffDialog(sessionId, target.first, target.second, openedServer, openedCwd) { diff = null } }
 }
@@ -420,18 +394,14 @@ private fun GitOverview(status: GitStatus) {
 
 @Composable
 private fun GitSortControls(sort: GitFileSort, ascending: Boolean, onSort: (GitFileSort) -> Unit, onReverse: () -> Unit) {
-    var expanded by remember { mutableStateOf(false) }
+    val menu = remember { mutableStateOf(false) }
     Box {
-        TextButton(onClick = { expanded = true }) {
+        TextButton(onClick = { menu.value = true }) {
             GitActionLabel(Icons.AutoMirrored.Rounded.Sort, stringResource(R.string.git_file_sort_by, stringResource(sort.label)))
         }
-        AppDropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+        menu.ActionMenu {
             GitFileSort.entries.forEach { choice ->
-                DropdownMenuItem(
-                    text = { Text(stringResource(choice.label)) },
-                    trailingIcon = { if (choice == sort) Icon(Icons.Rounded.Check, null) },
-                    onClick = { expanded = false; onSort(choice) },
-                )
+                menu.ActionMenuItem(stringResource(choice.label), trailing = { if (choice == sort) Icon(Icons.Rounded.Check, null) }) { onSort(choice) }
             }
         }
     }
@@ -443,10 +413,8 @@ private fun GitSortControls(sort: GitFileSort, ascending: Boolean, onSort: (GitF
 
 @Composable
 private fun GitFileRow(file: GitFile, sort: GitFileSort, selected: Boolean, enabled: Boolean, onSelect: (Boolean) -> Unit, onDiff: (Boolean) -> Unit) {
-    val path = file.path.replace('\\', '/')
-    val name = path.substringAfterLast('/')
-    val directory = path.substringBeforeLast('/', "")
-    val unstaged = file.unstaged || file.untracked || file.conflict
+    val (name, directory) = fileParts(file.path)
+    val unstaged = file.hasWorkingTreeChanges
     val labels = listOfNotNull(
         if (file.conflict) stringResource(R.string.chat_git_sheet_016) else null,
         if (file.untracked) stringResource(R.string.chat_git_sheet_015) else null,
@@ -493,7 +461,7 @@ private fun GitHistory(logs: List<GitLogEntry>?, modifier: Modifier) {
                     Text("${commit.shortHash} · ${commit.author}", style = MaterialTheme.typography.labelSmall.copy(fontFamily = Mono), color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Text(commit.date.replace('T', ' ').take(19), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
-                IconButton(onClick = { context.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(ClipData.newPlainText(appString(R.string.chat_git_sheet_010), commit.hash)) }) { Icon(Icons.Rounded.ContentCopy, stringResource(R.string.chat_git_sheet_009), Modifier.size(18.dp)) }
+                IconButton(onClick = { context.copyPlainText(appString(R.string.chat_git_sheet_010), commit.hash) }) { Icon(Icons.Rounded.ContentCopy, stringResource(R.string.chat_git_sheet_009), Modifier.size(18.dp)) }
             }
         }
     }
@@ -509,15 +477,13 @@ private fun GitActionLabel(icon: ImageVector, text: String) {
 }
 
 @Composable
-internal fun GitDiffDialog(sessionId: String, path: String, staged: Boolean, openedServer: dev.remotecode.data.ConnectionIdentity?, openedCwd: String?, onDismiss: () -> Unit) {
+internal fun GitDiffDialog(sessionId: String, path: String, staged: Boolean, openedServer: ConnectionIdentity?, openedCwd: String?, onDismiss: () -> Unit) {
     val repo = RemoteCodeApp.instance.repository
     val settings by repo.settings.collectAsState()
-    val activeServer by repo.activeServerIdentity.collectAsState()
     val connection by repo.connection.collectAsState()
     val foreground by repo.appForeground.collectAsState()
-    val sessions by repo.sessions.collectAsState()
-    val sameServer = openedServer != null && activeServer == openedServer
-    val sameProject = openedCwd != null && sessions.firstOrNull { it.id == sessionId }?.cwd == openedCwd
+    val (sameServer, sameProject) = gitLocationMatches(sessionId, openedServer, openedCwd)
+    val sameLocation = sameServer && sameProject
     var result by remember(sessionId, path, staged, openedServer) { mutableStateOf<GitDiff?>(null) }
     var error by remember(sessionId, path, staged, openedServer) { mutableStateOf<String?>(null) }
     var retry by remember { mutableIntStateOf(0) }
@@ -525,41 +491,37 @@ internal fun GitDiffDialog(sessionId: String, path: String, staged: Boolean, ope
     val wrapLines = settings?.codeWrap ?: true
     LaunchedEffect(sessionId, path, staged, openedServer, sameServer, sameProject, foreground, connection is ConnState.Connected, retry) {
         val target = repo.api.server?.takeIf { it.connectionIdentity() == openedServer } ?: return@LaunchedEffect
-        if (!foreground || !sameServer || !sameProject) return@LaunchedEffect
+        if (!foreground || !sameLocation) return@LaunchedEffect
         repo.detailChanges(sessionId, SessionDetailField.Git).refreshOnChanges({ 30_000L }, minIntervalMs = 2_000) {
             if (repo.session(sessionId)?.cwd != openedCwd) return@refreshOnChanges
-            try {
+            runUiRequest(R.string.chat_git_sheet_008, { error = it }) {
                 result = repo.api.gitDiff(sessionId, path, staged, expectedServer = target)
                 error = null
-            } catch (e: CancellationException) { throw e }
-            catch (e: Exception) { error = e.message ?: appString(R.string.chat_git_sheet_008) }
+            }
         }
     }
-    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+    FullWidthDialog(onDismiss) {
         Surface(Modifier.fillMaxSize()) {
-            Scaffold(modifier = Modifier.systemBarsPadding(), topBar = {
-                TopAppBar(title = { Text(if (staged) stringResource(R.string.chat_git_sheet_007) else stringResource(R.string.chat_git_sheet_006), style = MaterialTheme.typography.titleMedium) },
-                    navigationIcon = { IconButton(onClick = onDismiss) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, stringResource(R.string.chat_back)) } },
-                    actions = {
-                        IconToggleButton(checked = wrapLines, onCheckedChange = { on -> scope.launch { repo.settingsStore.setCodeWrap(on) } }) {
-                            Icon(Icons.AutoMirrored.Rounded.WrapText, stringResource(R.string.chat_code_viewer_018, if (wrapLines) "ON" else "OFF"))
-                        }
-                    })
-            }) { padding ->
+            BackScaffold(
+                onDismiss, R.string.chat_back, modifier = Modifier.systemBarsPadding(),
+                title = { Text(if (staged) stringResource(R.string.chat_git_sheet_007) else stringResource(R.string.chat_git_sheet_006), style = MaterialTheme.typography.titleMedium) },
+                actions = { CodeWrapToggle(wrapLines, scope) },
+            ) { padding ->
                 Column(Modifier.fillMaxSize().padding(padding).padding(horizontal = 12.dp)) {
                     SelectionContainer { Text(path, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(vertical = 8.dp)) }
-                    if (sameServer && sameProject && error != null) Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (sameLocation && error != null) Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(error.orEmpty(), Modifier.weight(1f), color = MaterialTheme.colorScheme.error)
                         TextButton(onClick = { retry++ }) { Text(stringResource(R.string.chat_git_sheet_004)) }
                     }
+                    val diff = result
                     when {
-                        !sameServer || !sameProject -> Text(stringResource(R.string.chat_git_sheet_005), color = MaterialTheme.colorScheme.error)
-                        result == null && error == null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { LoadingIndicator() }
-                        result != null -> {
-                            if (result!!.binary) Text(stringResource(R.string.chat_git_sheet_003), Modifier.padding(vertical = 8.dp))
-                            if (result!!.truncated) Text(stringResource(R.string.chat_git_sheet_002), color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
-                            if (result!!.text.isBlank() && !result!!.binary) Text(stringResource(R.string.chat_git_sheet_001))
-                            else DiffCodeView(result!!.text, path, wrapLines, Modifier.weight(1f).padding(bottom = 12.dp))
+                        !sameLocation -> Text(stringResource(R.string.chat_git_sheet_005), color = MaterialTheme.colorScheme.error)
+                        diff == null && error == null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { LoadingIndicator() }
+                        diff != null -> {
+                            if (diff.binary) Text(stringResource(R.string.chat_git_sheet_003), Modifier.padding(vertical = 8.dp))
+                            if (diff.truncated) Text(stringResource(R.string.chat_git_sheet_002), color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+                            if (diff.text.isBlank() && !diff.binary) Text(stringResource(R.string.chat_git_sheet_001))
+                            else DiffCodeRows(diff.text, path, wrapLines, Modifier.weight(1f).padding(bottom = 12.dp), Int.MAX_VALUE, showMinimap = true)
                         }
                         else -> Unit
                     }

@@ -41,7 +41,11 @@ class DesktopTouchGesturesTest {
         val b = finger(31, 14, 7)
         gestures.down(a, 10)
         assertFalse(gestures.up(a, 50))
-        gestures.advance(351)
+        assertEquals(350L, gestures.nextDeadline())
+        gestures.advance(349)
+        assertTrue(inputs.isEmpty())
+        gestures.advance(350)
+        assertNull(gestures.nextDeadline())
         gestures.down(a, 400)
         gestures.secondDown(a, b, 420)
         gestures.move(b, a) // pointer index order can change
@@ -236,7 +240,11 @@ class DesktopTouchGesturesTest {
         assertEquals(listOf("cursorDragStart", "cursorDragMove", "cursorDragMove"), inputs.map { it.type })
         assertEquals(0.005, inputs[1].point!!.x, 0.0001)
         assertEquals(-0.005, inputs[2].point!!.x, 0.0001)
+        assertEquals(1570L, gestures.nextDeadline())
+        gestures.advance(1569)
+        assertEquals(3, inputs.size)
         gestures.advance(1570)
+        assertEquals(2820L, gestures.nextDeadline())
         assertEquals(DesktopPoint(0.0, 0.0), inputs.last().point)
         assertFalse(gestures.up(start, 1580))
         assertEquals("cursorDragEnd", inputs.last().type)
@@ -276,12 +284,29 @@ class DesktopTouchGesturesTest {
         val start = finger(20, 20)
         gestures.touchpad = false
         gestures.down(start, 0)
+        assertEquals(500L, gestures.nextDeadline())
+        gestures.advance(499)
+        assertTrue(inputs.isEmpty())
         gestures.advance(500)
+        assertNull(gestures.nextDeadline())
         gestures.up(start, 700)
         gestures.down(start, 1000)
         gestures.move(finger(90, 55))
         assertFalse(gestures.up(finger(110, 75), 1400))
         assertEquals(listOf("rightClick", "drag"), inputs.map { it.type })
         assertEquals(DesktopPoint(0.55f.toDouble(), 0.75), inputs.last().end)
+    }
+
+    @Test fun aDirectHoldStillAllowsTwoFingerPanWithoutAnotherClick() {
+        gestures.touchpad = false
+        val moved = finger(25, 20)
+        gestures.down(finger(20, 20), 0)
+        gestures.advance(500)
+        gestures.move(moved, time = 520)
+        gestures.secondDown(moved, finger(65, 20, 1), 530)
+        gestures.move(finger(35, 20), finger(75, 20, 1), 550)
+        gestures.up(finger(35, 20), 580)
+        assertEquals(listOf("rightClick"), inputs.map { it.type })
+        assertEquals(listOf<Float?>(null), transforms)
     }
 }

@@ -1,5 +1,6 @@
 package dev.remotecode.ui.chat
 
+import dev.remotecode.ui.common.AppModalBottomSheet
 import dev.remotecode.R
 import dev.remotecode.i18n.appString
 import dev.remotecode.i18n.localizedServerMessage
@@ -8,7 +9,6 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -20,8 +20,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -37,11 +37,9 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialShapes
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.toShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -103,16 +101,15 @@ private fun String.previewsInput(input: String): Boolean {
     return prefix.isNotBlank() && input.startsWith(prefix)
 }
 
-fun diffStats(diff: String?): Pair<Int, Int> {
-    if (diff.isNullOrEmpty()) return 0 to 0
-    val rows = parseDiff(diff)
-    return rows.count { it.kind == '+' } to rows.count { it.kind == '-' }
-}
-
 private fun editStats(entry: Entry): Pair<Int, Int> {
-    val detail = entry.detail ?: return 0 to 0
-    if (entry.tool == "fileChange" && isLegacyFileSnapshot(entry.title, entry.files, detail)) return 0 to 0
-    return diffStats(detail)
+    val diff = entry.detail?.takeUnless { entry.tool == "fileChange" && isLegacyFileSnapshot(entry.title, entry.files, it) }
+    if (diff.isNullOrEmpty()) return 0 to 0
+    var added = 0
+    var removed = 0
+    visitDiff(diff) { row, _ ->
+        if (row.kind == '+') added++ else if (row.kind == '-') removed++
+    }
+    return added to removed
 }
 
 /** 最後の太字見出し、なければ最終段落の先頭文を使う。 */
@@ -127,15 +124,13 @@ fun thinkingHeadline(text: String): String {
 @Composable
 fun ThinkingView(e: Entry, mode: String) {
     val text = e.text.orEmpty().trim()
-    if (text.isEmpty() && !e.streaming) return
     var expanded by rememberSaveable(e.id) { mutableStateOf<Boolean?>(null) }
     val bodyStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = ChatFont, fontStyle = FontStyle.Italic)
     val horizontalPadding = 6.dp
     val bodyIndent = 22.dp
     BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val summaryByDefault = if (mode == "summary") {
-            true
-        } else if (!e.streaming && text.isNotEmpty() && '\n' !in text && '\r' !in text && constraints.hasBoundedWidth) {
+        val summaryByDefault = mode == "summary" || run {
+            if (e.streaming || text.isEmpty() || '\n' in text || '\r' in text || !constraints.hasBoundedWidth) return@run false
             val bodyWidth = with(LocalDensity.current) {
                 constraints.maxWidth - 2 * horizontalPadding.roundToPx() - bodyIndent.roundToPx()
             }
@@ -143,8 +138,6 @@ fun ThinkingView(e: Entry, mode: String) {
             bodyWidth > 0 && !measurer.measure(
                 text, style = bodyStyle, maxLines = 1, constraints = Constraints(maxWidth = bodyWidth),
             ).hasVisualOverflow
-        } else {
-            false
         }
         val open = expanded ?: !summaryByDefault
         val summary = summaryByDefault && !open
@@ -160,23 +153,15 @@ fun ThinkingView(e: Entry, mode: String) {
                 Icon(Icons.Rounded.Lightbulb, null, Modifier.size(16.dp), tint = MaterialTheme.colorScheme.tertiary)
                 Spacer(Modifier.size(6.dp))
                 val label = if (e.streaming) stringResource(R.string.chat_thinking) else stringResource(R.string.chat_thoughts)
-                if (summary) {
-                    Text(
-                        thinkingHeadline(text).ifBlank { label } + if (e.streaming) " …" else "",
-                        style = MaterialTheme.typography.labelLarge.copy(fontFamily = ChatFont),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
-                } else {
-                    Text(
-                        label,
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.weight(1f),
-                    )
-                }
+                val headline = if (summary) thinkingHeadline(text).ifBlank { label } else label
+                Text(
+                    headline + if (summary && e.streaming) " …" else "",
+                    style = if (summary) MaterialTheme.typography.labelLarge.copy(fontFamily = ChatFont) else MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = if (summary) 1 else Int.MAX_VALUE,
+                    overflow = if (summary) TextOverflow.Ellipsis else TextOverflow.Clip,
+                    modifier = Modifier.weight(1f),
+                )
                 Icon(if (open) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             if (!summary && text.isNotEmpty()) {
@@ -195,11 +180,9 @@ fun ThinkingView(e: Entry, mode: String) {
     }
 }
 
-private fun fileParts(path: String): Pair<String, String> {
+internal fun fileParts(path: String): Pair<String, String> {
     val norm = path.replace('\\', '/')
-    val name = norm.substringAfterLast('/')
-    val dir = if (norm.contains('/')) norm.substringBeforeLast('/') else ""
-    return name to dir
+    return norm.substringAfterLast('/') to norm.substringBeforeLast('/', "")
 }
 
 @Composable
@@ -221,7 +204,19 @@ internal fun ToolCard(e: Entry, wrap: ToolWrapPreferences, detailed: Boolean) {
     }
     val preview = multipleEdits || isEdit && e.hasToolDetail
     val previewLines = if (open) Int.MAX_VALUE else 12
-    val hasMedia = !e.media.isNullOrEmpty() || !e.videos.isNullOrEmpty()
+    val detail = input.detail
+    val inlinePreview = detailed && (preview || isCommand)
+    val showDetails: @Composable () -> Unit = {
+        if (preview) EditPreview(e, maxLines = previewLines, wrapLines = wrap.input, files = files)
+        else if (detail != null) CodeBlock(detail, language = if (isCommand) commandCodeLanguage(e.tool, detail) else null, wrapLines = wrap.input)
+        val output = e.output?.takeIf { it.isNotBlank() && (if (inlinePreview) isCommand else open) }
+        if (output != null) {
+            if (!detailed) Text(stringResource(R.string.chat_entry_views_028), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            CodeBlock(output, maxLines = if (inlinePreview && !open) 6 else Int.MAX_VALUE, tail = inlinePreview, wrapLines = wrap.output)
+        }
+        val missingDetail = if (detailed) e.detail.isNullOrBlank() else detail == null && !e.hasToolDetail
+        if (!inlinePreview && open && missingDetail && output == null) EmptyToolDetails()
+    }
     val headerPadding = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
     val compactBodyPadding = Modifier.padding(start = 14.dp, end = 14.dp, bottom = 12.dp)
     val x = Extra.colors
@@ -243,18 +238,15 @@ internal fun ToolCard(e: Entry, wrap: ToolWrapPreferences, detailed: Boolean) {
                         Text(name, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         if (dir.isNotBlank()) Text(dir, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.StartEllipsis)
                     } else {
-                        if (heading != null) Text(
-                            highlightedCode(heading, if (isCommand) commandCodeLanguage(e.tool, heading) else codeLanguage("plain.txt")),
-                            style = MaterialTheme.typography.bodyMedium.copy(fontFamily = Mono),
-                            softWrap = wrap.input,
-                            modifier = if (wrap.input) Modifier else Modifier.horizontalScroll(rememberScrollState()),
-                            maxLines = when {
+                        if (heading != null) {
+                            val language = if (isCommand) commandCodeLanguage(e.tool, heading) else codeLanguage("plain.txt")
+                            val lines = when {
                                 open -> if (detailed) 8 else 6
                                 detailed && isCommand -> 3
                                 else -> 1
-                            },
-                            overflow = TextOverflow.Ellipsis,
-                        )
+                            }
+                            ToolInputHeading(highlightedCode(heading, language), lines, wrap.input)
+                        }
                         if (multipleEdits && !e.title.isNullOrBlank() && !isFileChangeSummary(e.title)) {
                             Text(e.title, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
@@ -274,46 +266,28 @@ internal fun ToolCard(e: Entry, wrap: ToolWrapPreferences, detailed: Boolean) {
                 } else if (!detailed) Spacer(Modifier.size(8.dp))
                 StatusIcon(e.status)
             }
-            if (hasMedia && !detailed) EntryMedia(e.media, e.videos, compactBodyPadding)
+            if (!detailed) EntryMedia(e.media, e.videos, compactBodyPadding)
             when {
-                detailed && preview -> EditPreview(e, maxLines = previewLines, wrapLines = wrap.input, files = files)
-                isTodo && input.detail != null -> Text(input.detail, style = MaterialTheme.typography.bodyMedium)
-                detailed && isCommand -> {
-                    if (input.detail != null) CodeBlock(input.detail, diff = false, language = commandCodeLanguage(e.tool, input.detail), wrapLines = wrap.input)
-                    if (!e.output.isNullOrBlank()) CodeBlock(e.output, diff = false, maxLines = if (open) Int.MAX_VALUE else 6, tail = true, wrapLines = wrap.output)
-                }
-                open || multipleEdits -> {
-                    Column(if (detailed) Modifier else compactBodyPadding, verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        if (preview) {
-                            EditPreview(e, maxLines = previewLines, wrapLines = wrap.input, files = files)
-                        } else if (input.detail != null) {
-                            CodeBlock(input.detail, diff = false, language = if (isCommand) commandCodeLanguage(e.tool, input.detail) else null, wrapLines = wrap.input)
-                        }
-                        if (open && !e.output.isNullOrBlank()) {
-                            if (!detailed) Text(stringResource(R.string.chat_entry_views_028), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            CodeBlock(e.output, diff = false, wrapLines = wrap.output)
-                        }
-                        val missingDetail = if (detailed) e.detail.isNullOrBlank() else input.detail == null && !e.hasToolDetail
-                        if (open && missingDetail && e.output.isNullOrBlank()) {
-                            Text(stringResource(R.string.chat_entry_extras_013), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                    }
-                }
+                inlinePreview -> showDetails()
+                isTodo && detail != null -> Text(detail, style = MaterialTheme.typography.bodyMedium)
+                open || multipleEdits -> Column(if (detailed) Modifier else compactBodyPadding, verticalArrangement = Arrangement.spacedBy(8.dp)) { showDetails() }
             }
-            if (hasMedia && detailed) EntryMedia(e.media, e.videos)
+            if (detailed) EntryMedia(e.media, e.videos)
         }
     }
 }
 
-private fun agentStatusLabel(status: String?, state: AgentWorkflowState) = when (state) {
-    AgentWorkflowState.ACTIVE -> when (status) {
-        "waiting", "awaiting_input", "awaiting_approval" -> appString(R.string.chat_waiting)
-        else -> appString(R.string.chat_working)
-    }
-    AgentWorkflowState.FAILED -> appString(R.string.chat_failed)
-    AgentWorkflowState.CANCELLED -> appString(R.string.chat_entry_extras_012)
-    AgentWorkflowState.COMPLETED -> appString(R.string.chat_completed)
-    AgentWorkflowState.UNKNOWN -> appString(R.string.chat_workflow_status_unknown)
+private val agentWaitingStatuses = setOf("waiting", "awaiting_input", "awaiting_approval")
+private val workflowWaitingStatuses = setOf("pending", "queued", "paused")
+
+internal fun agentStateLabel(entry: Entry, state: AgentWorkflowState, workflow: Boolean = false): Int = when (state) {
+    AgentWorkflowState.ACTIVE ->
+        if (entry.status in agentWaitingStatuses || workflow && entry.status in workflowWaitingStatuses) R.string.chat_waiting
+        else R.string.chat_working
+    AgentWorkflowState.FAILED -> R.string.chat_failed
+    AgentWorkflowState.CANCELLED -> R.string.chat_entry_extras_012
+    AgentWorkflowState.COMPLETED -> R.string.chat_completed
+    AgentWorkflowState.UNKNOWN -> R.string.chat_workflow_status_unknown
 }
 
 internal data class OpenAgentAction(val openingId: String?, val connected: Boolean, val open: (Entry) -> Unit)
@@ -334,12 +308,13 @@ internal fun AgentChatButton(entry: Entry, action: OpenAgentAction) {
 }
 
 @Composable
-fun AgentCard(e: Entry, children: List<Entry>, display: Display, respond: Responder, allChildren: Map<String, List<Entry>>) {
+internal fun ChatEntryRenderer.AgentCard(e: Entry) {
+    val nested = children[e.id].orEmpty()
     var open by rememberSaveable(e.id) { mutableStateOf(false) }
     var shownChildren by rememberSaveable(e.id) { mutableIntStateOf(40) }
-    val state = agentState(e.status, e.streaming, e.ok)
+    val state = e.agentState
     val running = state == AgentWorkflowState.ACTIVE
-    val tools = children.filter { it.kind == "tool" }
+    val tools = nested.filter { it.kind == "tool" }
     Card(
         onClick = { open = !open },
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f)),
@@ -354,7 +329,7 @@ fun AgentCard(e: Entry, children: List<Entry>, display: Display, respond: Respon
                 ) { Icon(Icons.Rounded.SmartToy, null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSecondary) }
                 Spacer(Modifier.size(12.dp))
                 Column(Modifier.weight(1f)) {
-                    Text(stringResource(R.string.chat_entry_extras_011, agentStatusLabel(e.status, state)), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSecondaryContainer)
+                    Text(stringResource(R.string.chat_entry_extras_011, appString(agentStateLabel(e, state))), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSecondaryContainer)
                     Text(e.title ?: stringResource(R.string.chat_subagent), style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     e.text?.takeIf { it.isNotBlank() }?.let {
                         Text(it, style = MaterialTheme.typography.labelSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -383,17 +358,17 @@ fun AgentCard(e: Entry, children: List<Entry>, display: Display, respond: Respon
             }
             if (open) {
                 LabeledToolCode(R.string.chat_entry_extras_009, e.detail, maxHeight = 200, wrapLines = display.toolWrap.input)
-                if (children.isEmpty()) {
+                if (nested.isEmpty()) {
                     Text(if (running) stringResource(R.string.chat_entry_extras_008) else stringResource(R.string.chat_entry_extras_007), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 Column(Modifier.padding(start = 4.dp)) {
-                    if (children.size > shownChildren) {
+                    if (nested.size > shownChildren) {
                         TextButton(onClick = { shownChildren += 40 }) {
-                            Text(stringResource(R.string.chat_entry_extras_006, children.size - shownChildren))
+                            Text(stringResource(R.string.chat_entry_extras_006, nested.size - shownChildren))
                         }
                     }
-                    children.takeLast(shownChildren).forEach { c ->
-                        key(c.id) { EntryView(c, respond, display = display, children = allChildren) }
+                    nested.takeLast(shownChildren).forEach { c ->
+                        key(c.id) { EntryView(c) }
                     }
                 }
                 LabeledToolCode(R.string.chat_entry_extras_005, e.output, maxHeight = 260, wrapLines = display.toolWrap.output)
@@ -403,48 +378,54 @@ fun AgentCard(e: Entry, children: List<Entry>, display: Display, respond: Respon
 }
 
 @Composable
+internal fun EmptyToolDetails() {
+    Text(stringResource(R.string.chat_entry_extras_013), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+}
+
+@Composable
 internal fun LabeledToolCode(label: Int, text: String?, maxHeight: Int, wrapLines: Boolean) {
     if (text.isNullOrBlank()) return
     Text(stringResource(label), style = MaterialTheme.typography.labelMedium)
-    CodeBlock(text, diff = false, maxHeight = maxHeight, wrapLines = wrapLines)
+    CodeBlock(text, maxHeight = maxHeight, wrapLines = wrapLines)
 }
 
 @Composable
 internal fun ChatEntrySheet(onDismiss: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
     val chatLinks = LocalUriHandler.current
-    ModalBottomSheet(modifier = dev.remotecode.ui.common.hapticArea(), onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
+    AppModalBottomSheet(onDismiss) {
         // The sheet has its own Android window. Resolve file paths with the chat's handler.
         CompositionLocalProvider(LocalUriHandler provides chatLinks) { content() }
     }
 }
 
 @Composable
-fun AgentsSheet(agents: List<Entry>, children: Map<String, List<Entry>>, display: Display, respond: Responder, onDismiss: () -> Unit) {
-    val sections = remember(agents) { agentSections(agents) }
+private fun EntrySheetList(emptyLabel: Int?, content: LazyListScope.() -> Unit) {
+    if (emptyLabel != null) Text(stringResource(emptyLabel), Modifier.padding(20.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
+    LazyColumn(Modifier.heightIn(max = 640.dp), content = content)
+}
+
+@Composable
+internal fun ChatEntryRenderer.AgentsSheet(agents: List<Entry>, onDismiss: () -> Unit) {
+    val (activeAgents, completedAgents) = remember(agents) { agentSections(agents) }
     ChatEntrySheet(onDismiss) {
         Text(stringResource(R.string.chat_chat_screen_051, agents.size), style = MaterialTheme.typography.headlineSmall, modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp))
-        if (agents.isEmpty()) {
-            Text(stringResource(R.string.chat_entry_extras_004), modifier = Modifier.padding(20.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
-        LazyColumn(Modifier.heightIn(max = 640.dp)) {
-            item(key = "__agents_active") {
-                Text(stringResource(R.string.chat_entry_extras_003, sections.active.size), style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary, modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp).semantics { heading() })
-            }
-            items(sections.active, key = { it.id }) { a ->
-                EntryView(a, respond, display = display, children = children)
-            }
-            item(key = "__agents_completed") {
-                Text(stringResource(R.string.chat_entry_extras_002, sections.completed.size), style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp).semantics { heading() })
-            }
-            items(sections.completed, key = { it.id }) { a ->
-                EntryView(a, respond, display = display, children = children)
+        EntrySheetList(R.string.chat_entry_extras_004.takeIf { agents.isEmpty() }) {
+            for (active in listOf(true, false)) {
+                val group = if (active) activeAgents else completedAgents
+                val label = if (active) R.string.chat_entry_extras_003 else R.string.chat_entry_extras_002
+                item(key = if (active) "__agents_active" else "__agents_completed") {
+                    Text(stringResource(label, group.size), style = MaterialTheme.typography.labelLarge,
+                        color = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp).semantics { heading() })
+                }
+                items(group, key = { it.id }) { entry -> EntryView(entry) }
             }
         }
     }
 }
 
 @Composable
-fun ChangedFilesSheet(edits: List<Entry>, wrap: ToolWrapPreferences, onDismiss: () -> Unit) {
+internal fun ChatEntryRenderer.ChangedFilesSheet(edits: List<Entry>, onDismiss: () -> Unit) {
     val x = Extra.colors
     ChatEntrySheet(onDismiss) {
         val total = remember(edits) { edits.fold(0 to 0) { acc, e -> editStats(e).let { (a, d) -> acc.first + a to acc.second + d } } }
@@ -454,12 +435,9 @@ fun ChangedFilesSheet(edits: List<Entry>, wrap: ToolWrapPreferences, onDismiss: 
             Spacer(Modifier.size(6.dp))
             Text("−${total.second}", color = x.diffRemove, fontFamily = Mono)
         }
-        if (edits.isEmpty()) {
-            Text(stringResource(R.string.chat_entry_extras_001), modifier = Modifier.padding(20.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
-        LazyColumn(Modifier.heightIn(max = 640.dp)) {
+        EntrySheetList(R.string.chat_entry_extras_001.takeIf { edits.isEmpty() }) {
             items(edits.asReversed(), key = { it.id }) { e ->
-                Box(Modifier.padding(horizontal = 14.dp, vertical = 4.dp)) { ToolCard(e, wrap, detailed = true) }
+                Box(Modifier.padding(horizontal = 14.dp, vertical = 4.dp)) { ToolCard(e, display.toolWrap, detailed = true) }
             }
         }
         Surface(Modifier.padding(8.dp)) { TextButton(onClick = onDismiss) { Text(stringResource(R.string.chat_close)) } }

@@ -47,10 +47,21 @@ func TestCodexContextBreakdownUsesRolloutRecordsAndMeasuredUsage(t *testing.T) {
 		}}},
 	)
 	config := M{"codexPrices": M{"test-model": M{"input": 1, "output": 1}}}
-	first, err := codexContextBreakdown(thread, config)
-	if err != nil {
-		t.Fatal(err)
+	type snapshot struct {
+		used, window float64
+		model        string
+		weights      [codexContextCount]int64
 	}
+	read := func() (result snapshot) {
+		t.Helper()
+		if err := readAnalyticsTranscript("codex", path, config, func(s *analyticsState, _ int64) {
+			result = snapshot{s.used, s.window, s.model, s.codexContext.weights}
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+	first := read()
 	if first.used != 2033 || first.window != 475000 || first.model != "test-model" {
 		t.Fatalf("Unexpected measured context: %+v", first)
 	}
@@ -58,11 +69,17 @@ func TestCodexContextBreakdownUsesRolloutRecordsAndMeasuredUsage(t *testing.T) {
 		t.Fatalf("Base64 influenced the context estimate: %v", first.weights)
 	}
 	var total float64
-	parts := first.categories(first.used)
-	for _, part := range parts {
-		total += N(part, "tokens")
+	detail, err := providerEstimatedContext(&Record{Info: M{"provider": "codex", "externalId": thread}}, config)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if total != first.used || len(parts) != 8 {
+	parts := maps(detail["categories"])
+	for _, part := range parts {
+		if S(part, "kind") != "free" {
+			total += N(part, "tokens")
+		}
+	}
+	if total != first.used || len(parts) != 9 {
 		t.Fatalf("Breakdown = %v, total = %v", parts, total)
 	}
 
@@ -75,10 +92,7 @@ func TestCodexContextBreakdownUsesRolloutRecordsAndMeasuredUsage(t *testing.T) {
 		{"type": "compaction", "encrypted_content": "summary-block"},
 		{"type": "message", "role": "user", "content": []M{{"type": "input_text", "text": "Current question"}}},
 	}}})
-	compacted, err := codexContextBreakdown(thread, config)
-	if err != nil {
-		t.Fatal(err)
-	}
+	compacted := read()
 	if compacted.weights[codexContextSummary] == 0 || compacted.weights[codexContextMessages] == 0 || compacted.weights[codexContextToolRuns] != 0 || compacted.weights[codexContextImages] != 0 {
 		t.Fatalf("Compaction did not replace the previous history: %v", compacted.weights)
 	}
@@ -88,14 +102,11 @@ func TestCodexContextBreakdownUsesRolloutRecordsAndMeasuredUsage(t *testing.T) {
 		}
 	}
 	writeRows(M{"type": "world_state", "payload": M{"full": false, "state": M{"environments": nil}}})
-	last, err := codexContextBreakdown(thread, config)
-	if err != nil {
-		t.Fatal(err)
-	}
+	last := read()
 	if weight := last.weights[codexContextWorld]; weight <= 0 || weight >= first.weights[codexContextWorld] {
 		t.Fatalf("Partial environment update erased or did not replace a field: %v", last.weights)
 	}
-	if repeated, err := codexContextBreakdown(thread, config); err != nil || repeated != last {
-		t.Fatalf("Reading the same file changed weights: %+v, %v", repeated, err)
+	if repeated := read(); repeated != last {
+		t.Fatalf("Reading the same file changed weights: %+v", repeated)
 	}
 }

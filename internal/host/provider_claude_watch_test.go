@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -220,7 +221,13 @@ func TestClaudeWatcherFindsBridgeSuccessorAfterClear(t *testing.T) {
 	if bridge.id != "bridge-id" || !bridge.detached.IsZero() {
 		t.Fatalf("invalid initial bridge state: %+v", bridge)
 	}
-	write(path, attached+detached)
+	boundary := attached + strings.Repeat(" ", 8<<10) + detached
+	write(path, boundary+strings.TrimSuffix(detached, "\n"))
+	read()
+	if bridge.offset != int64(len(boundary)) || !bridge.detached.IsZero() {
+		t.Fatalf("watcher accepted an oversized or unfinished row: %+v", bridge)
+	}
+	write(path, boundary+detached)
 	read()
 	write(next, attached)
 	write(other, "{\"type\":\"user\",\"bridgeSessionId\":\"bridge-id\"}\n")

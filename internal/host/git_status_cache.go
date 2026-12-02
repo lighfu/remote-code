@@ -1,6 +1,9 @@
 package host
 
 import (
+	stdmaps "maps"
+	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 )
@@ -51,11 +54,7 @@ func (c *gitStatusCache) read(key string, force bool, load func() (M, error)) (M
 		return r.wait()
 	}
 	now := time.Now()
-	for path, r := range c.entries {
-		if !r.until.IsZero() && !now.Before(r.until) {
-			delete(c.entries, path)
-		}
-	}
+	stdmaps.DeleteFunc(c.entries, func(_ string, r *gitStatusRead) bool { return !r.until.IsZero() && !now.Before(r.until) })
 	r := &gitStatusRead{done: make(chan struct{})}
 	c.entries[key] = r
 	c.mu.Unlock()
@@ -78,4 +77,23 @@ func (c *gitStatusCache) invalidate(key string) {
 	c.mu.Lock()
 	delete(c.entries, key)
 	c.mu.Unlock()
+}
+
+func (c *gitStatusCache) invalidateWorktree(cwd string) {
+	if !filepath.IsAbs(cwd) {
+		return
+	}
+	path := fileKey(filepath.Clean(cwd))
+	// Git can cache the canonical root even when the session opened through
+	// a junction, a symlink, or a Windows short path.
+	resolved, err := filepath.EvalSymlinks(cwd)
+	paths := []string{path}
+	if err == nil && fileKey(resolved) != path {
+		paths = append(paths, fileKey(resolved))
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	stdmaps.DeleteFunc(c.entries, func(key string, _ *gitStatusRead) bool {
+		return slices.ContainsFunc(paths, func(path string) bool { return fileInside(key, path) || fileInside(path, key) })
+	})
 }

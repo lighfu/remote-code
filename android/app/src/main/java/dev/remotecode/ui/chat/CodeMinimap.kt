@@ -3,6 +3,7 @@ package dev.remotecode.ui.chat
 import android.graphics.Bitmap
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
@@ -20,8 +21,10 @@ import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import dev.remotecode.R
 import dev.remotecode.ui.common.LazyListScrollTrack
 import dev.remotecode.ui.theme.Extra
 import kotlinx.coroutines.Dispatchers
@@ -35,9 +38,7 @@ private val MinimapLineHeight = 2.dp
 internal fun <T> CodeMinimap(
     rows: List<T>,
     listState: LazyListState,
-    description: String,
-    modifier: Modifier = Modifier,
-    markAt: (Int) -> Char? = { null },
+    markAt: (Int) -> Char?,
     lineOf: (T) -> CodeLine,
 ) {
     if (rows.isEmpty()) return
@@ -63,9 +64,9 @@ internal fun <T> CodeMinimap(
     }
     val count = rows.size
     val accent = colors.primary
-    Box(modifier.width(48.dp).background(colors.surfaceContainer)) {
+    Box(Modifier.fillMaxHeight().width(48.dp).background(colors.surfaceContainer)) {
         LazyListScrollTrack(
-            listState, count, description,
+            listState, count, stringResource(R.string.code_navigation_minimap),
             Modifier.fillMaxWidth().height(MinimapLineHeight * count),
         ) { window, _ ->
             val height = size.height

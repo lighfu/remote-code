@@ -2,6 +2,7 @@ package host
 
 import (
 	"bytes"
+	"cmp"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -9,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -27,57 +29,67 @@ var fileHashPattern = regexp.MustCompile(`^[a-f0-9]{64}$`)
 var fileBadName = regexp.MustCompile(`[<>:"|?*]`)
 var fileReservedName = regexp.MustCompile(`(?i)^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)`)
 
-type fileHTTPError struct {
-	status  int
-	message string
-}
-
-func (e *fileHTTPError) Error() string             { return e.message }
-func fileProblem(status int, message string) error { return &fileHTTPError{status, message} }
+func fileProblem(status int, message string) error { return &HTTPError{status, message} }
 func fileError(w http.ResponseWriter, err error) {
 	status := 400
-	var e *fileHTTPError
-	if errors.As(err, &e) {
-		status = e.status
-	} else if errors.Is(err, os.ErrNotExist) {
-		status = 404
-	} else if errors.Is(err, os.ErrPermission) {
-		status = 403
-	} else if errors.Is(err, os.ErrExist) {
-		status = 409
+	switch explicit, ok := errors.AsType[*HTTPError](err); {
+	case ok:
+		status = explicit.Status
+	case errors.Is(err, os.ErrNotExist):
+		status = http.StatusNotFound
+	case errors.Is(err, os.ErrPermission):
+		status = http.StatusForbidden
+	case errors.Is(err, os.ErrExist):
+		status = http.StatusConflict
 	}
 	writeJSON(w, status, M{"error": err.Error()})
 }
-func fileRoute(a *App, mux *http.ServeMux, pattern string, fn func(*http.Request, *Record, M) (any, error)) {
-	mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
-		var rec *Record
-		if id := r.PathValue("id"); id != "" {
-			rec = a.Store.infoRecord(id)
-			if rec == nil {
-				fileError(w, fileProblem(404, "Session not found"))
-				return
-			}
+
+type workspaceRoutes struct {
+	app *App
+	mux *http.ServeMux
+}
+
+func (routes workspaceRoutes) get(path string, read func(string, url.Values) (any, error)) {
+	routes.handle(http.MethodGet, path, func(r *http.Request, cwd string, _ M) (any, error) { return read(cwd, r.URL.Query()) })
+}
+
+func (routes workspaceRoutes) getRoot(path string, resolve func(string) (string, error), read func(string, url.Values) (any, error)) {
+	routes.get(path, func(cwd string, query url.Values) (any, error) {
+		root, err := resolve(cwd)
+		if err != nil {
+			return nil, err
 		}
+		return read(root, query)
+	})
+}
+
+func (routes workspaceRoutes) post(path string, write func(string, M) (M, error)) {
+	routes.handle(http.MethodPost, path, func(_ *http.Request, cwd string, body M) (any, error) { return write(cwd, body) })
+}
+
+func (routes workspaceRoutes) handle(method, path string, fn func(*http.Request, string, M) (any, error)) {
+	a, mux := routes.app, routes.mux
+	pattern := method + " /api/sessions/{id}/" + path
+	routeResponse(mux, pattern, http.StatusOK, fileError, func(w http.ResponseWriter, r *http.Request) (any, error) {
+		rec, err := a.sessionInfoRecord(r.PathValue("id"))
+		if err != nil {
+			return nil, err
+		}
+		cwd := S(rec.Info, "cwd")
 		body := M{}
-		if r.Method != "GET" && r.Method != "HEAD" {
-			var err error
+		if method == http.MethodPost {
 			body, err = readJSON(w, r)
 			if err != nil {
-				fileError(w, err)
-				return
+				return nil, err
 			}
 		}
-		value, err := fn(r, rec, body)
-		if err != nil {
-			fileError(w, err)
-			return
-		}
-		// Session-scoped POST routes here edit project files or the Git worktree.
-		if rec != nil && r.Method == http.MethodPost {
-			gitSnapshots.invalidateWorktree(S(rec.Info, "cwd"))
+		value, err := fn(r, cwd, body)
+		if err == nil && method == http.MethodPost {
+			gitSnapshots.invalidateWorktree(cwd)
 			a.Store.noteSessionDetails(S(rec.Info, "id"), detailGit)
 		}
-		writeJSON(w, 200, value)
+		return value, err
 	})
 }
 func fileKey(path string) string {
@@ -87,35 +99,43 @@ func fileKey(path string) string {
 	return path
 }
 func fileInside(root, path string) bool {
+	_, inside := fileRelativeWithin(root, path)
+	return inside
+}
+
+func fileRelativeWithin(root, path string) (string, bool) {
 	rel, err := filepath.Rel(root, path)
-	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
+	return rel, err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
 }
 func fileInput(path string) error {
-	if len(path) > 8192 || strings.Contains(path, "://") {
+	if len(path) > 8192 || strings.Contains(path, "://") || strings.ContainsFunc(path, func(r rune) bool { return r < 32 || r == 127 }) {
 		return fileProblem(400, "Invalid file path")
-	}
-	for _, r := range path {
-		if r < 32 || r == 127 {
-			return fileProblem(400, "Invalid file path")
-		}
 	}
 	return nil
 }
 func fileChecked(root, path string) error {
-	if !fileInside(root, path) {
+	rel, inside := fileRelativeWithin(root, path)
+	if !inside {
 		return fileProblem(403, "Cannot open files outside the project")
 	}
-	rel, _ := filepath.Rel(root, path)
-	for _, part := range strings.FieldsFunc(rel, func(r rune) bool { return r == '/' || r == '\\' }) {
-		if strings.EqualFold(part, ".git") {
-			return fileProblem(403, "Cannot edit Git internal data")
-		}
+	if hasRestrictedPathComponent(rel, false) {
+		return fileProblem(403, "Cannot edit Git internal data")
 	}
 	if runtime.GOOS == "windows" && strings.Contains(rel, ":") {
 		return fileProblem(403, "Invalid file path")
 	}
 	return nil
 }
+
+func hasRestrictedPathComponent(path string, rejectParent bool) bool {
+	for part := range strings.FieldsFuncSeq(path, func(r rune) bool { return r == '/' || r == '\\' }) {
+		if strings.EqualFold(part, ".git") || rejectParent && part == ".." {
+			return true
+		}
+	}
+	return false
+}
+
 func fileRoot(cwd string) (string, error) {
 	if !filepath.IsAbs(cwd) {
 		return "", fileProblem(400, "Project working folder does not exist")
@@ -131,10 +151,8 @@ func fileRoot(cwd string) (string, error) {
 	if !st.IsDir() {
 		return "", fileProblem(400, "Project working folder does not exist")
 	}
-	for _, part := range strings.FieldsFunc(root, func(r rune) bool { return r == '/' || r == '\\' }) {
-		if strings.EqualFold(part, ".git") {
-			return "", fileProblem(403, "Cannot open Git internal data")
-		}
+	if hasRestrictedPathComponent(root, false) {
+		return "", fileProblem(403, "Cannot open Git internal data")
 	}
 	return root, nil
 }
@@ -150,24 +168,36 @@ func fileLexical(root, path string) (string, error) {
 	return path, fileChecked(root, path)
 }
 func fileTarget(root, path string) (string, error) {
-	p, err := fileLexical(root, path)
-	if err != nil {
-		return "", err
-	}
-	p, err = filepath.EvalSymlinks(p)
-	if err != nil {
-		return "", err
-	}
-	return p, fileChecked(root, p)
+	_, resolved, err := fileTargets(root, path)
+	return resolved, err
 }
-func fileExpected(root, expected string) error {
+
+func fileTargets(root, path string) (lexical, resolved string, err error) {
+	lexical, err = fileLexical(root, path)
+	if err == nil {
+		resolved, err = filepath.EvalSymlinks(lexical)
+	}
+	if err != nil {
+		return "", "", err
+	}
+	return lexical, resolved, fileChecked(root, resolved)
+}
+func fileWriteRoot(cwd, expected string) (string, error) {
+	root, err := fileRoot(cwd)
+	if err != nil {
+		return "", err
+	}
 	if !filepath.IsAbs(expected) || fileKey(filepath.Clean(expected)) != fileKey(root) {
-		return fileProblem(409, "The working folder has changed. Please reopen the file")
+		return "", fileProblem(409, "The working folder has changed. Please reopen the file")
 	}
-	return nil
+	return root, nil
 }
+func relativeFileName(name string) bool {
+	return name != "" && name != "." && name != ".." && !strings.ContainsAny(name, "/\\")
+}
+
 func fileName(name string) error {
-	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\") {
+	if !relativeFileName(name) {
 		return fileProblem(400, "Invalid filename")
 	}
 	if runtime.GOOS == "windows" && (fileBadName.MatchString(name) || strings.HasSuffix(name, ".") || strings.HasSuffix(name, " ") || fileReservedName.MatchString(name)) {
@@ -175,6 +205,27 @@ func fileName(name string) error {
 	}
 	return fileInput(name)
 }
+
+func fileDestination(root, requested string, creating bool) (parent, destination string, err error) {
+	path, err := fileLexical(root, requested)
+	if err != nil {
+		return "", "", err
+	}
+	if creating && fileKey(path) == fileKey(root) {
+		return "", "", fileProblem(409, "The project folder already exists")
+	}
+	name := filepath.Base(path)
+	nameErr := fileName(name)
+	if creating && nameErr != nil {
+		return "", "", nameErr
+	}
+	parent, err = fileTarget(root, filepath.Dir(path))
+	if err != nil {
+		return "", "", err
+	}
+	return parent, filepath.Join(parent, name), nameErr
+}
+
 func fileRelative(root, path string) string {
 	p, _ := filepath.Rel(root, path)
 	if p == "." {
@@ -183,65 +234,63 @@ func fileRelative(root, path string) string {
 	return filepath.ToSlash(p)
 }
 func fileDigest(data []byte) string { h := sha256.Sum256(data); return hex.EncodeToString(h[:]) }
-func fileVersion(path string) (string, error) {
+func fileVersion(path string) (version string, symlink bool, err error) {
 	st, err := os.Lstat(path)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	link := ""
-	if st.Mode()&os.ModeSymlink != 0 {
+	symlink = st.Mode()&os.ModeSymlink != 0
+	if symlink {
 		link, err = os.Readlink(path)
 		if err != nil {
-			return "", err
+			return "", false, err
 		}
 	}
 	identity, err := fileIdentity(path)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
-	return fileDigest([]byte(fmt.Sprintf("%s:%d:%d:%d:%s:%s", path, st.Size(), st.ModTime().UnixNano(), st.Mode(), identity, link))), nil
+	return fileDigest([]byte(fmt.Sprintf("%s:%d:%d:%d:%s:%s", path, st.Size(), st.ModTime().UnixNano(), st.Mode(), identity, link))), symlink, nil
 }
 func fileEntry(root, path string) (M, error) {
-	lexical, err := fileLexical(root, path)
+	lexical, real, st, err := fileTargetInfo(root, path)
 	if err != nil {
 		return nil, err
 	}
-	real, err := fileTarget(root, path)
-	if err != nil {
-		return nil, err
-	}
-	link, err := os.Lstat(lexical)
-	if err != nil {
-		return nil, err
-	}
-	st, err := os.Stat(real)
-	if err != nil {
-		return nil, err
-	}
-	if !st.IsDir() && !st.Mode().IsRegular() {
+	kind, size := fileKind(st)
+	if kind == "" {
 		return nil, fileProblem(400, "Please select a regular file or folder")
 	}
-	kind := "file"
-	size := st.Size()
-	if st.IsDir() {
-		kind = "dir"
-		size = 0
-	}
-	version, err := fileVersion(lexical)
+	version, symlink, err := fileVersion(lexical)
 	if err != nil {
 		return nil, err
 	}
-	value := M{"root": root, "path": fileRelative(root, lexical), "name": filepath.Base(lexical), "kind": kind, "size": size, "mtime": st.ModTime().UnixMilli(), "symlink": link.Mode()&os.ModeSymlink != 0, "version": version}
-	if st.IsDir() {
-		list, err := fileList(root, real, "")
-		if err != nil {
-			return nil, err
-		}
-		value["fileCount"] = list["fileCount"]
-		value["folderCount"] = list["folderCount"]
+	value := M{"root": root, "path": fileRelative(root, lexical), "name": filepath.Base(lexical), "kind": kind, "size": size, "mtime": st.ModTime().UnixMilli(), "symlink": symlink, "version": version}
+	if kind == "dir" {
+		return fileDirectory(root, real, "", value)
 	}
 	return value, nil
 }
+
+func fileTargetInfo(root, path string) (lexical, real string, info os.FileInfo, err error) {
+	lexical, real, err = fileTargets(root, path)
+	if err == nil {
+		info, err = os.Stat(real)
+	}
+	return
+}
+
+func fileKind(info os.FileInfo) (string, int64) {
+	if info.IsDir() {
+		return "dir", 0
+	}
+	if info.Mode().IsRegular() {
+		return "file", info.Size()
+	}
+	return "", 0
+}
+
 func fileList(root, path, query string) (M, error) {
 	if len(query) > 800 {
 		return nil, fileProblem(400, "File search query can be up to 200 characters")
@@ -249,6 +298,11 @@ func fileList(root, path, query string) (M, error) {
 	if err := fileInput(query); err != nil {
 		return nil, err
 	}
+	return fileDirectory(root, path, strings.ToLower(strings.TrimSpace(query)), nil)
+}
+
+// A detail response needs counts but does not need child rows or their order.
+func fileDirectory(root, path, query string, detail M) (M, error) {
 	path, err := fileTarget(root, path)
 	if err != nil {
 		return nil, err
@@ -258,36 +312,32 @@ func fileList(root, path, query string) (M, error) {
 		return nil, err
 	}
 	entries := []M{}
-	fileCount, folderCount, matching := 0, 0, 0
+	fileCount, folderCount := 0, 0
 	for _, item := range items {
 		if strings.EqualFold(item.Name(), ".git") {
 			continue
 		}
 		lexical := filepath.Join(path, item.Name())
-		real, err := fileTarget(root, lexical)
+		_, _, st, err := fileTargetInfo(root, lexical)
 		if err != nil {
 			continue
 		}
-		st, err := os.Stat(real)
-		if err != nil {
-			continue
-		}
-		kind := "file"
-		size := st.Size()
-		if st.IsDir() {
-			kind = "dir"
-			size = 0
+		kind, size := fileKind(st)
+		switch kind {
+		case "dir":
 			folderCount++
-		} else if st.Mode().IsRegular() {
+		case "file":
 			fileCount++
-		} else {
+		default:
 			continue
 		}
-		if !strings.Contains(strings.ToLower(item.Name()), strings.ToLower(strings.TrimSpace(query))) {
-			continue
+		if detail == nil && strings.Contains(strings.ToLower(item.Name()), query) {
+			entries = append(entries, M{"path": fileRelative(root, lexical), "name": item.Name(), "kind": kind, "size": size, "mtime": st.ModTime().UnixMilli()})
 		}
-		matching++
-		entries = append(entries, M{"path": fileRelative(root, lexical), "name": item.Name(), "kind": kind, "size": size, "mtime": st.ModTime().UnixMilli()})
+	}
+	if detail != nil {
+		detail["fileCount"], detail["folderCount"] = fileCount, folderCount
+		return detail, nil
 	}
 	sort.Slice(entries, func(i, j int) bool {
 		if S(entries[i], "kind") != S(entries[j], "kind") {
@@ -295,9 +345,8 @@ func fileList(root, path, query string) (M, error) {
 		}
 		return strings.ToLower(S(entries[i], "name")) < strings.ToLower(S(entries[j], "name"))
 	})
-	if len(entries) > 3000 {
-		entries = entries[:3000]
-	}
+	matching := len(entries)
+	entries = entries[:min(matching, 3000)]
 	var parent any
 	if fileKey(path) != fileKey(root) {
 		parent = fileRelative(root, filepath.Dir(path))
@@ -314,6 +363,40 @@ func fileHasBinaryExtension(path string) bool {
 func fileNormalize(text string) string {
 	return strings.ReplaceAll(strings.ReplaceAll(text, "\r\n", "\n"), "\r", "\n")
 }
+
+func fileHasControlCharacters(text string) bool {
+	return strings.ContainsFunc(text, func(r rune) bool { return r < 9 || r == 11 || r >= 14 && r <= 31 })
+}
+
+// A bounded preview can end inside a UTF-16 unit or surrogate pair.
+func decodeFileUTF16(data []byte, order binary.ByteOrder, partial bool) (string, bool) {
+	if partial {
+		data = data[:len(data)&^1]
+	} else if len(data)%2 != 0 {
+		return "", false
+	}
+	var text strings.Builder
+	for len(data) > 0 {
+		unit := rune(order.Uint16(data))
+		data = data[2:]
+		if utf16.IsSurrogate(unit) {
+			if len(data) == 0 {
+				if partial && unit >= 0xd800 && unit <= 0xdbff {
+					break
+				}
+				return "", false
+			}
+			unit = utf16.DecodeRune(unit, rune(order.Uint16(data)))
+			if unit == utf8.RuneError {
+				return "", false
+			}
+			data = data[2:]
+		}
+		text.WriteRune(unit)
+	}
+	return text.String(), true
+}
+
 func fileText(data []byte, partial bool) (text, encoding string, ok bool) {
 	encoding = "utf-8"
 	if bytes.HasPrefix(data, []byte{239, 187, 191}) {
@@ -326,55 +409,23 @@ func fileText(data []byte, partial bool) (text, encoding string, ok bool) {
 			encoding = "utf-16be"
 			order = binary.BigEndian
 		}
-		data = data[2:]
-		if partial {
-			data = data[:len(data)/2*2]
-			if len(data) >= 2 {
-				last := order.Uint16(data[len(data)-2:])
-				if last >= 0xd800 && last <= 0xdbff {
-					data = data[:len(data)-2]
-				}
-			}
-		}
-		if len(data)%2 != 0 {
-			return
-		}
-		units := make([]uint16, len(data)/2)
-		for i := range units {
-			units[i] = order.Uint16(data[i*2:])
-		}
-		for i, v := range units {
-			if v >= 0xd800 && v <= 0xdbff && (i+1 >= len(units) || units[i+1] < 0xdc00 || units[i+1] > 0xdfff) {
-				return
-			}
-			if v >= 0xdc00 && v <= 0xdfff && (i == 0 || units[i-1] < 0xd800 || units[i-1] > 0xdbff) {
-				return
-			}
-		}
-		text = string(utf16.Decode(units))
-		data = nil
+		decoded, valid := decodeFileUTF16(data[2:], order, partial)
+		return decoded, encoding, valid && !fileHasControlCharacters(decoded)
 	}
-	if data != nil {
-		if partial && len(data) > 0 {
-			i := len(data) - 1
-			for i > 0 && len(data)-i < utf8.UTFMax && !utf8.RuneStart(data[i]) {
-				i--
-			}
-			if !utf8.FullRune(data[i:]) {
-				data = data[:i]
-			}
+	if partial && len(data) > 0 {
+		i := len(data) - 1
+		for i > 0 && len(data)-i < utf8.UTFMax && !utf8.RuneStart(data[i]) {
+			i--
 		}
-		if !utf8.Valid(data) {
-			return
-		}
-		text = string(data)
-	}
-	for _, r := range text {
-		if r < 9 || r == 11 || r >= 14 && r <= 31 {
-			return
+		if !utf8.FullRune(data[i:]) {
+			data = data[:i]
 		}
 	}
-	return text, encoding, true
+	if !utf8.Valid(data) {
+		return
+	}
+	text = string(data)
+	return text, encoding, !fileHasControlCharacters(text)
 }
 func fileDecode(data []byte, path string) (text, encoding, ending string, ok bool) {
 	encoding, ending = "utf-8", "lf"
@@ -386,8 +437,7 @@ func fileDecode(data []byte, path string) (text, encoding, ending string, ok boo
 		return
 	}
 	crlf := strings.Count(text, "\r\n")
-	rest := strings.ReplaceAll(text, "\r\n", "")
-	lf, cr := strings.Count(rest, "\n"), strings.Count(rest, "\r")
+	lf, cr := strings.Count(text, "\n")-crlf, strings.Count(text, "\r")-crlf
 	if crlf > 0 && crlf >= lf && crlf >= cr {
 		ending = "crlf"
 	} else if cr > lf {
@@ -407,44 +457,50 @@ func fileEncode(text, encoding, ending string) []byte {
 	case "utf-8-bom":
 		return append([]byte{239, 187, 191}, []byte(text)...)
 	case "utf-16le", "utf-16be":
-		var order binary.ByteOrder = binary.LittleEndian
+		var order binary.AppendByteOrder = binary.LittleEndian
 		out := []byte{255, 254}
 		if encoding == "utf-16be" {
 			order = binary.BigEndian
 			out = []byte{254, 255}
 		}
 		for _, v := range utf16.Encode([]rune(text)) {
-			b := make([]byte, 2)
-			order.PutUint16(b, v)
-			out = append(out, b...)
+			out = order.AppendUint16(out, v)
 		}
 		return out
 	}
 	return []byte(text)
 }
-func fileDocument(root, path string) (M, error) {
+func openRegularFile(path string, notRegular, statFailure error) (*os.File, os.FileInfo, error) {
 	f, err := os.Open(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	st, err := f.Stat()
+	if err == nil && st.Mode().IsRegular() {
+		return f, st, nil
+	}
+	_ = f.Close()
+	if err != nil {
+		return nil, nil, cmp.Or(statFailure, err)
+	}
+	return nil, nil, notRegular
+}
+
+func fileDocument(root, path string) (M, error) {
+	f, st, err := openRegularFile(path, fileProblem(400, "Please select a file to open code"), nil)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	st, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	if !st.Mode().IsRegular() {
-		return nil, fileProblem(400, "Please select a file to open code")
-	}
 	result := M{"root": root, "path": fileRelative(root, path), "absolutePath": path, "name": filepath.Base(path), "text": nil, "editable": false, "revision": "", "size": st.Size(), "mtime": st.ModTime().UnixMilli(), "encoding": "unknown", "lineEnding": "unknown"}
-	if st.Size() > projectTextLimit {
-		result["reason"] = "For files over 2 MB, please view or download them"
-		return result, nil
+	var data []byte
+	if st.Size() <= projectTextLimit {
+		data, err = io.ReadAll(io.LimitReader(f, projectTextLimit+1))
+		if err != nil {
+			return nil, err
+		}
 	}
-	data, err := io.ReadAll(io.LimitReader(f, projectTextLimit+1))
-	if err != nil {
-		return nil, err
-	}
-	if len(data) > projectTextLimit {
+	if st.Size() > projectTextLimit || len(data) > projectTextLimit {
 		result["reason"] = "For files over 2 MB, please view or download them"
 		return result, nil
 	}
@@ -463,6 +519,15 @@ func fileDocument(root, path string) (M, error) {
 	}
 	return result, nil
 }
+
+func fileOpenDocument(root, path string) (M, error) {
+	path, err := fileTarget(root, path)
+	if err != nil {
+		return nil, err
+	}
+	return fileDocument(root, path)
+}
+
 func fileSave(cwd string, b M) (M, error) {
 	projectWrites.Lock()
 	defer projectWrites.Unlock()
@@ -470,23 +535,15 @@ func fileSave(cwd string, b M) (M, error) {
 	if !ok || !utf8.ValidString(text) || len(text) > projectTextLimit*2 || !fileHashPattern.MatchString(S(b, "revision")) {
 		return nil, fileProblem(400, "Please specify the file content and the revision at read time")
 	}
-	for _, r := range text {
-		if r < 9 || r == 11 || r >= 14 && r <= 31 {
-			return nil, fileProblem(400, "Contains characters that cannot be saved")
-		}
+	if fileHasControlCharacters(text) {
+		return nil, fileProblem(400, "Contains characters that cannot be saved")
 	}
-	root, err := fileRoot(cwd)
+	root, err := fileWriteRoot(cwd, S(b, "root"))
 	if err != nil {
 		return nil, err
 	}
-	if err = fileExpected(root, S(b, "root")); err != nil {
-		return nil, err
-	}
-	path, err := fileTarget(root, S(b, "path"))
-	if err != nil {
-		return nil, err
-	}
-	original, err := fileDocument(root, path)
+	requestedPath := S(b, "path")
+	original, err := fileOpenDocument(root, requestedPath)
 	if err != nil {
 		return nil, err
 	}
@@ -503,29 +560,17 @@ func fileSave(cwd string, b M) (M, error) {
 	if len(data) > projectTextLimit {
 		return nil, fileProblem(413, "Files to save must be 2 MB or less")
 	}
+	path := S(original, "absolutePath")
 	st, err := os.Stat(path)
 	if err != nil {
 		return nil, err
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".remote-code-*.tmp")
+	tmp, err := writeTempFile(filepath.Dir(path), ".remote-code-*.tmp", data, st.Mode().Perm())
 	if err != nil {
 		return nil, err
 	}
-	defer os.Remove(tmp.Name())
-	if err = tmp.Chmod(st.Mode().Perm()); err == nil {
-		_, err = tmp.Write(data)
-	}
-	if err == nil {
-		err = tmp.Sync()
-	}
-	closeErr := tmp.Close()
-	if err != nil {
-		return nil, err
-	}
-	if closeErr != nil {
-		return nil, closeErr
-	}
-	again, err := fileTarget(root, S(b, "path"))
+	defer os.Remove(tmp)
+	again, err := fileTarget(root, requestedPath)
 	if err != nil {
 		return nil, err
 	}
@@ -536,7 +581,7 @@ func fileSave(cwd string, b M) (M, error) {
 	if fileKey(again) != fileKey(path) || S(current, "revision") != S(original, "revision") {
 		return nil, fileProblem(409, "The file on the PC was modified while saving. Please reload")
 	}
-	if err = os.Rename(tmp.Name(), path); err != nil {
+	if err = os.Rename(tmp, path); err != nil {
 		return nil, err
 	}
 	return fileDocument(root, path)
@@ -547,36 +592,18 @@ func fileCreate(cwd string, b M) (M, error) {
 	if S(b, "kind") != "file" && S(b, "kind") != "dir" {
 		return nil, fileProblem(400, "Please specify a file or folder")
 	}
-	root, err := fileRoot(cwd)
+	root, err := fileWriteRoot(cwd, S(b, "root"))
 	if err != nil {
 		return nil, err
 	}
-	if err = fileExpected(root, S(b, "root")); err != nil {
-		return nil, err
-	}
-	path, err := fileLexical(root, S(b, "path"))
+	_, path, err := fileDestination(root, S(b, "path"), true)
 	if err != nil {
 		return nil, err
 	}
-	if fileKey(path) == fileKey(root) {
-		return nil, fileProblem(409, "The project folder already exists")
-	}
-	if err = fileName(filepath.Base(path)); err != nil {
-		return nil, err
-	}
-	parent, err := fileTarget(root, filepath.Dir(path))
-	if err != nil {
-		return nil, err
-	}
-	path = filepath.Join(parent, filepath.Base(path))
 	if S(b, "kind") == "dir" {
 		err = os.Mkdir(path, 0755)
 	} else {
-		var f *os.File
-		f, err = os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
-		if err == nil {
-			err = f.Close()
-		}
+		err = copyExclusiveFile(path, 0644, strings.NewReader("")).err()
 	}
 	if err != nil {
 		return nil, err
@@ -624,17 +651,33 @@ func fileCopyTree(root, source, dest string) error {
 		return err
 	}
 	defer src.Close()
-	dst, err := os.OpenFile(dest, os.O_CREATE|os.O_EXCL|os.O_WRONLY, st.Mode().Perm())
-	if err != nil {
-		return err
-	}
-	_, err = io.Copy(dst, src)
-	closeErr := dst.Close()
-	if err != nil {
-		return err
-	}
-	return closeErr
+	return copyExclusiveFile(dest, st.Mode().Perm(), src).err()
 }
+
+type fileTransfer struct {
+	size                    int64
+	copyError, storageError error
+}
+
+func (t fileTransfer) err() error { return cmp.Or(t.copyError, t.storageError) }
+
+func copyExclusiveFile(path string, mode os.FileMode, source io.Reader) fileTransfer {
+	dst, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
+	if err != nil {
+		return fileTransfer{storageError: err}
+	}
+	n, copyErr := io.Copy(dst, source)
+	return fileTransfer{size: n, copyError: copyErr, storageError: dst.Close()}
+}
+
+func verifyFileVersion(path, expected, message string) error {
+	version, _, err := fileVersion(path)
+	if err == nil && version != expected {
+		err = fileProblem(409, message)
+	}
+	return err
+}
+
 func fileAction(cwd string, b M) (M, error) {
 	projectWrites.Lock()
 	defer projectWrites.Unlock()
@@ -642,56 +685,40 @@ func fileAction(cwd string, b M) (M, error) {
 	if action != "delete" && action != "copy" && action != "move" && action != "rename" {
 		return nil, fileProblem(400, "Invalid file operation")
 	}
-	if !fileHashPattern.MatchString(S(b, "version")) {
+	version := S(b, "version")
+	if !fileHashPattern.MatchString(version) {
 		return nil, fileProblem(400, "Please specify file information at confirmation time")
 	}
 	if action == "delete" && !B(b, "confirm") {
 		return nil, fileProblem(400, "Please confirm the target to delete")
 	}
-	root, err := fileRoot(cwd)
+	root, err := fileWriteRoot(cwd, S(b, "root"))
 	if err != nil {
 		return nil, err
 	}
-	if err = fileExpected(root, S(b, "root")); err != nil {
-		return nil, err
-	}
-	source, err := fileLexical(root, S(b, "path"))
-	if err != nil {
-		return nil, err
-	}
-	real, err := fileTarget(root, source)
+	source, real, err := fileTargets(root, S(b, "path"))
 	if err != nil {
 		return nil, err
 	}
 	if fileKey(source) == fileKey(root) {
 		return nil, fileProblem(403, "Cannot perform operations on the project root")
 	}
-	version, err := fileVersion(source)
-	if err != nil {
+	if err = verifyFileVersion(source, version, "The target was modified on the PC. Please refresh the list and try again"); err != nil {
 		return nil, err
 	}
-	if version != S(b, "version") {
-		return nil, fileProblem(409, "The target was modified on the PC. Please refresh the list and try again")
-	}
-	if action == "delete" {
-		err = os.RemoveAll(source)
+	result := func(path string, err error) (M, error) {
 		if err != nil {
 			return nil, err
 		}
-		return M{"path": fileRelative(root, source), "action": action}, nil
+		return M{"path": fileRelative(root, path), "action": action}, nil
 	}
-	dest, err := fileLexical(root, S(b, "destination"))
+	if action == "delete" {
+		return result(source, os.RemoveAll(source))
+	}
+	parent, dest, err := fileDestination(root, S(b, "destination"), false)
 	if err != nil {
 		return nil, err
 	}
-	parent, err := fileTarget(root, filepath.Dir(dest))
-	if err != nil {
-		return nil, err
-	}
-	if err = fileName(filepath.Base(dest)); err != nil {
-		return nil, err
-	}
-	dest = filepath.Join(parent, filepath.Base(dest))
 	if fileKey(dest) == fileKey(root) {
 		return nil, fileProblem(403, "The project root cannot be used as the destination")
 	}
@@ -705,7 +732,7 @@ func fileAction(cwd string, b M) (M, error) {
 		}
 	}
 	if source == dest && action != "copy" {
-		return M{"path": fileRelative(root, dest), "action": action}, nil
+		return result(dest, nil)
 	}
 	st, err := os.Lstat(source)
 	if err != nil {
@@ -720,58 +747,34 @@ func fileAction(cwd string, b M) (M, error) {
 	if !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
+	from := source
 	if action == "copy" {
-		tmp := filepath.Join(parent, ".remote-code-copy-"+NewID())
-		defer os.RemoveAll(tmp)
-		if err = fileCopyTree(root, source, tmp); err != nil {
+		from = filepath.Join(parent, ".remote-code-copy-"+NewID())
+		defer os.RemoveAll(from)
+		if err = fileCopyTree(root, source, from); err != nil {
 			return nil, err
 		}
-		after, err := fileVersion(source)
-		if err != nil {
+		if err = verifyFileVersion(source, version, "The target changed during copying. Please try again"); err != nil {
 			return nil, err
 		}
-		if after != version {
-			return nil, fileProblem(409, "The target changed during copying. Please try again")
-		}
-		err = fileRenameExclusive(tmp, dest)
-	} else {
-		err = fileRenameExclusive(source, dest)
 	}
-	if err != nil {
-		return nil, err
-	}
-	return M{"path": fileRelative(root, dest), "action": action}, nil
+	return result(dest, fileRenameExclusive(from, dest))
 }
 
 func RegisterFiles(a *App, mux *http.ServeMux) {
-	fileRoute(a, mux, "GET /api/sessions/{id}/project/files", func(r *http.Request, rec *Record, _ M) (any, error) {
-		root, err := fileRoot(S(rec.Info, "cwd"))
-		if err != nil {
-			return nil, err
-		}
-		return fileList(root, r.URL.Query().Get("path"), r.URL.Query().Get("query"))
+	routes := workspaceRoutes{a, mux}
+	routes.getRoot("project/files", fileRoot, func(root string, query url.Values) (any, error) {
+		return fileList(root, query.Get("path"), query.Get("query"))
 	})
-	fileRoute(a, mux, "GET /api/sessions/{id}/project/file", func(r *http.Request, rec *Record, _ M) (any, error) {
-		root, err := fileRoot(S(rec.Info, "cwd"))
-		if err != nil {
-			return nil, err
-		}
-		path, err := fileTarget(root, r.URL.Query().Get("path"))
-		if err != nil {
-			return nil, err
-		}
-		return fileDocument(root, path)
+	routes.getRoot("project/file", fileRoot, func(root string, query url.Values) (any, error) {
+		return fileOpenDocument(root, query.Get("path"))
 	})
-	fileRoute(a, mux, "POST /api/sessions/{id}/project/file", func(_ *http.Request, rec *Record, b M) (any, error) { return fileSave(S(rec.Info, "cwd"), b) })
-	fileRoute(a, mux, "POST /api/sessions/{id}/project/create", func(_ *http.Request, rec *Record, b M) (any, error) { return fileCreate(S(rec.Info, "cwd"), b) })
-	fileRoute(a, mux, "GET /api/sessions/{id}/project/entry", func(r *http.Request, rec *Record, _ M) (any, error) {
-		root, err := fileRoot(S(rec.Info, "cwd"))
-		if err != nil {
-			return nil, err
-		}
-		return fileEntry(root, r.URL.Query().Get("path"))
+	routes.getRoot("project/entry", fileRoot, func(root string, query url.Values) (any, error) {
+		return fileEntry(root, query.Get("path"))
 	})
-	fileRoute(a, mux, "POST /api/sessions/{id}/project/action", func(_ *http.Request, rec *Record, b M) (any, error) { return fileAction(S(rec.Info, "cwd"), b) })
-	registerGit(a, mux)
+	routes.post("project/file", fileSave)
+	routes.post("project/create", fileCreate)
+	routes.post("project/action", fileAction)
+	registerGit(routes)
 	registerMedia(a, mux)
 }

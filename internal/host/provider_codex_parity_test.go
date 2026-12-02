@@ -2,6 +2,7 @@ package host
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"reflect"
 	"strings"
@@ -19,6 +20,32 @@ func codexParityWire(reply func(method string, params M) (M, error)) *providerWi
 		return err
 	}
 	return w
+}
+
+func TestCodexPermissionProfilesRoundTrip(t *testing.T) {
+	tests := []struct{ mode, approval, threadSandbox, turnSandbox string }{
+		{"read-only", "on-request", "read-only", "readOnly"},
+		{"auto", "on-request", "workspace-write", "workspaceWrite"},
+		{"untrusted", "untrusted", "workspace-write", "workspaceWrite"},
+		{"full", "never", "danger-full-access", "dangerFullAccess"},
+	}
+	for _, tc := range tests {
+		thread, turn := providerThreadMode(tc.mode), providerTurnMode(tc.mode)
+		policy := providerMap(turn["sandboxPolicy"])
+		if S(thread, "approvalPolicy") != tc.approval || S(thread, "sandbox") != tc.threadSandbox ||
+			S(turn, "approvalPolicy") != tc.approval || S(policy, "type") != tc.turnSandbox ||
+			codexModeFromSettings(turn["approvalPolicy"], policy) != tc.mode {
+			t.Fatalf("%s: thread=%v, turn=%v", tc.mode, thread, turn)
+		}
+		policy["type"] = "changed"
+		if S(providerMap(providerTurnMode(tc.mode)["sandboxPolicy"]), "type") != tc.turnSandbox {
+			t.Fatalf("%s: modifying a returned policy changed the defaults", tc.mode)
+		}
+	}
+	if codexModeFromSettings(nil, M{"type": "readOnly"}) != "read-only" ||
+		codexModeFromSettings("never", M{"type": "workspaceWrite"}) != "" {
+		t.Fatal("permission settings lost their compatibility rules")
+	}
 }
 
 func TestCodexSideQuestionRepliesToSideInputAndDoesNotWaitForCleanup(t *testing.T) {
@@ -83,6 +110,57 @@ func TestCodexSideQuestionRepliesToSideInputAndDoesNotWaitForCleanup(t *testing.
 		w.receive(M{"id": id, "result": M{}})
 	case <-ctx.Done():
 		t.Fatal("ephemeral subscription was not cleaned up")
+	}
+}
+
+func TestCodexPromptUsesMatchedReceiptWithoutWaitingForRPCReply(t *testing.T) {
+	for _, accepted := range []bool{true, false} {
+		t.Run(fmt.Sprintf("accepted=%t", accepted), func(t *testing.T) {
+			store := providerTestStore(t)
+			p := NewProvider("codex", store, t.TempDir()).(*nativeProvider)
+			defer p.Close()
+			rec := store.Create(M{"provider": "codex", "externalId": "thread", "status": "running"})
+			sid := S(rec.Info, "id")
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			w := &providerWire{waiting: map[string]chan providerReply{}, done: make(chan struct{}), closeFunc: func() error { return nil }}
+			r := &nativeSession{external: "thread", turn: "active", wire: w}
+			r.SetParent("child:child-thread", "agent:child-thread")
+			p.sessions[sid], p.byExternal["thread"], p.byExternal["child-thread"], p.rpc = r, sid, sid, w
+			w.sendFunc = func(msg M) error {
+				if S(msg, "method") != "turn/steer" {
+					return fmt.Errorf("unexpected request: %s", S(msg, "method"))
+				}
+				clientID := S(providerMap(msg["params"]), "clientUserMessageId")
+				echo := func(thread, id string) {
+					item := M{"id": "echo", "type": "userMessage", "clientId": id, "text": "Another screen prompt"}
+					p.codexMessage(M{"method": "item/completed", "params": M{"threadId": thread, "turnId": "active", "item": item}})
+				}
+				echo("child-thread", clientID)
+				echo("thread", "another-message")
+				w.mu.Lock()
+				waiting := w.waiting[S(msg, "id")] != nil
+				w.mu.Unlock()
+				if !waiting {
+					return errors.New("an unrelated echo acknowledged the prompt")
+				}
+				if accepted {
+					echo("thread", clientID)
+				} else {
+					cancel()
+				}
+				return nil
+			}
+			err := p.submitTurn(ctx, rec, "send", M{"text": "Follow up"})
+			if accepted && err != nil || !accepted && !errors.Is(err, context.Canceled) {
+				t.Fatalf("unexpected prompt result: %v", err)
+			}
+			got := store.Get(sid)
+			if r.Turn() != "active" || S(got.Info, "status") != "running" || len(got.Entries) != 2 ||
+				S(got.Entries[0], "text") != "Follow up" || S(got.Entries[1], "text") != "Another screen prompt" {
+				t.Fatalf("lost active conversation or recorded a false error: %v %v", got.Info, got.Entries)
+			}
+		})
 	}
 }
 
@@ -184,14 +262,14 @@ func TestCodexSendNowWaitsForInterruptedTurnAndSteerKeepsTurn(t *testing.T) {
 	p.sessions[sid], p.byExternal["thread"] = r, sid
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	if err := p.send(ctx, rec, M{"text": "follow up"}); err != nil || r.Turn() != "old" || <-called != "turn/steer" {
+	if err := p.submitTurn(ctx, rec, "send", M{"text": "follow up"}); err != nil || r.Turn() != "old" || <-called != "turn/steer" {
 		t.Fatalf("steering lost active turn: %v %q", err, r.Turn())
 	}
 	if _, err := p.Do(ctx, "interrupt", rec, nil); err != nil || <-called != "turn/interrupt" {
 		t.Fatalf("interrupt: %v", err)
 	}
 	sent := make(chan error, 1)
-	go func() { sent <- p.send(ctx, rec, M{"text": "replacement", "now": true}) }()
+	go func() { sent <- p.submitTurn(ctx, rec, "send", M{"text": "replacement", "now": true}) }()
 	select {
 	case method := <-called:
 		t.Fatalf("sent %s before the interrupted turn completed", method)
@@ -373,6 +451,8 @@ func TestCodexRestoresReviewArgumentsFastModeValidationAndInlineQuestion(t *test
 		case "review/start":
 			target = providerMap(params["target"])
 			return M{}, nil
+		case "thread/compact/start":
+			return M{"turn": M{"id": "compact-turn"}}, nil
 		case "model/list":
 			return M{"data": []M{{"id": "standard", "serviceTiers": []M{}}, {"id": "fast", "serviceTiers": []M{{"id": "priority"}}}}}, nil
 		case "thread/settings/update":
@@ -402,6 +482,16 @@ func TestCodexRestoresReviewArgumentsFastModeValidationAndInlineQuestion(t *test
 	if _, err := p.Do(ctx, "respond", store.Get(sid), M{"requestId": "async:plan", "answers": M{"0": []string{"Two"}}}); err != nil || sent != "Two" {
 		t.Fatalf("inline question response not delivered: %v %s", err, sent)
 	}
+	r.SetTurn("active")
+	compactCtx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	if _, err := p.Do(compactCtx, "compact", rec, M{"instructions": "focus changes", "now": true}); err != nil || r.Turn() != "compact-turn" {
+		t.Fatalf("compact sent as a normal prompt: %v %q", err, r.Turn())
+	}
+	entries := store.Get(sid).Entries
+	if text := S(entries[len(entries)-1], "text"); text != "/compact focus changes" {
+		t.Fatalf("compact command entry = %q", text)
+	}
 }
 
 func TestCodexGeneratedAndMCPImageCardsAttachMedia(t *testing.T) {
@@ -411,10 +501,15 @@ func TestCodexGeneratedAndMCPImageCardsAttachMedia(t *testing.T) {
 	sid := S(store.Create(M{"provider": "codex"}).Info, "id")
 	image := "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jX9UAAAAASUVORK5CYII="
 	p.codexItem(sid, M{"id": "image", "type": "imageGeneration", "result": image}, true, "")
-	p.codexItem(sid, M{"id": "mcp", "type": "mcpToolCall", "server": "fixture", "tool": "preview", "result": M{"content": []M{{"type": "text", "text": "Preview"}, {"type": "image", "mimeType": "image/png", "data": image}}}}, true, "")
+	parts := []M{{"type": "text", "text": "Preview"}, {"type": "image", "text": "Original", "mimeType": "image/png", "data": image}, {"type": "resource"}}
+	p.codexItem(sid, M{"id": "mcp", "type": "mcpToolCall", "server": "fixture", "tool": "preview", "result": M{"content": parts}}, true, "")
+	p.codexItem(sid, M{"id": "dynamic", "type": "dynamicToolCall", "tool": "preview", "contentItems": parts}, true, "")
 	entries := store.Get(sid).Entries
-	if len(entries) != 2 || len(providerAnswerList(entries[0]["media"])) != 1 || len(providerAnswerList(entries[1]["media"])) != 1 || !strings.Contains(S(entries[1], "output"), "Preview") || strings.Contains(S(entries[1], "output"), image) {
-		t.Fatalf("image results did not produce media cards: %v", entries)
+	if len(entries) != 3 || len(providerAnswerList(entries[0]["media"])) != 1 || len(providerAnswerList(entries[1]["media"])) != 1 || len(providerAnswerList(entries[2]["media"])) != 0 {
+		t.Fatalf("tool results assigned media to the wrong cards: %v", entries)
+	}
+	if mcp, dynamic := S(entries[1], "output"), S(entries[2], "output"); mcp != "Preview\n[image]\n[resource]" || dynamic != "Preview\nOriginal\n[resource]" {
+		t.Fatalf("unexpected tool results: MCP %q, dynamic %q", mcp, dynamic)
 	}
 }
 

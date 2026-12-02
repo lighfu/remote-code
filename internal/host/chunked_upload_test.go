@@ -66,6 +66,20 @@ func TestChunkedUploadPublishesAttachmentForChat(t *testing.T) {
 	}
 	// Offsets and declared length persist when the same data directory is reopened.
 	server = uploadTestHandler(dir)
+	markerData, err := os.ReadFile(marker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(marker, []byte(`{"name":"CON.txt","size":"5"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	invalid := uploadTestRequest(t, server, "PUT", path+"?offset=2", strings.NewReader("llo"), 3, 404)
+	if S(invalid, "error") != "Attachment upload not found" {
+		t.Fatalf("unexpected corrupt-marker response: %v", invalid)
+	}
+	if err := os.WriteFile(marker, markerData, 0600); err != nil {
+		t.Fatal(err)
+	}
 	uploadTestRequest(t, server, "PUT", path+"?offset=2", strings.NewReader("llo"), 3, 200)
 	final := uploadTestRequest(t, server, "PUT", path+"?offset=5&final=true", nil, 0, 200)
 	if S(final, "id") != id || S(final, "name") != "CON.txt" || N(final, "size") != 5 {
@@ -142,6 +156,14 @@ func TestChunkedUploadExceedsLegacyLimit(t *testing.T) {
 func TestChunkedUploadRemovesAbortedAndStaleParts(t *testing.T) {
 	dir := t.TempDir()
 	server := uploadTestHandler(dir)
+	for _, method := range []string{http.MethodPut, http.MethodDelete} {
+		req := httptest.NewRequest(method, "/api/uploads/chunked/invalid?offset=invalid", strings.NewReader("payload"))
+		response := httptest.NewRecorder()
+		server.ServeHTTP(response, req)
+		if response.Code != http.StatusBadRequest || !strings.Contains(response.Body.String(), "Invalid attachment ID") {
+			t.Fatalf("%s did not validate the ID first: %d %s", method, response.Code, response.Body)
+		}
+	}
 	id := S(uploadTestRequest(t, server, "POST", "/api/uploads/chunked?name=old.txt", nil, 0, 200), "id")
 	path := "/api/uploads/chunked/" + id
 	uploadTestRequest(t, server, "PUT", path+"?offset=0", strings.NewReader("old"), 3, 200)
@@ -167,7 +189,7 @@ func TestChunkedUploadRemovesAbortedAndStaleParts(t *testing.T) {
 	}
 	id = S(uploadTestRequest(t, server, "POST", "/api/uploads/chunked?name=cancel.txt", nil, 0, 200), "id")
 	path = "/api/uploads/chunked/" + id
-	uploadTestRequest(t, server, "DELETE", path, nil, 0, 204)
+	uploadTestRequest(t, server, "DELETE", path+"?offset=ignored", strings.NewReader("ignored"), 7, 204)
 	uploadTestRequest(t, server, "PUT", path+"?offset=0&final=true", nil, 0, 404)
 }
 
@@ -215,10 +237,11 @@ func TestAttachmentStorageKeepsExistingChatAttachments(t *testing.T) {
 	for _, file := range attachments {
 		ids = append(ids, S(file.meta, "id"))
 	}
-	prompt, err := app.messageText(M{"text": "use these", "files": ids})
+	message, err := app.prepareSessionMessage(M{"text": "use these", "files": ids}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
+	prompt := S(message, "text")
 	for _, file := range attachments {
 		filename := filepath.Join(file.root, "attachments", S(file.meta, "id"), "file", S(file.meta, "name"))
 		body, err := os.ReadFile(filename)

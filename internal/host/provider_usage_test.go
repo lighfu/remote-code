@@ -35,7 +35,7 @@ func TestProviderClaudeUsageFallsBackToNativeControlWithoutPrompt(t *testing.T) 
 	runtime := &nativeSession{}
 	runtime.SetWire(wire)
 	p.sessions[S(rec.Info, "id")] = runtime
-	p.usage = M{"windows": []M{{"label": "Weekly", "usedPercent": 30.0}}, "tickets": M{"available": 4, "items": []M{{"title": "Weekly reset"}}}, "at": providerNow() - 600000}
+	p.usage = M{"windows": []M{{"label": "Weekly", "usedPercent": 30.0}}, "tickets": M{"available": 4, "items": []M{{"title": "Weekly reset"}}}, "at": nowMS() - 600000}
 	p.usageUntil = time.Time{}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
@@ -52,5 +52,34 @@ func TestProviderClaudeUsageFallsBackToNativeControlWithoutPrompt(t *testing.T) 
 	defer mu.Unlock()
 	if len(methods) != 1 || methods[0] != "get_usage" {
 		t.Fatalf("Wrong control calls: %v", methods)
+	}
+}
+
+func TestProviderClaudeUsageKeepsLegacyWindowOrderAndLabels(t *testing.T) {
+	const reset = "2026-11-22T09:00:00Z"
+	fixture := []struct{ key, label, scope, scopeKey string }{
+		{"five_hour", "5h", "", ""},
+		{"seven_day", "Weekly", "", "all_models"},
+		{"seven_day_opus", "Weekly", "Opus", ""},
+		{"seven_day_sonnet", "Weekly", "Sonnet", ""},
+		{"seven_day_oauth_apps", "Weekly", "", "oauth_apps"},
+	}
+	rates := M{}
+	for i, row := range fixture {
+		rates[row.key] = M{"utilization": float64(i), "resets_at": reset}
+	}
+	usage := parseClaudeUsage(M{"rate_limits": rates})
+	windows := providerRows(usage["windows"])
+	if len(windows) != len(fixture) {
+		t.Fatal(windows)
+	}
+	for i, want := range fixture {
+		row := windows[i]
+		if S(row, "label") != want.label || S(row, "scope") != want.scope || S(row, "scopeKey") != want.scopeKey || N(row, "usedPercent") != float64(i) || row["resetsAt"] != providerResetTime(reset) {
+			t.Fatalf("window %d = %v", i, row)
+		}
+	}
+	if S(windows[0], "labelKey") != "hours" || N(windows[0], "labelCount") != 5 {
+		t.Fatal(windows[0])
 	}
 }

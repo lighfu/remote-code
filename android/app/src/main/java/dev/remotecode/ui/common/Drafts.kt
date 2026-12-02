@@ -14,6 +14,12 @@ import kotlinx.coroutines.delay
 
 private fun draftPrefs(context: Context): SharedPreferences = context.getSharedPreferences("drafts", Context.MODE_PRIVATE)
 
+internal fun moveNewSessionDraftToChat(context: Context, sessionId: String) {
+    val prefs = draftPrefs(context.applicationContext)
+    val draft = prefs.getString("new-session", null)?.takeIf { it.isNotBlank() } ?: return
+    prefs.edit().putString("chat:$sessionId", draft).remove("new-session").apply()
+}
+
 private fun saveDraft(prefs: SharedPreferences, key: String, value: String) {
     val cur = prefs.getString(key, "").orEmpty()
     if (cur == value) return

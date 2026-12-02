@@ -65,6 +65,15 @@ class CommandHighlightTest {
         assertEquals("label", link.text)
     }
 
+    @Test fun indexedAnsiKeepsTheColorCubeGreysAndInvalidValues() {
+        val value = terminalText("\u001b[38;5;196;48;5;238mtest\u001b[0m\u001b[38;5;256mplain")
+        assertEquals("testplain", value.text)
+        assertEquals(TerminalSpan(0, 4, 0xFF0000, 0x444444, false), value.spans.single())
+        assertEquals(0x000000, extendedTerminalColor(16))
+        assertEquals(0xFFFFFF, extendedTerminalColor(231))
+        assertEquals(0xEEEEEE, extendedTerminalColor(255))
+    }
+
     @Test fun malformedAndLongInputCannotProduceOutOfBoundsSpans() {
         val input = "echo \"" + "value ".repeat(5_000) + "\${unfinished"
         val line = highlightCode(input, codeLanguage("x.sh")).single()

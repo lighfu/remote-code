@@ -8,11 +8,20 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"golang.org/x/sys/windows"
 	"os"
 	"sync/atomic"
 	"time"
+
+	"golang.org/x/sys/windows"
 )
+
+func applyTerminalBridgeInput(in windows.Handle, encoded string) error {
+	text, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		return err
+	}
+	return platformConsoleInput(in, string(text))
+}
 
 func runConsoleBridge(args []string) error {
 	if len(args) < 2 {
@@ -29,50 +38,42 @@ func runConsoleBridge(args []string) error {
 	defer windows.CloseHandle(in)
 	defer windows.CloseHandle(out)
 	defer consoleFree.Call()
-	if args[0] == "input" {
+	var done atomic.Bool
+	switch args[0] {
+	case "input":
 		if len(args) != 3 {
 			return errors.New("missing console input")
 		}
-		text, e := base64.StdEncoding.DecodeString(args[2])
-		if e != nil {
-			return e
-		}
-		return platformConsoleInput(in, string(text))
-	}
-	if args[0] != "attach" && args[0] != "dump" {
-		return errors.New("invalid console action")
-	}
-	var done atomic.Bool
-	go func() {
-		s := bufio.NewScanner(os.Stdin)
-		s.Buffer(make([]byte, 4096), 2<<20)
-		for s.Scan() {
-			line := s.Text()
-			if line == "Q" {
-				break
-			}
-			if len(line) > 1 && line[0] == 'I' {
-				if b, e := base64.StdEncoding.DecodeString(line[1:]); e == nil {
-					platformConsoleInput(in, string(b))
+		return applyTerminalBridgeInput(in, args[2])
+	case "attach":
+		go func() {
+			defer done.Store(true)
+			s := bufio.NewScanner(os.Stdin)
+			s.Buffer(make([]byte, 4096), 2<<20)
+			for s.Scan() && s.Text() != "Q" {
+				if line := s.Text(); len(line) > 1 && line[0] == 'I' {
+					_ = applyTerminalBridgeInput(in, line[1:])
 				}
 			}
-		}
-		done.Store(true)
-	}()
+		}()
+	case "dump":
+		// A one-shot reader does not keep stdin open.
+	default:
+		return errors.New("invalid console action")
+	}
 	last := ""
 	for !done.Load() {
-		m, e := platformConsoleScreen(out)
-		if e != nil {
-			json.NewEncoder(os.Stdout).Encode(M{"type": "exit", "code": nil})
-			return nil
+		frame, err := platformConsoleScreen(out)
+		if err != nil {
+			frame = M{"type": "exit", "code": nil}
 		}
-		raw, _ := json.Marshal(m)
-		if string(raw) != last {
-			fmt.Println(string(raw))
-			last = string(raw)
+		raw, _ := json.Marshal(frame)
+		if text := string(raw); text != last {
+			fmt.Println(text)
+			last = text
 		}
-		if args[0] == "dump" {
-			return nil
+		if err != nil || args[0] == "dump" {
+			break
 		}
 		time.Sleep(60 * time.Millisecond)
 	}

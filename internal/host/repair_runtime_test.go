@@ -43,8 +43,9 @@ func TestDisconnectionFinalizesTimeline(t *testing.T) {
 			a.Store.Add(sid, M{"id": "tool", "kind": "tool", "status": "running"})
 			a.Store.Add(sid, M{"id": "approval", "kind": "approval", "status": "pending"})
 			if name == "codex" {
-				p.rpcExit(M{"_exit": "test connection closed"})
-			} else if err := p.detach(t.Context(), rec); err != nil {
+				p.rpc = &providerWire{}
+				p.rpcExit(p.rpc, errors.New("test connection closed"))
+			} else if _, err := p.Do(t.Context(), "detach", rec, nil); err != nil {
 				t.Fatal(err)
 			}
 			after := a.Store.Get(sid)
@@ -135,14 +136,14 @@ func TestFXReadsValidQuoteAndKeepsFallback(t *testing.T) {
 	}
 	var rates fxRates
 	dir := t.TempDir()
-	if rates.usdJpy(150) != 150 {
+	if jpy, table := rates.usdSnapshot(150); jpy != 150 || len(table) != 1 || table["USD"] != 1 {
 		t.Fatal("configured fallback was lost")
 	}
 	if err = atomicJSON(filepath.Join(dir, "fx-usdjpy.json"), fxQuote{Rate: table["JPY"], At: time.Now()}); err != nil {
 		t.Fatal(err)
 	}
 	rates.restore(dir)
-	if rates.usdJpy(150) != 152.25 || rates.usdRates()["JPY"] != 152.25 || len(rates.usdRates()) != 2 {
+	if jpy, table := rates.usdSnapshot(150); jpy != 152.25 || table["JPY"] != 152.25 || len(table) != 2 {
 		t.Fatal("last quote did not survive startup")
 	}
 }

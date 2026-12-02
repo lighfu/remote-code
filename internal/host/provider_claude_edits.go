@@ -39,9 +39,7 @@ func claudeEditSnippetDiff(edits []claudeEditStrings) string {
 			return
 		}
 		text = strings.TrimSuffix(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
-		for _, line := range strings.Split(text, "\n") {
-			diff.WriteString("\n" + prefix + line)
-		}
+		appendDiffLines(&diff, prefix, strings.SplitSeq(text, "\n"))
 	}
 	for _, edit := range edits {
 		if edit.OldString == edit.NewString {
@@ -59,10 +57,7 @@ func claudeEditSnippetDiff(edits []claudeEditStrings) string {
 }
 
 func claudeStructuredEditDiff(path string, hunks []claudeEditHunk) string {
-	if len(hunks) == 0 {
-		return ""
-	}
-	if path == "" || strings.ContainsAny(path, "\r\n\t") {
+	if len(hunks) == 0 || path == "" || strings.ContainsAny(path, "\r\n\t") {
 		return ""
 	}
 	var diff strings.Builder

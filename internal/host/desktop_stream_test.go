@@ -51,6 +51,10 @@ func TestDesktopStreamPausesAndResumesWithFullFrame(t *testing.T) {
 		case 1:
 			frame.data = []byte("before")
 		case 2:
+			frame.data = []byte("delta")
+			frame.etag, frame.baseETag = `"delta"`, `"image"`
+			frame.regions = []desktopRegion{{dest: image.Rect(0, 0, 8, 8)}}
+		case 3:
 			return desktopFrame{}, errDesktopPaused
 		default:
 			if opt.previousETag == "" {
@@ -75,7 +79,7 @@ func TestDesktopStreamPausesAndResumesWithFullFrame(t *testing.T) {
 	}
 	defer resp.Body.Close()
 	r := textproto.NewReader(bufio.NewReader(resp.Body))
-	for i, want := range []string{"before", "", "after"} {
+	for i, want := range []string{"before", "delta", "", "after"} {
 		line, err := r.ReadLine()
 		if err == nil && line == "" {
 			line, err = r.ReadLine()
@@ -87,8 +91,14 @@ func TestDesktopStreamPausesAndResumesWithFullFrame(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if (header.Get("X-Remote-Code-Desktop-Paused") == "1") != (i == 1) || header.Get("Content-Length") != strconv.Itoa(len(want)) {
+		if (header.Get("X-Remote-Code-Desktop-Paused") == "1") != (i == 2) || header.Get("Content-Length") != strconv.Itoa(len(want)) {
 			t.Fatalf("part %d: unexpected headers %v", i, header)
+		}
+		if i == 1 && (header.Get("X-Remote-Code-Desktop-Base-ETag") != `"image"` || header.Get("X-Remote-Code-Desktop-Region") != "0,0,8,8") {
+			t.Fatalf("part %d: missing delta metadata %v", i, header)
+		}
+		if i == 2 && (header.Get("ETag") != `"delta"` || header.Get("X-Remote-Code-Desktop-Base-ETag") != "" || header.Get("X-Remote-Code-Desktop-Region") != "") {
+			t.Fatalf("part %d: pause should keep the last ETag without delta metadata %v", i, header)
 		}
 		body := make([]byte, len(want))
 		if _, err := io.ReadFull(r.R, body); err != nil || string(body) != want {
@@ -133,7 +143,7 @@ func TestDesktopStreamWriteProgress(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				out := &slowDesktopWriter{ResponseRecorder: httptest.NewRecorder(), bytesPerSecond: tc.rate}
 				writer := multipart.NewWriter(out)
-				body := bytes.Repeat([]byte("abcdefgh"), 1<<20)
+				body := bytes.Repeat([]byte("abcdefgh"), (1<<20)+1)
 				start := time.Now()
 				err := writeDesktopStreamPart(t.Context(), nil, http.NewResponseController(out), writer, textproto.MIMEHeader{}, body)
 				if tc.stop > 0 {
@@ -261,6 +271,38 @@ func TestDesktopStreamValidatesBeforeCapture(t *testing.T) {
 	}
 	if calls != 1 {
 		t.Fatalf("captured %d frames, expected only the final request", calls)
+	}
+}
+
+func TestDesktopStreamRetriesPendingCaptureBeforeFirstFrame(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		captureErr error
+		status     int
+		calls      int
+	}{
+		{"empty frame", nil, http.StatusTooManyRequests, 1},
+		{"capture pending", errDesktopFramePending, http.StatusConflict, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				calls := 0
+				backend := desktopBackend{supported: true, frame: func(string, desktopFrameOptions) (desktopFrame, error) {
+					calls++
+					if calls == 1 {
+						return desktopFrame{}, tc.captureErr
+					}
+					return desktopFrame{}, errDesktopDisplayChanged
+				}}
+				mux := http.NewServeMux()
+				registerDesktopStream(mux, backend, make(desktopGate, 1), nil)
+				w := httptest.NewRecorder()
+				mux.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/desktop/stream", nil))
+				if w.Code != tc.status || calls != tc.calls {
+					t.Fatalf("HTTP %d after %d captures, want %d after %d", w.Code, calls, tc.status, tc.calls)
+				}
+			})
+		})
 	}
 }
 

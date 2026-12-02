@@ -1,5 +1,7 @@
 package dev.remotecode.ui.chat
 
+import dev.remotecode.ui.common.ActionMenu
+import dev.remotecode.ui.common.ActionMenuItem
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -12,10 +14,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Forum
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.automirrored.rounded.Reply
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -36,9 +36,9 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.remotecode.R
+import dev.remotecode.ui.common.TextButtonDialog
 import dev.remotecode.data.CrossSessionMessage
 import dev.remotecode.i18n.appString
-import dev.remotecode.ui.common.AppDropdownMenu
 import dev.remotecode.ui.theme.ChatFont
 
 val LocalCrossSessionReply = staticCompositionLocalOf<((String) -> Unit)?> { null }
@@ -50,7 +50,7 @@ fun CrossSessionCard(message: CrossSessionMessage) {
     val sender = message.senderName?.takeIf { it.isNotBlank() } ?: stringResource(R.string.cross_session_unknown_sender)
     var expanded by rememberSaveable(message.senderSessionId, message.text) { mutableStateOf(false) }
     var overflow by remember(message.text) { mutableStateOf(false) }
-    var menu by remember { mutableStateOf(false) }
+    val menu = remember { mutableStateOf(false) }
     var showReply by remember { mutableStateOf(false) }
     var reply by rememberSaveable(message.senderSessionId) { mutableStateOf("") }
     fun copy(value: String) {
@@ -66,13 +66,12 @@ fun CrossSessionCard(message: CrossSessionMessage) {
                     Text(sender, style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 }
                 Column {
-                    IconButton(onClick = { menu = true }) { Icon(Icons.Rounded.MoreVert, stringResource(R.string.cross_session_title)) }
-                    AppDropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                        DropdownMenuItem(text = { Text(stringResource(R.string.cross_session_copy_body)) }, onClick = { menu = false; copy(message.text) })
-                        DropdownMenuItem(text = { Text(stringResource(R.string.cross_session_copy_sender)) }, onClick = {
-                            menu = false
+                    IconButton(onClick = { menu.value = true }) { Icon(Icons.Rounded.MoreVert, stringResource(R.string.cross_session_title)) }
+                    menu.ActionMenu {
+                        menu.ActionMenuItem(stringResource(R.string.cross_session_copy_body)) { copy(message.text) }
+                        menu.ActionMenuItem(stringResource(R.string.cross_session_copy_sender)) {
                             copy(listOfNotNull(message.senderName, message.senderSessionId, message.senderAddress).joinToString("\n"))
-                        })
+                        }
                     }
                 }
             }
@@ -100,20 +99,16 @@ fun CrossSessionCard(message: CrossSessionMessage) {
         }
     }
 
-    if (showReply && replyToDraft != null) AlertDialog(
-        onDismissRequest = { showReply = false },
-        title = { Text(stringResource(R.string.cross_session_reply_title)) },
-        text = {
-            OutlinedTextField(value = reply, onValueChange = { reply = it }, label = { Text(stringResource(R.string.cross_session_reply_hint)) }, minLines = 3,
-                textStyle = MaterialTheme.typography.bodyLarge.copy(fontFamily = ChatFont))
+    if (showReply && replyToDraft != null) TextButtonDialog(
+        onDismiss = { showReply = false }, title = stringResource(R.string.cross_session_reply_title),
+        confirmLabel = R.string.cross_session_add_draft, dismissLabel = R.string.cross_session_cancel,
+        enabled = reply.isNotBlank(), onConfirm = {
+            replyToDraft(appString(R.string.cross_session_reply_draft, sender, message.senderAddress.orEmpty(), reply.trim()))
+            showReply = false
+            reply = ""
         },
-        confirmButton = {
-            TextButton(enabled = reply.isNotBlank(), onClick = {
-                replyToDraft(appString(R.string.cross_session_reply_draft, sender, message.senderAddress.orEmpty(), reply.trim()))
-                showReply = false
-                reply = ""
-            }) { Text(stringResource(R.string.cross_session_add_draft)) }
-        },
-        dismissButton = { TextButton(onClick = { showReply = false }) { Text(stringResource(R.string.cross_session_cancel)) } },
-    )
+    ) {
+        OutlinedTextField(value = reply, onValueChange = { reply = it }, label = { Text(stringResource(R.string.cross_session_reply_hint)) }, minLines = 3,
+            textStyle = MaterialTheme.typography.bodyLarge.copy(fontFamily = ChatFont))
+    }
 }

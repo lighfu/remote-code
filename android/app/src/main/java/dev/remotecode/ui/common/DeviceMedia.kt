@@ -15,7 +15,7 @@ import java.io.OutputStream
 /** Publish a download only after the writer and the output stream have finished successfully. */
 internal suspend fun writeDeviceMedia(
     collection: Uri, directory: String, name: String, mime: String, write: suspend (OutputStream) -> Unit,
-): Unit = withContext(Dispatchers.IO) {
+): String = withContext(Dispatchers.IO) {
     val resolver = RemoteCodeApp.instance.contentResolver
     val metadata = ContentValues().apply {
         put(MediaStore.MediaColumns.DISPLAY_NAME, name)
@@ -34,4 +34,5 @@ internal suspend fun writeDeviceMedia(
         try { resolver.delete(uri, null, null) } catch (cleanup: Exception) { failure.addSuppressed(cleanup) }
         throw failure
     }
+    name
 }

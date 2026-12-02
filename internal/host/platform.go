@@ -2,6 +2,7 @@ package host
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -16,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -25,15 +27,12 @@ import (
 	"golang.org/x/term"
 )
 
-var platformShutdown sync.Map
+func HostCommand(ctx context.Context, path string, args ...string) *exec.Cmd {
+	return platformCommand(ctx, path, args...)
+}
 
 func platformFlag(args []string, key string) bool {
-	for _, v := range args {
-		if v == key {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(args, key)
 }
 func platformOption(args []string, key string) string {
 	for i, v := range args {
@@ -57,10 +56,7 @@ func Run(args []string) error {
 		return err
 	}
 	root := filepath.Dir(exe)
-	data := platformOption(args, "--data")
-	if data == "" {
-		data = os.Getenv("REMOTE_CODE_DATA")
-	}
+	data := cmp.Or(platformOption(args, "--data"), os.Getenv("REMOTE_CODE_DATA"))
 	if data == "" {
 		if _, e := os.Stat(filepath.Join(root, "portable.json")); e == nil {
 			data = filepath.Join(root, "data")
@@ -87,11 +83,9 @@ func Run(args []string) error {
 func platformPair(a *App, target string) string {
 	host, _ := os.Hostname()
 	q := url.Values{"url": {target}, "token": {a.Config.Token}, "name": {host}}
-	if target == a.Config.PublicURL {
-		if id := S(a.Config.Raw, "accessClientId"); id != "" {
-			q.Set("cfid", id)
-			q.Set("cfsecret", S(a.Config.Raw, "accessClientSecret"))
-		}
+	if id := S(a.Config.Raw, "accessClientId"); target == a.Config.PublicURL && id != "" {
+		q.Set("cfid", id)
+		q.Set("cfsecret", S(a.Config.Raw, "accessClientSecret"))
 	}
 	return "remotecode://pair?" + q.Encode()
 }
@@ -117,40 +111,20 @@ func platformQR(value string) {
 		fmt.Printf("  QR omitted: resize terminal to %d columns.\n", len(bitmap)+4)
 		return
 	}
-	for y := 0; y < len(bitmap); y += 2 {
-		fmt.Print("  ")
-		for x := range bitmap[y] {
-			top, bottom := bitmap[y][x], false
-			if y+1 < len(bitmap) {
-				bottom = bitmap[y+1][x]
-			}
-			switch {
-			case !top && !bottom:
-				fmt.Print("█")
-			case top && !bottom:
-				fmt.Print("▄")
-			case !top && bottom:
-				fmt.Print("▀")
-			default:
-				fmt.Print(" ")
-			}
-		}
-		fmt.Println()
+	for _, row := range consoleQRRows(bitmap, true) {
+		fmt.Println("  " + string(row))
 	}
 }
 
 func platformDisplay(a *App, args []string, target string) {
 	if target == "" {
-		target = fmt.Sprintf("http://127.0.0.1:%d", a.Config.Port)
+		target = loopbackURL(a.Config.Port)
 	}
 	host, _ := os.Hostname()
 	fmt.Printf("\n  Remote Code v%s\n  PC: %s\n\n  Startup Status\n    Server: Running / Port %d\n    Runtime: Native Go / no Node.js required\n", Version, host, a.Config.Port)
 	for _, name := range []string{"claude", "codex", "antigravity"} {
-		status := "Not installed"
-		if p := a.Providers[name]; p != nil && p.Available() {
-			status = "Installed"
-		}
-		fmt.Printf("    %s: %s\n", name, status)
+		p := a.Providers[name]
+		fmt.Printf("    %s: %s\n", name, dependencyStatus(p != nil && p.Available()))
 	}
 	fmt.Printf("\n  Connect Android App\n    URL: %s\n", target)
 	if platformFlag(args, "--show-token") {
@@ -158,11 +132,11 @@ func platformDisplay(a *App, args []string, target string) {
 	}
 	if !platformFlag(args, "--no-qr") {
 		platformQR(platformPairQR(a, target))
-	}
-	if !platformFlag(args, "--no-qr") && !platformFlag(args, "--no-apk-qr") {
-		if info := platformAPK(a); info != nil {
-			fmt.Printf("\n  Install Android App v%s\n", S(info, "versionName"))
-			platformQR(target + platformDownloadPath(a.Config.Token))
+		if !platformFlag(args, "--no-apk-qr") {
+			if info := platformAPK(a); info != nil {
+				fmt.Printf("\n  Install Android App v%s\n", S(info, "versionName"))
+				platformQR(target + platformDownloadPath(a.Config.Token))
+			}
 		}
 	}
 	fmt.Print("\n  Exit: Ctrl+C\n\n")
@@ -172,6 +146,17 @@ func platformDownloadPath(token string) string {
 	h := hmac.New(sha256.New, []byte(token))
 	h.Write([]byte("remote-code apk download"))
 	return "/dl/" + base64.RawURLEncoding.EncodeToString(h.Sum(nil))[:22] + "/remote-code.apk"
+}
+
+func readServerProbe(client *http.Client, request *http.Request, limit int64) (M, bool, error) {
+	response, err := client.Do(request)
+	if err != nil {
+		return nil, false, err
+	}
+	defer response.Body.Close()
+	var result M
+	err = json.NewDecoder(io.LimitReader(response.Body, limit)).Decode(&result)
+	return result, response.StatusCode == http.StatusOK, err
 }
 
 func platformPrompt(question string) bool {
@@ -187,42 +172,33 @@ func platformAcquire(data string, port int, stop context.CancelFunc) ([]net.List
 	if err != nil {
 		return nil, err
 	}
-	id := M{"kind": "server", "resource": canonical, "version": Version, "pid": os.Getpid(), "instanceId": NewID(), "port": port, "canStop": true}
+	resources := [...]struct{ scope, resource string }{{"data", canonical}, {"port", strconv.Itoa(port)}}
+	pid, instanceID := os.Getpid(), NewID()
 	var leases []net.Listener
-	for _, scope := range []string{"data", "port"} {
-		resource := canonical
-		if scope == "port" {
-			resource = strconv.Itoa(port)
+	defer func() {
+		if len(leases) < len(resources) {
+			for _, l := range leases {
+				l.Close()
+			}
 		}
-		owned := M{}
-		for k, v := range id {
-			owned[k] = v
-		}
-		owned["resource"] = resource
-		endpoint := platformInstanceEndpoint(scope, resource)
+	}()
+	for _, target := range resources {
+		owned := M{"kind": "server", "resource": target.resource, "version": Version, "pid": pid, "instanceId": instanceID, "port": port, "canStop": true}
+		endpoint := platformInstanceEndpoint(target.scope, target.resource)
 		l, e := platformListenInstance(endpoint, owned, stop)
 		if e != nil {
 			existing := platformInstanceRequest(endpoint, "inspect", nil)
 			identity, _ := existing["identity"].(map[string]any)
-			if !B(existing, "ok") || S(identity, "kind") != "server" || !platformSameResource(S(identity, "resource"), resource) || !B(identity, "canStop") {
-				for _, x := range leases {
-					x.Close()
-				}
+			if !B(existing, "ok") || S(identity, "kind") != "server" || !platformSameResource(S(identity, "resource"), target.resource) || !B(identity, "canStop") {
 				return nil, fmt.Errorf("existing server could not be verified; stop it manually (%w)", e)
 			}
 			fmt.Printf("\n[Startup] Server already running: v%s / PID %.0f / Port %.0f\n  Target: %s\n", S(identity, "version"), N(identity, "pid"), N(identity, "port"), S(identity, "resource"))
 			if !platformPrompt("  1. Stop existing server and start\n  2. Cancel\nChoose [1/2] (default 2): ") {
-				for _, x := range leases {
-					x.Close()
-				}
 				return nil, nil
 			}
 			response := platformInstanceRequest(endpoint, "stop", identity)
 			actual, _ := response["identity"].(map[string]any)
 			if !B(response, "ok") || !platformSameIdentity(actual, identity) {
-				for _, x := range leases {
-					x.Close()
-				}
 				return nil, errors.New("existing server changed or refused shutdown")
 			}
 			until := time.Now().Add(30 * time.Second)
@@ -234,9 +210,6 @@ func platformAcquire(data string, port int, stop context.CancelFunc) ([]net.List
 				}
 			}
 			if e != nil {
-				for _, x := range leases {
-					x.Close()
-				}
 				return nil, errors.New("existing server did not stop")
 			}
 		}
@@ -333,13 +306,7 @@ func platformFind(exe string, candidates ...string) string {
 	return ""
 }
 func platformADB() string {
-	sdk := os.Getenv("ANDROID_HOME")
-	if sdk == "" {
-		sdk = os.Getenv("ANDROID_SDK_ROOT")
-	}
-	if sdk == "" {
-		sdk = filepath.Join(os.Getenv("LOCALAPPDATA"), "Android", "Sdk")
-	}
+	sdk := cmp.Or(os.Getenv("ANDROID_HOME"), os.Getenv("ANDROID_SDK_ROOT"), filepath.Join(os.Getenv("LOCALAPPDATA"), "Android", "Sdk"))
 	return platformFind("adb", filepath.Join(sdk, "platform-tools", "adb.exe"))
 }
 func platformUSB(ctx context.Context, a *App) {
@@ -347,30 +314,18 @@ func platformUSB(ctx context.Context, a *App) {
 	if adb == "" {
 		return
 	}
-	tick := time.NewTicker(5 * time.Second)
-	defer tick.Stop()
-	for {
+	pollAtInterval(ctx.Done(), 5*time.Second, true, func(bool) bool {
 		c, cancel := context.WithTimeout(ctx, 5*time.Second)
-		cmd := platformCommand(c, adb, "devices")
-		out, e := cmd.Output()
+		devices := adbUSBDevices(platformCommand(c, adb, "devices"))
 		cancel()
-		if e == nil {
-			for _, line := range strings.Split(string(out), "\n") {
-				f := strings.Fields(line)
-				if len(f) < 2 || f[1] != "device" || strings.Contains(f[0], ":") {
-					continue
-				}
-				c, cancel = context.WithTimeout(ctx, 5*time.Second)
-				platformCommand(c, adb, "-s", f[0], "reverse", fmt.Sprintf("tcp:%d", a.Config.Port), fmt.Sprintf("tcp:%d", a.Config.Port)).Run()
-				cancel()
-			}
+		port := fmt.Sprintf("tcp:%d", a.Config.Port)
+		for _, id := range devices {
+			c, cancel = context.WithTimeout(ctx, 5*time.Second)
+			platformCommand(c, adb, "-s", id, "reverse", port, port).Run()
+			cancel()
 		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-tick.C:
-		}
-	}
+		return true
+	})
 }
 
 func platformPushPair(ctx context.Context, a *App, link string) {
@@ -380,34 +335,36 @@ func platformPushPair(ctx context.Context, a *App, link string) {
 	}
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	out, e := HostCommand(ctx, adb, "devices").Output()
-	if e != nil {
-		return
+	quoted := "'" + strings.ReplaceAll(link, "'", "'\\''") + "'"
+	for _, id := range adbUSBDevices(HostCommand(ctx, adb, "devices")) {
+		HostCommand(ctx, adb, "-s", id, "shell", "am", "broadcast", "-a", releaseApplicationID+".PAIR", "-n", releaseApplicationID+"/dev.remotecode.notify.PairReceiver", "--es", "link", quoted).Run()
 	}
+}
+
+func adbUSBDevices(command *exec.Cmd) []string {
+	out, err := command.Output()
+	if err != nil {
+		return nil
+	}
+	var devices []string
 	for _, line := range strings.Split(string(out), "\n") {
 		fields := strings.Fields(line)
-		if len(fields) < 2 || fields[1] != "device" || strings.Contains(fields[0], ":") {
-			continue
+		if len(fields) >= 2 && fields[1] == "device" && !strings.Contains(fields[0], ":") {
+			devices = append(devices, fields[0])
 		}
-		quoted := "'" + strings.ReplaceAll(link, "'", "'\\''") + "'"
-		HostCommand(ctx, adb, "-s", fields[0], "shell", "am", "broadcast", "-a", releaseApplicationID+".PAIR", "-n", releaseApplicationID+"/dev.remotecode.notify.PairReceiver", "--es", "link", quoted).Run()
 	}
+	return devices
 }
 func RegisterPlatform(a *App, mux *http.ServeMux) {
 	registerTerminals(a, mux)
-	mux.HandleFunc("GET /api/app", func(w http.ResponseWriter, r *http.Request) {
+	route(mux, "GET /api/app", func(_ *http.Request, _ M) (any, error) {
 		info := platformAPK(a)
 		if info == nil {
-			writeJSON(w, 200, M{"available": false})
-			return
+			return M{"available": false}, nil
 		}
-		m := M{"available": true}
-		for k, v := range info {
-			if k != "path" {
-				m[k] = v
-			}
-		}
-		writeJSON(w, 200, m)
+		delete(info, "path")
+		info["available"] = true
+		return info, nil
 	})
 	serve := func(w http.ResponseWriter, r *http.Request) {
 		info := platformAPK(a)
@@ -434,8 +391,8 @@ func RegisterPlatform(a *App, mux *http.ServeMux) {
 }
 
 func PlatformClose(a *App) {
-	platformTerminalsClose(a)
-	if cancel, ok := platformShutdown.Load(a); ok {
-		cancel.(context.CancelFunc)()
+	a.terminals.close()
+	if a.stopServer != nil {
+		a.stopServer()
 	}
 }

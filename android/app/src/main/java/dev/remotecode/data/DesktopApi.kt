@@ -22,12 +22,10 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import okhttp3.CacheControl
 import okhttp3.Call
-import okhttp3.Callback
 import okhttp3.Dispatcher
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 
 @Serializable
@@ -62,6 +60,12 @@ internal const val DesktopPausedStatus = 423
 internal data class DesktopClipboard(val sequence: Long, val text: String? = null, val tooLarge: Boolean = false)
 internal data class DesktopPoint(val x: Double, val y: Double)
 
+internal data class DesktopCapture(
+    val display: String, val resolution: DesktopResolution, val method: String = "auto", val codec: String = "jpeg",
+    val separateCursor: Boolean = false, val decodeColor: DesktopDecodeColor = DesktopDecodeColor.Auto,
+    val compression: DesktopCompression? = null,
+)
+
 internal fun defaultScrollPoint(display: String, monitors: List<DesktopDisplay>): DesktopPoint {
     val center = DesktopPoint(0.5, 0.5)
     if (display != "all" || monitors.isEmpty()) return center
@@ -82,11 +86,12 @@ internal data class DesktopInput(
     val key: String? = null,
     val dragId: String? = null,
 ) {
-    fun payload(display: String, layout: String, frameAt: Long? = null): JsonObject = buildJsonObject {
+    fun payload(display: String, layout: String, frameAt: Long? = null, sequence: Long? = null): JsonObject = buildJsonObject {
         put("type", type)
         put("display", display)
         put("layout", layout)
         frameAt?.let { put("frameAt", it) }
+        sequence?.let { put("sequence", it) }
         point?.let { put("x", it.x); put("y", it.y) }
         end?.let { put("endX", it.x); put("endY", it.y) }
         delta?.let { put("delta", it) }
@@ -97,21 +102,18 @@ internal data class DesktopInput(
 }
 
 internal class DesktopApi(client: OkHttpClient, private val strings: AppStringResolver, private val current: () -> ServerConfig?) {
-    private val http = client.newBuilder().cache(null).retryOnConnectionFailure(false)
-        .followRedirects(false).followSslRedirects(false).callTimeout(6, TimeUnit.SECONDS).build()
+    private val http = client.newDirectBuilder().cache(null).callTimeout(6, TimeUnit.SECONDS).build()
     private val displayHttp = http.newBuilder().connectTimeout(12, TimeUnit.SECONDS).callTimeout(18, TimeUnit.SECONDS).build()
     private val streamHttp = http.newBuilder().dispatcher(Dispatcher()).connectTimeout(12, TimeUnit.SECONDS)
         .callTimeout(0, TimeUnit.SECONDS).readTimeout(16, TimeUnit.SECONDS).build()
     private val frameHttp = streamHttp.newBuilder().callTimeout(60, TimeUnit.SECONDS).build()
 
     private fun request(server: ServerConfig, path: String): Request.Builder =
-        Request.Builder().url(server.url.trimEnd('/') + "/api/desktop/" + path)
+        server.request("/api/desktop/$path")
             .header("X-Remote-Code-Desktop-Pause", "1")
-            .auth(server).cacheControl(CacheControl.Builder().noStore().noCache().build())
+            .cacheControl(CacheControl.Builder().noStore().noCache().build())
 
-    private fun checkTarget(server: ServerConfig) {
-        if (server.connectionIdentity() != current()?.connectionIdentity()) throw ApiException(strings.text(R.string.core_server_changed))
-    }
+    private fun checkTarget(server: ServerConfig) = strings.requireConnection(server, current(), R.string.core_server_changed)
 
     private fun responseError(status: Int, detail: String?): Exception {
         if (status == 409 && detail?.startsWith("Desktop frame has expired") == true) {
@@ -151,24 +153,26 @@ internal class DesktopApi(client: OkHttpClient, private val strings: AppStringRe
             AppJson.decodeFromString<DesktopDisplays>(it.body.string())
         }
 
-    suspend fun displays(server: ServerConfig): List<DesktopDisplay> = displayInfo(server).displays
-
     private fun <T> streamResponse(
         server: ServerConfig, request: () -> Request, read: ProducerScope<T>.(Call, Response) -> Unit,
     ): Flow<T> = callbackFlow {
         checkTarget(server)
         val call = streamHttp.newCall(request())
-        call.enqueue(object : Callback {
-            override fun onFailure(call: Call, e: IOException) { close(e) }
-
-            override fun onResponse(call: Call, response: Response) {
-                try {
-                    response.use { read(call, it) }
-                    close()
-                } catch (e: Exception) { close(e) }
-            }
-        })
+        call.enqueueResponse({ close(it) }) { response ->
+            try {
+                response.use { read(call, it) }
+                close()
+            } catch (e: Exception) { close(e) }
+        }
         awaitClose { call.cancel() }
+    }
+
+    private inline fun <T : Any> readPackets(call: Call, server: ServerConfig, read: () -> T?, publish: (T) -> Boolean) {
+        while (!call.isCanceled()) {
+            val packet = read() ?: break
+            checkTarget(server)
+            if (!publish(packet)) break
+        }
     }
 
     fun audio(server: ServerConfig): Flow<ByteArray> =
@@ -179,23 +183,18 @@ internal class DesktopApi(client: OkHttpClient, private val strings: AppStringRe
                 type.parameter("format") != "S16LE" || type.parameter("rate") != "48000" ||
                 type.parameter("channels") != "2") throw DesktopStreamUnsupported()
             val source = response.body.source()
-            while (!call.isCanceled()) {
+            readPackets(call, server, read = {
                 // The final chunk can be shorter than 20 ms but must contain whole stereo frames.
                 val size = if (source.request(3840)) 3840L else source.buffer.size
-                if (size == 0L) break
                 if (size % 4 != 0L) throw IOException("Incomplete stereo PCM frame")
-                val pcm = source.readByteArray(size)
-                checkTarget(server)
-                if (trySendBlocking(pcm).isClosed) break
-            }
+                if (size == 0L) null else source.readByteArray(size)
+            }) { !trySendBlocking(it).isClosed }
         }.buffer(1)
 
-    private fun frameRequest(server: ServerConfig, display: String, resolution: DesktopResolution, capture: String,
-                             codec: String, separateCursor: Boolean, fps: Int? = null, regions: Boolean = false,
-                             bitrateKbps: Int? = null, compression: DesktopCompression? = null): Request.Builder {
+    private fun DesktopCapture.frameRequest(server: ServerConfig, fps: Int? = null, regions: Boolean = false, bitrateKbps: Int? = null): Request {
         val req = request(server, if (fps != null) "stream" else "frame")
         val url = req.build().url.newBuilder().addQueryParameter("display", display)
-            .addQueryParameter("capture", capture).addQueryParameter("codec", codec)
+            .addQueryParameter("capture", method).addQueryParameter("codec", codec)
         if (resolution != DesktopResolution.Standard) url.addQueryParameter("detail", resolution.wire)
         if (separateCursor) url.addQueryParameter("cursor", "separate")
         if (fps != null) url.addQueryParameter("fps", fps.toString()).addQueryParameter("pause", "1")
@@ -206,48 +205,41 @@ internal class DesktopApi(client: OkHttpClient, private val strings: AppStringRe
             null -> Unit
         }
         if (fps != null && bitrateKbps != null) url.addQueryParameter("bitrateKbps", bitrateKbps.toString())
-        return req.url(url.build())
+        return req.url(url.build()).build()
     }
 
-    suspend fun frame(server: ServerConfig, display: String, resolution: DesktopResolution, capture: String = "auto",
-                      codec: String = "jpeg", separateCursor: Boolean = false, previous: DesktopFrame? = null,
-                      decodeColor: DesktopDecodeColor = DesktopDecodeColor.Auto, compression: DesktopCompression? = null): DesktopFrame {
-        val req = frameRequest(server, display, resolution, capture, codec, separateCursor, compression = compression)
-        val reusable = previous?.takeIf { it.codec == codec && it.decodeColor == decodeColor && it.compression == compression }
-        reusable?.headers?.etag?.let { req.header("If-None-Match", it) }
-        val next = execute(server, req.build(), allowNotModified = reusable?.headers?.etag != null, client = frameHttp) { response ->
+    suspend fun frame(server: ServerConfig, capture: DesktopCapture, validatedAtMs: Long, previous: DesktopFrame? = null): DesktopFrame {
+        val request = capture.frameRequest(server)
+        val reusable = previous?.takeIf { it.codec == capture.codec && it.decodeColor == capture.decodeColor && it.compression == capture.compression }
+        suspend fun fetch(etag: String?) = execute(server, if (etag == null) request else request.newBuilder().header("If-None-Match", etag).build(),
+            allowNotModified = etag != null, client = frameHttp) { response ->
+            val headers = try { response.headers.desktopFrameHeaders(validatedAtMs) }
+                catch (e: IOException) { if (response.code == 304) return@execute null else throw e }
             if (response.code == 304) {
-                val headers = try { FrameHeaders.read(response.headers) } catch (_: IOException) { return@execute null }
                 return@execute reusable?.takeIf { headers.validates(it.headers) }?.copy(headers = headers, receivedPayloadBytes = 0)
             }
-            val headers = FrameHeaders.read(response.headers)
             val body = response.body
-            if (body.contentType()?.let { it.type == "image" && it.subtype == codec } != true)
+            if (body.contentType()?.let { it.type == desktopImageMediaType && it.subtype == capture.codec } != true)
                 throw ApiException(strings.text(R.string.desktop_invalid_frame))
-            val limit = frameByteLimit(resolution == DesktopResolution.Native, codec)
+            val limit = capture.byteLimit()
             val source = body.source()
             val size = body.contentLength()
             val bytes = allocateDesktopFrame(strings) {
-                if (size < 0) {
-                    if (source.request(limit + 1)) throw ApiException(strings.text(R.string.desktop_frame_too_large))
-                    source.readByteArray()
-                } else {
-                    if (size > limit) throw ApiException(strings.text(R.string.desktop_frame_too_large))
-                    ByteArray(size.toInt()).also { source.readFully(it) }
-                }
+                if (!source.fitsDesktopFrameLength(size, limit, allowUnknown = true))
+                    throw ApiException(strings.text(R.string.desktop_frame_too_large))
+                source.readDesktopFrameBytes(size)
             }
-            decodeDesktopFrame(bytes, headers, codec, resolution, strings, decodeColor = decodeColor, compression = compression)
+            capture.decodeFrame(bytes, headers, strings)
         }
         // Intermediaries may omit custom headers on a 304. Request a complete frame before reusing its layout.
-        return next ?: frame(server, display, resolution, capture, codec, separateCursor, decodeColor = decodeColor, compression = compression)
+        return fetch(reusable?.headers?.etag) ?: checkNotNull(fetch(null))
     }
 
-    fun stream(server: ServerConfig, display: String, resolution: DesktopResolution, capture: String, codec: String,
-               separateCursor: Boolean, fps: Int, regions: Boolean = false, bitrateKbps: Int? = null,
-               decodeColor: DesktopDecodeColor = DesktopDecodeColor.Auto, decodeLatest: Boolean = true,
-               compression: DesktopCompression? = null,
-               onPayloadBytes: (Int) -> Unit = {}): Flow<Pair<Long, DesktopFrame>> {
-        val request = frameRequest(server, display, resolution, capture, codec, separateCursor, fps, regions, bitrateKbps, compression).build()
+    fun stream(
+        server: ServerConfig, capture: DesktopCapture, fps: Int, regions: Boolean = false, bitrateKbps: Int? = null,
+        decodeLatest: Boolean = true, onPayloadBytes: (Int) -> Unit = {},
+    ): Flow<DesktopFrame> {
+        val request = capture.frameRequest(server, fps, regions, bitrateKbps)
         val needsOrderedDelivery = regions || !decodeLatest
         val packets = streamResponse<DesktopPacketSlot>(server, { request }) { call, response ->
             val type = response.body.contentType()
@@ -256,17 +248,12 @@ internal class DesktopApi(client: OkHttpClient, private val strings: AppStringRe
             if (!response.isSuccessful) throw DesktopStreamHttpError(response.code)
             if (type?.type != "multipart" || type.subtype != "x-mixed-replace" ||
                 boundary.isNullOrBlank() || boundary.length > 70) throw DesktopStreamUnsupported()
-            val reader = DesktopFrameReader(response.body.source(), boundary, codec,
-                frameByteLimit(resolution == DesktopResolution.Native, codec), regions, onPayloadBytes)
+            val reader = DesktopFrameReader(response.body.source(), boundary, capture.codec, capture.byteLimit(), regions, onPayloadBytes)
             var pending: DesktopPacketSlot? = null
-            while (!call.isCanceled()) {
-                val packet = allocateDesktopFrame(strings) { reader.next(SystemClock::elapsedRealtime) }
-                checkTarget(server)
-                if (decodeLatest && pending?.replace(packet) == true) continue
-                val slot = DesktopPacketSlot(packet)
-                val sent = if (needsOrderedDelivery) trySendBlocking(slot) else trySend(slot)
-                if (sent.isClosed) break
-                pending = slot
+            readPackets(call, server, read = { allocateDesktopFrame(strings) { reader.next(SystemClock::elapsedRealtime) } }) { packet ->
+                if (decodeLatest && pending?.replace(packet) == true) return@readPackets true
+                val slot = DesktopPacketSlot(packet).also { pending = it }
+                if (needsOrderedDelivery) !trySendBlocking(slot).isClosed else !trySend(slot).isClosed
             }
         }.buffer(if (needsOrderedDelivery) 1 else Channel.CONFLATED)
         return flow {
@@ -278,33 +265,28 @@ internal class DesktopApi(client: OkHttpClient, private val strings: AppStringRe
                 val next = if (old != null && bytes === packet.bytes) {
                     old.copy(headers = packet.headers, receivedPayloadBytes = packet.receivedPayloadBytes)
                 } else {
-                    if (packet.regions.isNotEmpty() && (old?.headers?.etag != packet.baseETag || old?.layout != packet.headers.layout))
+                    if (packet.regions.isNotEmpty() && !packet.headers.validates(old?.headers, packet.baseETag))
                         throw IOException("Missing decoded desktop patch base")
-                    decodeDesktopFrame(packet.bytes, packet.headers, codec, resolution, strings, packet.regions, old?.image,
-                        packet.receivedPayloadBytes, decodeColor, compression)
+                    capture.decodeFrame(packet.bytes, packet.headers, strings, packet.regions, old?.image, packet.receivedPayloadBytes)
                 }
                 bytes = packet.bytes
                 last = next
-                emit(packet.receivedAtMs to next)
+                emit(next)
             }
         }.flowOn(Dispatchers.Default).buffer(Channel.CONFLATED)
     }
 
-    private fun privateMutation(payload: JsonObject): okhttp3.RequestBody {
-        val body = payload.toString().toByteArray()
-            .toRequestBody("application/json; charset=utf-8".toMediaType())
+    private fun mutation(server: ServerConfig, path: String, payload: JsonObject): Request {
+        val bytes = payload.toString().toByteArray()
+        val type = "application/json; charset=utf-8".toMediaType()
         // Input is a one-off physical action. Even an HTTP follow-up must not replay it.
-        return object : okhttp3.RequestBody() {
-            override fun contentType() = body.contentType()
-            override fun contentLength() = body.contentLength()
-            override fun isOneShot() = true
-            override fun writeTo(sink: okio.BufferedSink) = body.writeTo(sink)
-        }
+        val body = oneShotBody(type, bytes.size.toLong()) { it.write(bytes) }
+        return request(server, path).post(body).build()
     }
 
     suspend fun input(server: ServerConfig, display: String, layout: String, input: DesktopInput, frameAt: Long? = null): Long? =
-        execute(server, request(server, "input").post(privateMutation(input.payload(display, layout, frameAt))).build()) {
-            it.header("X-Remote-Code-Desktop-Cursor-Revision")?.toLongOrNull()?.takeIf { revision -> revision >= 0 }
+        execute(server, mutation(server, "input", input.payload(display, layout, frameAt))) {
+            it.headers.desktopCursorRevision()
         }
 
     suspend fun clipboard(server: ServerConfig, after: Long? = null): DesktopClipboard {
@@ -314,7 +296,7 @@ internal class DesktopApi(client: OkHttpClient, private val strings: AppStringRe
 
     suspend fun copyToPc(server: ServerConfig, sequence: Long, text: String): DesktopClipboard {
         val payload = buildJsonObject { put("sequence", sequence); put("text", text) }
-        return execute(server, request(server, "clipboard").post(privateMutation(payload)).build(), read = ::readClipboard)
+        return execute(server, mutation(server, "clipboard", payload), read = ::readClipboard)
     }
 
     private fun readClipboard(response: Response): DesktopClipboard {

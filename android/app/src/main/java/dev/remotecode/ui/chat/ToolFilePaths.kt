@@ -1,13 +1,13 @@
 package dev.remotecode.ui.chat
 
-private val fileChangePrefixes = listOf("新規 ", "変更 ", "削除 ", "New ", "Modify ", "Delete ", "Created ", "Modified ", "Deleted ")
+private val fileChangeOperations = mapOf(
+    "新規" to '+', "New" to '+', "Created" to '+',
+    "変更" to null, "Modify" to null, "Modified" to null,
+    "削除" to '-', "Delete" to '-', "Deleted" to '-',
+)
 private val fileChangeSummary = Regex("""^(\d+)\s+(?:ファイルを変更|files? modified)$""")
 
-internal fun legacyFileChangeSign(title: String): Char? = when (title.substringBefore(' ')) {
-    "新規", "New", "Created" -> '+'
-    "削除", "Delete", "Deleted" -> '-'
-    else -> null
-}
+internal fun legacyFileChangeSign(title: String): Char? = fileChangeOperations[title.substringBefore(' ')]
 
 /** Earlier Go hosts stored whole file bodies for add/delete and unified patches for update.
  * Only the single-path shape retains a trustworthy boundary. The original change kind is unknown.
@@ -38,10 +38,8 @@ internal fun fileChangePreviewDiff(title: String?, files: List<String>?, detail:
     return if (rows.isNotEmpty() && rows.all { it.startsWith(sign) }) "── $title\n$detail" else detail
 }
 
-internal fun fileChangePath(title: String): String {
-    val prefix = fileChangePrefixes.firstOrNull { title.startsWith(it) }
-    return (if (prefix == null) title else title.removePrefix(prefix)).trim()
-}
+internal fun fileChangePath(title: String): String =
+    (if (title.substringBefore(' ') in fileChangeOperations) title.substringAfter(' ') else title).trim()
 
 internal fun changedFileSummaryCount(title: String?): String? =
     title?.trim()?.let { fileChangeSummary.matchEntire(it)?.groupValues?.get(1) }

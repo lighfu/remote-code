@@ -89,6 +89,31 @@ func TestClaudeAgentSessionRestoresEditDetailsFromUnchangedTranscript(t *testing
 	}
 }
 
+func TestClaudeAgentSessionKeepsEarliestCopyAcrossTimelinePages(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", home)
+	app := testApp(t)
+	app.Providers["claude"] = NewProvider("claude", app.Store, t.TempDir())
+	external := NewID()
+	project := filepath.Join(home, "projects", "example")
+	writeClaudeWorkflowFixture(t, project, external+".jsonl", "")
+	parent := app.Store.Create(M{"provider": "claude", "externalId": external})
+	sid := S(parent.Info, "id")
+	app.Store.Add(sid, M{"id": "agent", "kind": "tool", "tool": "Agent", "claudeTaskId": "worker"})
+	transcript := `{"type":"assistant","uuid":"repeated","message":{"content":"original"}}` + "\n" +
+		strings.Repeat(`{"type":"assistant","message":{"content":"middle"}}`+"\n", claudeAgentTimelineRows) +
+		`{"type":"assistant","uuid":"repeated","message":{"content":"retained copy"}}` + "\n"
+	writeClaudeWorkflowFixture(t, filepath.Join(project, external), "subagents/agent-worker.jsonl", transcript)
+	child, err := app.openClaudeAgentSession(sid, "agent", "Worker")
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries := app.Store.Get(S(child, "id")).Entries
+	if len(entries) != claudeAgentTimelineRows+1 || S(entries[0], "text") != "original" || S(entries[len(entries)-1], "text") != "middle" {
+		t.Fatalf("Restored timeline lost its earliest copy or chronological order: %v", entries)
+	}
+}
+
 func TestClaudeAgentSessionReportsItsOwnContextAndCache(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("CLAUDE_CONFIG_DIR", home)

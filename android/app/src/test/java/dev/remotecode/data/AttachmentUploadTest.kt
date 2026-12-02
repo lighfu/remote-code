@@ -117,6 +117,24 @@ class AttachmentUploadTest {
         assertEquals("$chunkPath/$uploadId", requests.last().url.encodedPath)
     }
 
+    @Test fun aProgressCallbackFailureAfterPublicationDoesNotAbortTheUpload() = runBlocking {
+        val requests = mutableListOf<Request>()
+        val uploader = uploadWith { request ->
+            requests += request
+            if (request.method == "POST") reply(request, 200, """{"id":"$uploadId"}""")
+            else reply(request, 200, """{"id":"$uploadId","size":0}""")
+        }
+        val failure = runCatching {
+            uploader.upload(server, "empty.bin", "application/octet-stream", null, { generated(0) }) {
+                error("progress callback failed")
+            }
+        }.exceptionOrNull()
+        assertEquals(IllegalStateException::class.java, failure?.javaClass)
+        assertEquals("progress callback failed", failure?.message)
+        assertEquals(listOf("POST", "PUT"), requests.map { it.method })
+        assertEquals("true", requests.last().url.queryParameter("final"))
+    }
+
     private fun uploadWith(active: () -> ServerConfig? = { server }, respond: (Request) -> Response): AttachmentUpload {
         val client = OkHttpClient.Builder().addInterceptor { respond(it.request()) }.build()
         return AttachmentUpload(client, testAppStrings, active)

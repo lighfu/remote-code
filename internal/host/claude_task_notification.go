@@ -1,17 +1,14 @@
 package host
 
 import (
-	"bufio"
 	"bytes"
-	"encoding/json"
 	"os"
 	"strings"
 )
 
 const claudeTaskNotificationTag = "<task-notification>"
 
-func splitClaudeTaskNotifications(text string) (string, []M) {
-	var events []M
+func splitClaudeTaskNotifications(text string, emit func(M)) string {
 	for {
 		body, ok := strings.CutPrefix(strings.TrimSpace(text), claudeTaskNotificationTag)
 		if !ok {
@@ -24,11 +21,13 @@ func splitClaudeTaskNotifications(text string) (string, []M) {
 		if !claudeWorkflowAgentID.MatchString(taskID) || toolID != "" && !claudeWorkflowAgentID.MatchString(toolID) || !claudeTaskFinished(claudeTaskStatus(status)) {
 			break
 		}
-		events = append(events, M{"type": "system", "subtype": "task_notification", "task_id": taskID, "tool_use_id": toolID,
-			"status": status, "summary": providerTruncate(claudeTaskNotificationField(envelope, "summary"), claudeWorkflowAgentActivityLimit)})
+		if emit != nil {
+			emit(M{"type": "system", "subtype": "task_notification", "task_id": taskID, "tool_use_id": toolID,
+				"status": status, "summary": providerTruncate(claudeTaskNotificationField(envelope, "summary"), claudeWorkflowAgentActivityLimit)})
+		}
 		text = strings.TrimSpace(rest)
 	}
-	return text, events
+	return text
 }
 
 func claudeTaskNotificationField(envelope, field string) string {
@@ -48,6 +47,25 @@ func claudeTaskNotificationOrigin(msg M) bool {
 	return origin == "" || origin == "task-notification"
 }
 
+func claudeStoredTaskNotificationText(entry M, emit func(M)) string {
+	text := S(entry, "text")
+	if S(entry, "kind") == "user" && S(entry, "title") == "From PC" {
+		return splitClaudeTaskNotifications(text, emit)
+	}
+	return text
+}
+
+func (s *Store) applyClaudeTaskNotifications(sid string, msg M, text string, live bool) string {
+	return splitClaudeTaskNotifications(text, func(event M) {
+		event["timestamp"] = msg["timestamp"]
+		if live && event["timestamp"] == nil {
+			event["timestamp"] = nowMS()
+		}
+		event["run_id"] = S(providerMap(msg["origin"]), "runId")
+		s.claudeTaskMessage(sid, event)
+	})
+}
+
 func (s *Store) repairLegacyClaudeTaskNotifications() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -58,25 +76,22 @@ func (s *Store) repairLegacyClaudeTaskNotifications() {
 		entries := make([]M, 0, len(rec.Entries))
 		var notifications []M
 		for _, entry := range rec.Entries {
-			if S(entry, "kind") == "user" && S(entry, "title") == "From PC" {
-				text, events := splitClaudeTaskNotifications(S(entry, "text"))
-				if len(events) > 0 {
-					for _, event := range events {
-						event["timestamp"] = entry["ts"]
-					}
-					notifications = append(notifications, events...)
-					if text == "" && !claudeHasAttachments(entry) {
-						continue
-					}
-					entry["text"] = text
+			text := claudeStoredTaskNotificationText(entry, func(event M) {
+				event["timestamp"] = entry["ts"]
+				notifications = append(notifications, event)
+			})
+			if text != S(entry, "text") {
+				if text == "" && !claudeHasAttachments(entry) {
+					continue
 				}
+				entry["text"] = text
 			}
 			entries = append(entries, entry)
 		}
 		if len(notifications) == 0 {
 			continue
 		}
-		s.replaceEntriesLocked(sid, entries)
+		s.replaceEntriesLocked(sid, rec, entries)
 		for _, event := range notifications {
 			s.updateClaudeTaskLocked(rec, event, "task_notification")
 		}
@@ -96,34 +111,17 @@ func hasUnresolvedClaudeAgents(rec *Record) bool {
 	return false
 }
 
-func (p *nativeProvider) repairLoadedClaudeTaskHistory() {
-	for _, info := range p.store.List() {
-		if S(info, "provider") != "claude" || S(info, "externalId") == "" || !hasUnresolvedClaudeAgents(p.store.Get(S(info, "id"))) {
-			continue
-		}
-		if path := p.transcriptPath(S(info, "externalId")); path != "" {
-			p.repairClaudeTaskTranscript(S(info, "id"), path)
-		}
-	}
-}
-
 func (p *nativeProvider) repairClaudeTaskTranscript(sid, path string) {
 	file, err := os.Open(path)
 	if err != nil {
 		return
 	}
 	defer file.Close()
-	scanner := bufio.NewScanner(file)
-	scanner.Buffer(make([]byte, 64<<10), 32<<20)
-	for scanner.Scan() {
-		line := scanner.Bytes()
-		if !bytes.Contains(line, []byte("task-notification")) && !bytes.Contains(line, []byte(`"task_notification"`)) && !bytes.Contains(line, []byte(`"resumedAgentId"`)) && !bytes.Contains(line, []byte(`"revivedAgentId"`)) {
-			continue
-		}
-		var row M
-		if json.Unmarshal(line, &row) != nil {
-			continue
-		}
+	rows, _ := transcriptRows(file, false, func(line []byte) bool {
+		return bytes.Contains(line, []byte("task-notification")) || bytes.Contains(line, []byte(`"task_notification"`)) ||
+			bytes.Contains(line, []byte(`"resumedAgentId"`)) || bytes.Contains(line, []byte(`"revivedAgentId"`))
+	})
+	for _, row := range rows {
 		p.consumeClaudeTranscriptTaskNotification(sid, row)
 	}
 }
@@ -136,6 +134,16 @@ func (p *nativeProvider) consumeClaudeTranscriptTaskNotification(sid string, row
 			return
 		}
 		text = S(row, "content")
+	case "attachment":
+		attachment := providerMap(row["attachment"])
+		origin := providerMap(attachment["origin"])
+		if B(row, "isSidechain") || S(attachment, "type") != "queued_command" || S(origin, "kind") != "task-notification" {
+			return
+		}
+		text = providerText(attachment["prompt"])
+		if attachment["timestamp"] != nil {
+			row = attachment
+		}
 	case "user":
 		if B(row, "isSidechain") || !claudeTaskNotificationOrigin(row) {
 			return
@@ -155,10 +163,5 @@ func (p *nativeProvider) consumeClaudeTranscriptTaskNotification(sid string, row
 	default:
 		return
 	}
-	_, events := splitClaudeTaskNotifications(text)
-	for _, event := range events {
-		event["timestamp"] = row["timestamp"]
-		event["run_id"] = S(providerMap(row["origin"]), "runId")
-		p.store.claudeTaskMessage(sid, event)
-	}
+	p.store.applyClaudeTaskNotifications(sid, row, text, false)
 }

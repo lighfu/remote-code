@@ -12,6 +12,7 @@ import (
 	"image/png"
 	"net/http"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -50,32 +51,41 @@ var (
 	desktopMonitorProc  = windows.NewCallback(collectDesktopMonitor)
 )
 
-func desktopSupported() bool { return true }
+func registerNativeDesktop(mux *http.ServeMux, shutdown <-chan struct{}) func() {
+	registerDesktopClipboard(mux, true, desktopClipboardRead, desktopClipboardWrite)
+	return registerDesktop(mux, desktopBackend{
+		supported: true, displays: listDesktopDisplays, captureMethods: desktopCaptureMethods,
+		frame: captureDesktopFrame, input: applyDesktopInput, audio: captureDesktopAudio,
+	}, shutdown)
+}
 
 var desktopPausedAt atomic.Int64
 
 // Keep GDI and monitor coordinates in physical pixels on this thread only.
 // Windows changes the input desktop for lock screens and secure prompts.
-func enterInteractiveDesktop() (func(), error) {
+func withInteractiveDesktop[T any](run func() (T, error), unavailable func()) (result T, err error) {
 	runtime.LockOSThread()
-	if err := checkInteractiveDesktop(); err != nil {
+	entered := false
+	defer func() {
 		runtime.UnlockOSThread()
-		return nil, err
+		if !entered && unavailable != nil {
+			unavailable()
+		}
+	}()
+	if err = checkInteractiveDesktop(); err != nil {
+		return
 	}
 	if err := desktopDPI.Find(); err != nil {
-		runtime.UnlockOSThread()
-		return nil, errors.New("Windows per-monitor DPI awareness is unavailable")
+		return result, errors.New("Windows per-monitor DPI awareness is unavailable")
 	}
 	const perMonitorAware = ^uintptr(2) // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE (-3)
 	old, _, _ := desktopDPI.Call(perMonitorAware)
 	if old == 0 {
-		runtime.UnlockOSThread()
-		return nil, errors.New("could not determine physical desktop coordinates")
+		return result, errors.New("could not determine physical desktop coordinates")
 	}
-	return func() {
-		desktopDPI.Call(old)
-		runtime.UnlockOSThread()
-	}, nil
+	defer desktopDPI.Call(old)
+	entered = true
+	return run()
 }
 
 // Called on the OS thread that owns the desktop operation.
@@ -97,11 +107,15 @@ type desktopMonitorDetails struct {
 	device        [32]uint16
 }
 
-func collectDesktopMonitor(handle, dc, rect uintptr, displays *[]desktopDisplay) uintptr {
-	var info desktopMonitorDetails
-	info.size = uint32(unsafe.Sizeof(info))
+func readDesktopMonitor(handle uintptr) (desktopMonitorDetails, bool) {
+	info := desktopMonitorDetails{size: uint32(unsafe.Sizeof(desktopMonitorDetails{}))}
 	ok, _, _ := desktopMonitorInfo.Call(handle, uintptr(unsafe.Pointer(&info)))
-	if ok == 0 {
+	return info, ok != 0
+}
+
+func collectDesktopMonitor(handle, dc, rect uintptr, displays *[]desktopDisplay) uintptr {
+	info, ok := readDesktopMonitor(handle)
+	if !ok {
 		return 0
 	}
 	r := info.monitor
@@ -131,16 +145,15 @@ func desktopMonitors() ([]desktopDisplay, error) {
 }
 
 func listDesktopDisplays() ([]desktopDisplay, error) {
-	leave, err := enterInteractiveDesktop()
-	if err != nil {
-		return nil, err
-	}
-	defer leave()
-	return desktopMonitors()
+	return withInteractiveDesktop(desktopMonitors, nil)
 }
 
 func monitorRectangle(d desktopDisplay) image.Rectangle {
 	return image.Rect(d.X, d.Y, d.X+d.Width, d.Y+d.Height)
+}
+
+func desktopNormalizedPoint(p image.Point, r image.Rectangle) (float64, float64) {
+	return float64(p.X-r.Min.X) / float64(max(1, r.Dx()-1)), float64(p.Y-r.Min.Y) / float64(max(1, r.Dy()-1))
 }
 
 func desktopRectangles(monitors []desktopDisplay, id string) (target, virtual image.Rectangle, err error) {
@@ -198,98 +211,88 @@ func desktopRequestedSize(r image.Rectangle, options desktopFrameOptions) (image
 var desktopFrameEpoch = NewID()
 
 func captureDesktopFrame(display string, options desktopFrameOptions) (desktopFrame, error) {
-	var frame desktopFrame
-	leave, err := enterInteractiveDesktop()
-	if err != nil {
+	return withInteractiveDesktop(func() (desktopFrame, error) {
+		var frame desktopFrame
+		monitors, err := desktopMonitors()
+		if err != nil {
+			return frame, err
+		}
+		target, _, err := desktopRectangles(monitors, display)
+		if err != nil {
+			return frame, err
+		}
+		frame.layout = desktopLayoutID(monitors)
+		size, err := desktopRequestedSize(target, options)
+		if err != nil {
+			return frame, err
+		}
+		geometry := desktopOutputGeometry(monitors, target, size)
+		methods := []string{options.capture}
+		if options.capture == "auto" {
+			methods = []string{"dxgi", "gdi"}
+		}
+		for _, method := range methods {
+			if method == "dxgi" {
+				frame.capture = method
+				err = captureDuplicatedFrame(&frame, geometry, display, options)
+			} else {
+				frame = desktopFrame{layout: frame.layout, capture: "gdi"}
+				cursor := sampleDesktopCursor(&frame, options.separateCursor, target, nil)
+				err = renderDesktopFrame(&frame, cursor, geometry, nil, options)
+			}
+			if err == nil {
+				break
+			}
+			if paused := checkInteractiveDesktop(); paused != nil {
+				return desktopFrame{}, paused
+			}
+		}
+		return frame, err
+	}, func() {
 		desktopDuplication.Lock()
 		resetDesktopDuplication()
 		desktopDuplication.Unlock()
-		return frame, err
-	}
-	defer leave()
-	monitors, err := desktopMonitors()
-	if err != nil {
-		return frame, err
-	}
-	target, _, err := desktopRectangles(monitors, display)
-	if err != nil {
-		return frame, err
-	}
-	frame.layout = desktopLayoutID(monitors)
-	size, err := desktopRequestedSize(target, options)
-	if err != nil {
-		return frame, err
-	}
-	if options.capture == "dxgi" || options.capture == "auto" {
-		frame.capture = "dxgi"
-		err = captureDuplicatedFrame(&frame, monitors, display, target, size, options)
-		if err == nil {
-			return frame, err
-		}
-		if paused := checkInteractiveDesktop(); paused != nil {
-			return desktopFrame{}, paused
-		}
-		if options.capture == "dxgi" {
-			return frame, err
-		}
-	}
-	frame.capture, frame.etag, frame.data = "gdi", "", nil
-	frame.regions, frame.baseETag = nil, ""
-	cursor := sampleDesktopCursor(&frame, options.separateCursor, target, nil)
-	err = renderDesktopFrame(&frame, cursor, monitors, nil, target, size, options)
-	if err != nil {
-		if paused := checkInteractiveDesktop(); paused != nil {
-			return desktopFrame{}, paused
-		}
-	}
-	return frame, err
+	})
 }
 
-func captureDuplicatedFrame(frame *desktopFrame, monitors []desktopDisplay, display string, target image.Rectangle, size image.Point, options desktopFrameOptions) error {
-	desktopDuplication.Lock()
-	defer desktopDuplication.Unlock()
-	parts, generation, areas, err := acquireDesktopOutputs(monitors, display, frame.layout, target, size)
+func captureDuplicatedFrame(frame *desktopFrame, geometry desktopCaptureGeometry, display string, options desktopFrameOptions) error {
+	defer lockDesktopDuplication(frame.layout)()
+	parts, generation, areas, err := acquireDesktopOutputs(geometry.parts, display)
 	if err != nil {
 		return err
 	}
-	cursor := sampleDesktopCursor(frame, options.separateCursor, target, areas)
+	cursor := sampleDesktopCursor(frame, options.separateCursor, geometry.target, areas)
 	// Generation advances only for a new desktop image. A separately drawn
 	// pointer can change position without invalidating the image on the phone.
-	sum := sha256.Sum256([]byte(fmt.Sprintf("%s/%s/%s/%s/%v/%d/%v/%v/%x/%d/%d", desktopFrameEpoch, frame.layout, display, options.encodingKey(), size, generation, options.highDetail, options.native, cursor.handle, cursor.x, cursor.y)))
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s/%s/%s/%s/%v/%d/%v/%v/%x/%d/%d", desktopFrameEpoch, frame.layout, display, options.encodingKey(), geometry.size, generation, options.highDetail, options.native, cursor.handle, cursor.x, cursor.y)))
 	frame.etag = fmt.Sprintf(`"%x"`, sum[:16])
 	s := options.regions
-	if s != nil && s.tag == options.previousETag && s.sourceTag == frame.etag && s.tag != "" {
-		frame.etag = s.tag
-		return checkInteractiveDesktop()
-	}
-	if s == nil && frame.etag == options.previousETag {
+	if s == nil && frame.etag == options.previousETag ||
+		s != nil && s.tag != "" && s.tag == options.previousETag && s.sourceTag == frame.etag {
+		frame.etag = options.previousETag
 		return checkInteractiveDesktop()
 	}
 	if s != nil && supportsDirectDesktopRegions(parts) {
-		fresh := s.begin(size, frame, options.previousETag)
+		fresh := s.begin(geometry.size, frame, options.previousETag)
 		s.restoreCursorBackground()
 		for _, part := range parts {
 			o := part.output
 			if !fresh && s.generations[part.display.ID] == o.generation {
 				continue
 			}
-			if err := o.readPixels(func(src []byte, pitch int) {
+			if err := part.readPixels(func(src []byte, pitch int) {
 				o.updateRegions(s, part, fresh, src, pitch)
 			}); err != nil {
-				return desktopDuplicationError(part.display, o, err)
+				return err
 			}
 			s.generations[part.display.ID] = o.generation
 		}
-		if !s.drawCursorPatch(target, cursor) {
-			// A driver or unusual cursor can require the full Windows surface.
-			return renderDesktopFrame(frame, cursor, monitors, parts, target, size, options)
+		if s.drawCursorPatch(geometry.target, cursor) {
+			return finishDesktopFrame(frame, options, nil, geometry.size, fresh)
 		}
-		if err := checkInteractiveDesktop(); err != nil {
-			return err
-		}
-		return encodeDesktopUpdate(s, fresh, frame, options)
+		// A driver or unusual cursor can require the full Windows surface.
 	}
-	return renderDesktopFrame(frame, cursor, monitors, parts, target, size, options)
+	return renderDesktopFrame(frame, cursor, geometry, parts, options)
 }
 
 func supportsDirectDesktopRegions(parts []desktopOutputPart) bool {
@@ -335,59 +338,65 @@ func withDesktopDIB(size image.Point, render func(mem, screen uintptr, raw []byt
 	return render(mem, screen, raw)
 }
 
-func renderDesktopFrame(frame *desktopFrame, cursor desktopCursorInfo, monitors []desktopDisplay, parts []desktopOutputPart, target image.Rectangle, size image.Point, options desktopFrameOptions) error {
+func renderDesktopFrame(frame *desktopFrame, cursor desktopCursorInfo, geometry desktopCaptureGeometry, parts []desktopOutputPart, options desktopFrameOptions) error {
+	target, size := geometry.target, geometry.size
 	return withDesktopDIB(size, func(mem, screen uintptr, raw []byte) error {
 		// A single monitor covers every pixel. Only composite layouts can have
 		// uncovered gaps requiring an explicit black background.
-		covered := false
-		for _, monitor := range monitors {
-			if target.In(monitorRectangle(monitor)) {
-				covered = true
-				break
-			}
-		}
-		if !covered {
+		if !geometry.covered {
 			clear(raw)
 		}
 		if parts == nil {
-			if err := drawGDIDesktop(mem, screen, target, size, monitors); err != nil {
-				return err
-			}
-		} else {
-			for _, part := range parts {
-				if err := part.output.draw(raw, size.X*4, part.destination); err != nil {
-					return desktopDuplicationError(part.display, part.output, err)
-				}
+			parts = geometry.parts
+			if size != target.Size() {
+				desktopStretchMode.Call(mem, 4 /* HALFTONE */)
+				desktopBrushOrigin.Call(mem, 0, 0, 0)
 			}
 		}
-		if cursor.handle != 0 {
-			if rect, ok := desktopCursorBounds(target, size, cursor); ok {
-				drawDesktopCursor(mem, cursor.handle, rect)
+		for _, part := range parts {
+			if output := part.output; output != nil {
+				if err := part.readPixels(func(src []byte, pitch int) {
+					copyDuplicationPixels(raw, size.X*4, part.destination, src, pitch, output.size, output.rotation)
+				}); err != nil {
+					return err
+				}
+			} else if !drawGDIDesktop(mem, screen, part.source, part.destination) {
+				return errors.New("could not capture the Windows desktop")
 			}
+		}
+		if rect, ok := desktopCursorBounds(target, size, cursor); ok && !rect.Empty() {
+			drawDesktopCursor(mem, cursor.handle, rect)
 		}
 		if ok, _, _ := desktopFlush.Call(); ok == 0 {
 			return errors.New("Windows could not finish capturing the desktop")
 		}
-		if err := checkInteractiveDesktop(); err != nil {
-			return err
-		}
-		if s := options.regions; s != nil {
-			fresh := s.updateComposite(raw, size, frame, options.previousETag)
-			return encodeDesktopUpdate(s, fresh, frame, options)
-		}
-		if frame.capture == "gdi" {
-			// GDI supplies pixels even when the scene is idle. Compare their digest
-			// before encoding or transferring another complete desktop image.
-			sum := sha256.Sum256(raw)
-			frame.etag = fmt.Sprintf(`"g-%s-%dx%d-%s-%t-%x"`, frame.layout, size.X, size.Y, options.encodingKey(), options.highDetail || options.native, sum[:16])
-			if frame.etag == options.previousETag {
-				return nil
-			}
-		}
-		var err error
-		frame.data, err = encodeDesktopPixels(raw, size, options, false)
-		return err
+		return finishDesktopFrame(frame, options, raw, size, false)
 	})
+}
+
+// A nil bitmap means DXGI already updated the stream's reference pixels.
+func finishDesktopFrame(frame *desktopFrame, options desktopFrameOptions, raw []byte, size image.Point, fresh bool) error {
+	if err := checkInteractiveDesktop(); err != nil {
+		return err
+	}
+	if s := options.regions; s != nil {
+		if raw != nil {
+			fresh = s.updateComposite(raw, size, frame, options.previousETag)
+		}
+		return encodeDesktopUpdate(s, fresh, frame, options)
+	}
+	if frame.capture == "gdi" {
+		// GDI supplies pixels even when the scene is idle. Compare their digest
+		// before encoding or transferring another complete desktop image.
+		sum := sha256.Sum256(raw)
+		frame.etag = fmt.Sprintf(`"g-%s-%dx%d-%s-%t-%x"`, frame.layout, size.X, size.Y, options.encodingKey(), options.highDetail || options.native, sum[:16])
+		if frame.etag == options.previousETag {
+			return nil
+		}
+	}
+	var err error
+	frame.data, err = encodeDesktopPixels(raw, size, options, false)
+	return err
 }
 
 func encodeDesktopUpdate(s *desktopRegionState, fresh bool, frame *desktopFrame, opts desktopFrameOptions) error {
@@ -404,22 +413,22 @@ func encodeDesktopUpdate(s *desktopRegionState, fresh bool, frame *desktopFrame,
 		if len(regions) > 0 {
 			size = packedSize
 			needed := size.X * size.Y * 4
-			if needed > 32<<20 {
+			const maxCachedAtlas = 32 << 20
+			if needed > maxCachedAtlas {
 				pixels = make([]byte, needed)
 			} else {
 				if cap(s.atlas) < needed {
 					s.atlas = make([]byte, needed)
-				} else {
-					s.atlas = s.atlas[:needed]
-					if len(regions) > 1 {
-						// Padding between rectangles must never expose old screen pixels.
-						clear(s.atlas)
-					}
 				}
+				s.atlas = s.atlas[:needed]
 				pixels = s.atlas
+				if len(regions) > 1 {
+					// Padding between rectangles must never expose old screen pixels.
+					clear(pixels)
+				}
 			}
 			for _, r := range regions {
-				copyDesktopRect(pixels, size.X*4, r.source, s.pixels, s.size.X*4, r.dest)
+				copyDesktopRect(pixels, size.X*4, r.source, s.pixels, s.size.X*4, r.dest, r.dest.Dy())
 			}
 			frame.regions, frame.baseETag = regions, opts.previousETag
 		}
@@ -436,7 +445,7 @@ func encodeDesktopUpdate(s *desktopRegionState, fresh bool, frame *desktopFrame,
 	return nil
 }
 
-func encodeDesktopPixels(raw []byte, size image.Point, options desktopFrameOptions, preserve bool) ([]byte, error) {
+func encodeDesktopPixels(raw []byte, size image.Point, options desktopFrameOptions, preserve bool) (data []byte, err error) {
 	quality := 78
 	if options.highDetail || options.native {
 		quality = 86
@@ -451,69 +460,64 @@ func encodeDesktopPixels(raw []byte, size image.Point, options desktopFrameOptio
 		} else if qualityRate != nil {
 			quality = qualityRate.jpegQuality(size.X*size.Y, quality)
 		}
-		if encoded := desktopNativeJPEG(raw, size, uint32(quality)); encoded != nil {
-			if qualityRate != nil {
-				qualityRate.observeJPEG(size.X*size.Y, quality, len(encoded))
-			}
-			return encoded, nil
+		data = desktopNativeJPEG(raw, size, uint32(quality))
+	}
+	if data == nil {
+		// Go's codecs need RGBA. Keep the native BGRX reference image intact
+		// when it will be compared to the next frame.
+		if preserve {
+			raw = bytes.Clone(raw)
 		}
-	}
-	// Go's codecs need RGBA. Keep the native BGRX reference image intact
-	// when it will be compared to the next frame.
-	if preserve {
-		raw = bytes.Clone(raw)
-	}
-	img := &image.RGBA{Pix: raw, Stride: size.X * 4, Rect: image.Rectangle{Max: size}}
-	for i := 0; i < len(raw); i += 4 {
-		raw[i], raw[i+2], raw[i+3] = raw[i+2], raw[i], 255
-	}
-	var out bytes.Buffer
-	var err error
-	if options.codec == "png" {
-		encoder := png.Encoder{CompressionLevel: desktopPNGLevels[options.pngCompression]}
-		err = encoder.Encode(&out, img)
-	} else {
-		err = jpeg.Encode(&out, img, &jpeg.Options{Quality: quality})
-		if err == nil && qualityRate != nil {
-			qualityRate.observeJPEG(size.X*size.Y, quality, out.Len())
+		img := &image.RGBA{Pix: raw, Stride: size.X * 4, Rect: image.Rectangle{Max: size}}
+		for i := 0; i < len(raw); i += 4 {
+			raw[i], raw[i+2], raw[i+3] = raw[i+2], raw[i], 255
 		}
+		var out bytes.Buffer
+		if options.codec == "png" {
+			encoder := png.Encoder{CompressionLevel: desktopPNGLevels[options.pngCompression]}
+			err = encoder.Encode(&out, img)
+		} else {
+			err = jpeg.Encode(&out, img, &jpeg.Options{Quality: quality})
+		}
+		data = out.Bytes()
 	}
-	return out.Bytes(), err
+	if err == nil && qualityRate != nil && options.codec != "png" {
+		qualityRate.observeJPEG(size.X*size.Y, quality, len(data))
+	}
+	return data, err
 }
 
-// Round shared monitor edges identically to avoid visible seams.
-func desktopDestination(src, target image.Rectangle, size image.Point) image.Rectangle {
-	dst := src.Intersect(target).Sub(target.Min)
-	return image.Rect(dst.Min.X*size.X/target.Dx(), dst.Min.Y*size.Y/target.Dy(),
-		dst.Max.X*size.X/target.Dx(), dst.Max.Y*size.Y/target.Dy())
+type desktopCaptureGeometry struct {
+	target  image.Rectangle
+	size    image.Point
+	parts   []desktopOutputPart
+	covered bool
 }
 
-func drawGDIDesktop(mem, screen uintptr, target image.Rectangle, size image.Point, monitors []desktopDisplay) error {
-	if size != target.Size() {
-		desktopStretchMode.Call(mem, 4 /* HALFTONE */)
-		desktopBrushOrigin.Call(mem, 0, 0, 0)
-	}
+// Round shared monitor edges identically for both capture methods.
+func desktopOutputGeometry(monitors []desktopDisplay, target image.Rectangle, size image.Point) desktopCaptureGeometry {
+	geometry := desktopCaptureGeometry{target: target, size: size}
 	for _, m := range monitors {
 		src := monitorRectangle(m).Intersect(target)
-		if src.Empty() {
-			continue
-		}
-		dst := desktopDestination(src, target, size)
-		if dst.Empty() {
-			continue
-		}
-		const captureCopy = 0x40cc0020 // SRCCOPY | CAPTUREBLT (layered windows)
-		var ok uintptr
-		if src.Size() == dst.Size() {
-			ok, _, _ = desktopBitBlt.Call(mem, uintptr(dst.Min.X), uintptr(dst.Min.Y), uintptr(dst.Dx()), uintptr(dst.Dy()), screen, uintptr(src.Min.X), uintptr(src.Min.Y), captureCopy)
-		} else {
-			ok, _, _ = desktopBlit.Call(mem, uintptr(dst.Min.X), uintptr(dst.Min.Y), uintptr(dst.Dx()), uintptr(dst.Dy()), screen, uintptr(src.Min.X), uintptr(src.Min.Y), uintptr(src.Dx()), uintptr(src.Dy()), captureCopy)
-		}
-		if ok == 0 {
-			return errors.New("could not capture the Windows desktop")
+		geometry.covered = geometry.covered || src == target
+		offset := src.Sub(target.Min)
+		dst := image.Rect(offset.Min.X*size.X/target.Dx(), offset.Min.Y*size.Y/target.Dy(),
+			offset.Max.X*size.X/target.Dx(), offset.Max.Y*size.Y/target.Dy())
+		if !dst.Empty() {
+			geometry.parts = append(geometry.parts, desktopOutputPart{display: m, source: src, destination: dst})
 		}
 	}
-	return nil
+	return geometry
+}
+
+func drawGDIDesktop(mem, screen uintptr, src, dst image.Rectangle) bool {
+	const captureCopy = 0x40cc0020 // SRCCOPY | CAPTUREBLT (layered windows)
+	if src.Size() == dst.Size() {
+		ok, _, _ := desktopBitBlt.Call(mem, uintptr(dst.Min.X), uintptr(dst.Min.Y), uintptr(dst.Dx()), uintptr(dst.Dy()), screen, uintptr(src.Min.X), uintptr(src.Min.Y), captureCopy)
+		return ok != 0
+	}
+	ok, _, _ := desktopBlit.Call(mem, uintptr(dst.Min.X), uintptr(dst.Min.Y), uintptr(dst.Dx()), uintptr(dst.Dy()), screen, uintptr(src.Min.X), uintptr(src.Min.Y), uintptr(src.Dx()), uintptr(src.Dy()), captureCopy)
+	return ok != 0
 }
 
 type desktopCursorInfo struct {
@@ -538,21 +542,11 @@ func sampleDesktopCursor(frame *desktopFrame, separate bool, target image.Rectan
 		return desktopCursorInfo{}
 	}
 	if separate {
-		x := float64(p.X-target.Min.X) / float64(max(1, target.Dx()-1))
-		y := float64(p.Y-target.Min.Y) / float64(max(1, target.Dy()-1))
+		x, y := desktopNormalizedPoint(p, target)
 		frame.cursorPosition = strconv.FormatFloat(x, 'f', 8, 64) + "," + strconv.FormatFloat(y, 'f', 8, 64)
 	}
-	if cursorAreas != nil {
-		draw := false
-		for _, a := range cursorAreas {
-			if p.In(a) {
-				draw = true
-				break
-			}
-		}
-		if !draw {
-			return desktopCursorInfo{}
-		} // Driver embeds the cursor.
+	if cursorAreas != nil && !slices.ContainsFunc(cursorAreas, p.In) {
+		return desktopCursorInfo{} // Driver embeds the cursor.
 	}
 	if separate {
 		arrow, _, _ := desktopLoadCursor.Call(0, 32512 /* IDC_ARROW */)
@@ -565,6 +559,9 @@ func sampleDesktopCursor(frame *desktopFrame, separate bool, target image.Rectan
 }
 
 func desktopCursorBounds(target image.Rectangle, size image.Point, cursor desktopCursorInfo) (image.Rectangle, bool) {
+	if cursor.handle == 0 {
+		return image.Rectangle{}, true
+	}
 	var icon struct {
 		isIcon, hotX, hotY uint32
 		mask, color        uintptr

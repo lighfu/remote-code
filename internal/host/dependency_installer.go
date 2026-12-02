@@ -1,6 +1,7 @@
 package host
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -8,34 +9,49 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
 
-var dependencyNames = []struct{ target, name string }{
-	{"claude", "Claude Code"}, {"codex", "Codex"}, {"antigravity", "Antigravity CLI"}, {"cloudflared", "cloudflared"},
+type dependencyDefinition struct {
+	target, name, consoleName string
+	action                    ConsoleAction
+}
+
+var dependencyNames = [...]dependencyDefinition{
+	{"claude", "Claude Code", "Claude Code", ConsoleInstallClaude},
+	{"codex", "Codex", "Codex", ConsoleInstallCodex},
+	{"antigravity", "Antigravity CLI", "Antigravity", ConsoleInstallAntigravity},
+	{"cloudflared", "cloudflared", "Cloudflare Tunnel", ConsoleInstallCloudflared},
+}
+
+func dependencyIndex(target string) int {
+	return slices.IndexFunc(dependencyNames[:], func(item dependencyDefinition) bool { return item.target == target })
 }
 
 func consoleInstallTarget(action ConsoleAction) string {
-	switch action {
-	case ConsoleInstallClaude:
-		return "claude"
-	case ConsoleInstallCodex:
-		return "codex"
-	case ConsoleInstallAntigravity:
-		return "antigravity"
-	case ConsoleInstallCloudflared:
-		return "cloudflared"
+	for _, dependency := range dependencyNames {
+		if dependency.action == action {
+			return dependency.target
+		}
 	}
 	return ""
+}
+
+func dependencyStatus(installed bool) string {
+	if installed {
+		return "Installed"
+	}
+	return "Not installed"
 }
 
 type dependencyInstaller struct {
 	mu      sync.Mutex
 	running bool
-	states  map[string]ConsoleDependency
+	states  [len(dependencyNames)]ConsoleDependency
 }
 
 func dependencyExecutable(target string) (string, error) {
@@ -49,73 +65,47 @@ func dependencyExecutable(target string) (string, error) {
 	return FindProviderExecutable(target)
 }
 
-func (i *dependencyInstaller) snapshot(resolve func(string) (string, error)) []ConsoleDependency {
-	states, _ := i.snapshotState(resolve)
-	return states
-}
-
 func (i *dependencyInstaller) snapshotState(resolve func(string) (string, error)) ([]ConsoleDependency, bool) {
 	i.mu.Lock()
 	running := i.running
-	states := make(map[string]ConsoleDependency, len(i.states))
-	for key, state := range i.states {
-		states[key] = state
-	}
+	states := i.states
 	i.mu.Unlock()
-	out := make([]ConsoleDependency, 0, len(dependencyNames))
-	for _, item := range dependencyNames {
-		state := states[item.target]
+	for index, item := range dependencyNames {
+		state := &states[index]
 		state.Target, state.Name = item.target, item.name
 		state.Path, _ = resolve(item.target)
 		state.Installed = state.Path != ""
 		if state.Status == "" {
-			state.Status = "Not installed"
-			if state.Installed {
-				state.Status = "Installed"
-				if item.target != "cloudflared" {
-					state.Detail = fmt.Sprintf("To sign in, open PowerShell and run: & '%s'", strings.ReplaceAll(state.Path, "'", "''"))
-				}
+			state.Status = dependencyStatus(state.Installed)
+			if state.Installed && item.target != "cloudflared" {
+				state.Detail = fmt.Sprintf("To sign in, open PowerShell and run: & '%s'", strings.ReplaceAll(state.Path, "'", "''"))
 			}
 		}
-		out = append(out, state)
 	}
-	return out, running
+	return states[:], running
 }
 
-// Serialize installs independently of the UI so repeated clicks cannot start two installers.
-func (i *dependencyInstaller) install(ctx context.Context, target string, run func(context.Context, string, func(string)) error, resolve func(string) (string, error)) error {
+// Reserve the installer before either UI starts its work.
+func (i *dependencyInstaller) begin(ctx context.Context, target string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := i.begin(target); err != nil {
-		return err
-	}
-	return i.run(ctx, target, run, resolve)
-}
-
-func (i *dependencyInstaller) begin(target string) error {
-	valid := false
-	for _, item := range dependencyNames {
-		valid = valid || target == item.target
-	}
-	if !valid {
+	index := dependencyIndex(target)
+	if index < 0 {
 		return &HTTPError{400, "Unknown dependency"}
 	}
 	i.mu.Lock()
+	defer i.mu.Unlock()
 	if i.running {
-		i.mu.Unlock()
 		return &HTTPError{409, "Another dependency installation is already running"}
 	}
 	i.running = true
-	if i.states == nil {
-		i.states = map[string]ConsoleDependency{}
-	}
-	i.states[target] = ConsoleDependency{Status: "Installing...", Detail: "Checking installed CLI and Windows installation method..."}
-	i.mu.Unlock()
+	i.states[index] = ConsoleDependency{Status: "Installing...", Detail: "Checking installed CLI and Windows installation method..."}
 	return nil
 }
 
 func (i *dependencyInstaller) run(ctx context.Context, target string, run func(context.Context, string, func(string)) error, resolve func(string) (string, error)) error {
+	index := dependencyIndex(target)
 	progress := func(line string) {
 		line = strings.TrimSpace(line)
 		if line == "" {
@@ -127,44 +117,41 @@ func (i *dependencyInstaller) run(ctx context.Context, target string, run func(c
 			}
 			return r
 		}, line)
-		if len([]rune(line)) > 500 {
-			line = string([]rune(line)[:500]) + "…"
-		}
+		line = providerTruncate(line, 500)
 		i.mu.Lock()
-		state := i.states[target]
-		state.Detail = line
-		i.states[target] = state
+		i.states[index].Detail = line
 		i.mu.Unlock()
 		consoleLogf("[Install %s] %s", target, line)
 	}
-	err := run(ctx, target, progress)
+	err := cmp.Or(run(ctx, target, progress), ctx.Err())
+	var path string
 	if err == nil {
-		if ctx.Err() != nil {
-			err = ctx.Err()
-		} else if path, findErr := resolve(target); findErr != nil || path == "" {
+		if path, err = resolve(target); err != nil || path == "" {
 			err = errors.New("Installer completed but the native executable could not be found; check the install log and configured executable override")
 		}
 	}
-	i.mu.Lock()
-	i.running = false
-	state := i.states[target]
 	if err != nil {
-		state.Status = "Failed"
-		state.Detail = err.Error() + ": " + state.Detail
-	} else {
-		state.Status = "Installed"
-		path, _ := resolve(target)
-		state.Detail = fmt.Sprintf("Ready. To sign in, open PowerShell and run: & '%s'", strings.ReplaceAll(path, "'", "''"))
-		if target == "cloudflared" {
-			state.Detail = "Ready. Starting the configured Quick Tunnel if requested."
-		}
-	}
-	i.states[target] = state
-	i.mu.Unlock()
-	if err != nil {
+		i.finish(index, "Failed", err.Error(), true)
 		consoleLogf("[Install %s] Failed: %v", target, err)
+		return err
 	}
-	return err
+	detail := "Ready. Starting the configured Quick Tunnel if requested."
+	if target != "cloudflared" {
+		detail = fmt.Sprintf("Ready. To sign in, open PowerShell and run: & '%s'", strings.ReplaceAll(path, "'", "''"))
+	}
+	i.finish(index, "Installed", detail, false)
+	return nil
+}
+
+func (i *dependencyInstaller) finish(index int, status, detail string, includeProgress bool) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	state := &i.states[index]
+	if includeProgress {
+		detail += ": " + state.Detail
+	}
+	state.Status, state.Detail = status, detail
+	i.running = false
 }
 
 func dependencyScriptPath() (string, error) {
@@ -243,10 +230,6 @@ func runDependencyInstaller(ctx context.Context, target string, progress func(st
 	return nil
 }
 
-func (c *consoleRuntime) installDependency(ctx context.Context, target string) error {
-	return c.app.installDependency(ctx, target)
-}
-
 func (a *App) dependencyResolver() func(string) (string, error) {
 	if a.dependencyResolve != nil {
 		return a.dependencyResolve
@@ -255,29 +238,36 @@ func (a *App) dependencyResolver() func(string) (string, error) {
 }
 
 func (a *App) dependencySnapshot() []ConsoleDependency {
-	return a.dependencies.snapshot(a.dependencyResolver())
+	states, _ := a.dependencies.snapshotState(a.dependencyResolver())
+	return states
 }
 
 func (a *App) dependencyState() M {
 	states, running := a.dependencies.snapshotState(a.dependencyResolver())
-	items := []M{}
-	for _, state := range states {
-		items = append(items, M{"target": state.Target, "name": state.Name, "path": state.Path, "status": state.Status, "detail": state.Detail, "installed": state.Installed})
-	}
-	return M{"supported": runtime.GOOS == "windows", "installing": running, "dependencies": items}
+	return M{"supported": runtime.GOOS == "windows", "installing": running, "dependencies": states}
 }
 
-func (a *App) installDependency(ctx context.Context, target string) error {
+func (a *App) installDependency(ctx context.Context, target string, background bool) error {
 	if runtime.GOOS != "windows" {
 		return &HTTPError{501, "Dependency installation is supported on Windows"}
 	}
-	if err := ctx.Err(); err != nil {
+	if err := a.dependencies.begin(ctx, target); err != nil {
 		return err
 	}
-	if err := a.dependencies.begin(target); err != nil {
-		return err
+	if !background {
+		return a.runDependencyInstall(ctx, target)
 	}
-	return a.runDependencyInstall(ctx, target)
+	if !a.startTask(func() {
+		ctx, cancel := context.WithTimeout(a.taskCtx, 20*time.Minute)
+		defer cancel()
+		_ = a.runDependencyInstall(ctx, target)
+	}) {
+		// No task was started; release the synchronous reservation before returning.
+		failure := &HTTPError{503, "The server is shutting down"}
+		a.dependencies.finish(dependencyIndex(target), "Failed", failure.Message, false)
+		return failure
+	}
+	return nil
 }
 
 func (a *App) runDependencyInstall(ctx context.Context, target string) error {
@@ -286,36 +276,11 @@ func (a *App) runDependencyInstall(ctx context.Context, target string) error {
 		run = runDependencyInstaller
 	}
 	err := a.dependencies.run(ctx, target, run, a.dependencyResolver())
-	consoleCurrent.RLock()
-	console := consoleCurrent.value
-	consoleCurrent.RUnlock()
-	if console != nil && console.app == a {
+	if console := loadConsoleRuntime(); console != nil && console.app == a {
 		console.refresh()
 	}
 	if err == nil && target == "cloudflared" {
 		a.retryConfiguredTunnel()
 	}
 	return err
-}
-
-func (a *App) startDependencyInstall(target string) error {
-	if runtime.GOOS != "windows" {
-		return &HTTPError{501, "Dependency installation is supported on Windows"}
-	}
-	if err := a.dependencies.begin(target); err != nil {
-		return err
-	}
-	if !a.startTask(func() {
-		ctx, cancel := context.WithTimeout(a.taskCtx, 20*time.Minute)
-		defer cancel()
-		_ = a.runDependencyInstall(ctx, target)
-	}) {
-		// No task was started; release the synchronous reservation before returning.
-		a.dependencies.mu.Lock()
-		a.dependencies.running = false
-		a.dependencies.states[target] = ConsoleDependency{Status: "Failed", Detail: "The server is shutting down"}
-		a.dependencies.mu.Unlock()
-		return &HTTPError{503, "The server is shutting down"}
-	}
-	return nil
 }

@@ -33,15 +33,13 @@ internal data class DesktopDebugStats(
     val captureMs: Long?, val decodeMs: Long, val fps: Float?,
 )
 
-private enum class Series(val color: Color) {
-    Fps(Color(0xff7de4cd)), Bitrate(Color(0xffb4c7ff)), Capture(Color(0xffffc674)), Decode(Color(0xff88d1ff));
+private enum class Series(val color: Color, private val measure: (DesktopOverlaySample) -> Float?) {
+    Fps(Color(0xff7de4cd), DesktopOverlaySample::fps),
+    Bitrate(Color(0xffb4c7ff), DesktopOverlaySample::mbps),
+    Capture(Color(0xffffc674), { it.captureMs?.toFloat() }),
+    Decode(Color(0xff88d1ff), { it.decodeMs?.toFloat() });
 
-    fun value(sample: DesktopOverlaySample): Float? = when (this) {
-        Fps -> sample.fps
-        Bitrate -> sample.mbps
-        Capture -> sample.captureMs?.toFloat()
-        Decode -> sample.decodeMs?.toFloat()
-    }?.takeIf { it.isFinite() && it >= 0f }
+    fun value(sample: DesktopOverlaySample): Float? = measure(sample)?.takeIf { it.isFinite() && it >= 0f }
 }
 
 @Composable

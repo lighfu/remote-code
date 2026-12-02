@@ -25,20 +25,55 @@ func (f providerRemoteTestTransport) RoundTrip(r *http.Request) (*http.Response,
 	return f(r)
 }
 
+func TestProviderRemoteRejectsFirstHTTPFailureWithoutRetry(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	var attempts atomic.Int32
+	client := &http.Client{Transport: providerRemoteTestTransport(func(r *http.Request) (*http.Response, error) {
+		attempts.Add(1)
+		if r.Method != http.MethodGet || r.Header.Get("Last-Event-ID") != "" {
+			t.Errorf("Initial stream used a reconnect request: %s %v", r.Method, r.Header)
+		}
+		return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: http.NoBody}, nil
+	})}
+	exited := make(chan string, 1)
+	const want = "Remote Control stream returned HTTP 503"
+	w, err := startRemoteProviderWire(ctx, client, "http://remote.test/events", "cse-example", testClaudeRemoteToken, func(m M) { exited <- S(m, "_exit") })
+	if w != nil || err == nil || err.Error() != want {
+		t.Fatalf("First stream failure returned %v, %v", w, err)
+	}
+	select {
+	case reason := <-exited:
+		if reason != want || attempts.Load() != 1 {
+			t.Fatalf("Failed startup exited after %d requests: %q", attempts.Load(), reason)
+		}
+	case <-ctx.Done():
+		t.Fatal("Initial stream failure did not close the receiver")
+	}
+}
+
 func TestProviderRemoteReconnectBudgetResetsAfterStableStreams(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		// More stable streams than the old lifetime limit, then a sustained outage.
 		const stableConnections = 13
+		const httpFailure = stableConnections + 1
 		attempts := 0
 		client := &http.Client{Transport: providerRemoteTestTransport(func(r *http.Request) (*http.Response, error) {
 			attempts++
 			connection := attempts
 			cursor := ""
 			if connection > 1 {
-				cursor = strconv.Itoa(connection - 1)
+				lastEvent := connection - 1
+				if lastEvent == httpFailure {
+					lastEvent--
+				}
+				cursor = strconv.Itoa(lastEvent)
 			}
 			if got := r.Header.Get("Last-Event-ID"); r.Method != http.MethodGet || got != cursor {
 				t.Errorf("Reconnect %d: method %s, cursor %q, want GET with cursor %q", connection, r.Method, got, cursor)
+			}
+			if connection == httpFailure {
+				return &http.Response{StatusCode: http.StatusBadGateway, Body: http.NoBody}, nil
 			}
 			reader, writer := io.Pipe()
 			go func() {
@@ -283,7 +318,7 @@ func TestProviderRemoteDoesNotReplayHistory(t *testing.T) {
 			write(4, pending)
 			select {
 			case id := <-initialize:
-				write(5, M{"type": "control_response", "response": M{"subtype": "success", "request_id": id, "pending_permission_requests": []M{pending, cancelled}}})
+				write(5, M{"type": "control_response", "response": M{"subtype": "success", "request_id": id, "response": M{"pending_permission_requests": []M{pending, cancelled}}}})
 				write(6, pending)
 				write(7, M{"type": "control_cancel_request", "request_id": "cancelled"})
 				write(8, assistant("live", "Live text"))

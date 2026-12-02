@@ -6,6 +6,20 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class DesktopFrameReaderTest {
+    @Test fun desktopTilesUseRowOrderAndExclusiveRectangleBounds() {
+        val tiles = mutableListOf<List<Int>>()
+        forEachDesktopTile(3, 511, 511, 514, 2) { index, x, y ->
+            tiles += listOf(index, x, y)
+        }
+        assertEquals(listOf(
+            listOf(0, 0, 0), listOf(1, 512, 0), listOf(2, 1024, 0),
+            listOf(3, 0, 512), listOf(4, 512, 512), listOf(5, 1024, 512),
+        ), tiles)
+        val first = mutableListOf<Int>()
+        forEachDesktopTile(3, 0, 0, 512, 512) { index, _, _ -> first += index }
+        assertEquals(listOf(0), first)
+    }
+
     private fun part(body: String, tag: String, cursor: String = "hidden", position: String? = null,
                      layout: String = "one", length: Int = body.length, frameAt: Long = 1000, extra: String = ""): String =
         "--rc-frame\r\nContent-Type: " + (if (body.isEmpty()) "application/octet-stream" else "image/jpeg") +
@@ -117,7 +131,7 @@ class DesktopFrameReaderTest {
         assertEquals(listOf("full", "latest", "other"), frames.map { it.bytes.decodeToString() })
         assertEquals(listOf(null, "\"1\"", "\"3\""), frames.map { it.baseETag })
         assertEquals(listOf(4L, 14L, 19L), frames.map { it.receivedPayloadBytes })
-        assertEquals(5L, frames.last().receivedAtMs)
+        assertEquals(5L, frames.last().headers.validatedAtMs)
     }
 
     @Test fun readerCanDrainAFullBurstWhileDecoderIsOccupiedWithoutOverwritingAClaimedPacket() {
@@ -160,7 +174,7 @@ class DesktopFrameReaderTest {
         assertEquals(DesktopCursor(DesktopPoint(.5, .5), embedded = true, revision = 9), changed.headers.cursor)
         val idle = wire.next { 4 }
         assertSame(changed.bytes, idle.bytes)
-        assertEquals(4L, idle.receivedAtMs)
+        assertEquals(4L, idle.headers.validatedAtMs)
         assertEquals(DesktopCursor(revision = 9), idle.headers.cursor)
     }
 
@@ -203,7 +217,9 @@ class DesktopFrameReaderTest {
 
     @Test fun rejectsUnboundedPayloadsAndMalformedCoordinates() {
         assertThrows(IOException::class.java) { reader(part("x", "1", length = Int.MAX_VALUE)).next { 0 } }
-        assertThrows(IOException::class.java) { reader(part("x", "1", "NaN,1")).next { 0 } }
+        for (cursor in listOf("NaN,1", "0.5", ",0.5", "0.5,", "0.5,0.5,0.5")) {
+            assertThrows(IOException::class.java) { reader(part("x", "1", cursor)).next { 0 } }
+        }
     }
 
     @Test fun nativeFrameBoundsUseTheAreaOfTheVirtualDesktop() {

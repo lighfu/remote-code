@@ -6,25 +6,28 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AgentSectionsTest {
+    private fun isActive(status: String?, streaming: Boolean = false) =
+        Entry(id = "agent", kind = "tool", tool = "Agent", status = status, streaming = streaming).isActiveAgent
+
     @Test fun runningAndWaitingStatesStayActive() {
         listOf("running", "waiting", "pending", "queued", "initializing", "awaiting_input", "IN-PROGRESS").forEach {
-            assertTrue(it, isActiveAgent(it))
+            assertTrue(it, isActive(it))
         }
-        assertTrue(isActiveAgent(null, streaming = true))
+        assertTrue(isActive(null, streaming = true))
     }
 
     @Test fun terminalStatusWinsOverStaleStreamingAndUnknownLegacyStatesStayFinished() {
         listOf("done", "completed", "error", "failed", "stopped", "declined", "cancelled", "interrupted").forEach {
-            assertFalse(it, isActiveAgent(it, streaming = true))
+            assertFalse(it, isActive(it, streaming = true))
         }
-        assertFalse(isActiveAgent(null))
-        assertFalse(isActiveAgent("unknown"))
+        assertFalse(isActive(null))
+        assertFalse(isActive("unknown"))
     }
 
     @Test fun groupingKeepsTheExistingNewestFirstOrderWithinEachSection() {
         fun agent(id: String, status: String) = Entry(id = id, kind = "tool", tool = "Agent", status = status)
-        val groups = agentSections(listOf(agent("done-old", "done"), agent("active-old", "running"), agent("done-new", "failed"), agent("active-new", "waiting")))
-        assertEquals(listOf("active-new", "active-old"), groups.active.map { it.id })
-        assertEquals(listOf("done-new", "done-old"), groups.completed.map { it.id })
+        val (active, completed) = agentSections(listOf(agent("done-old", "done"), agent("active-old", "running"), agent("done-new", "failed"), agent("active-new", "waiting")))
+        assertEquals(listOf("active-new", "active-old"), active.map { it.id })
+        assertEquals(listOf("done-new", "done-old"), completed.map { it.id })
     }
 }

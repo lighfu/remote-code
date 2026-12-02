@@ -43,39 +43,20 @@ func (w *claudeBridgeWatch) read(path string, info os.FileInfo) error {
 		return err
 	}
 	defer file.Close()
-	if w.file == nil || !os.SameFile(w.file, info) || info.Size() < w.offset {
+	if logFileChanged(w.file, info, w.offset, false) {
 		*w = claudeBridgeWatch{}
 	}
 	w.file = info
-	if _, err := file.Seek(w.offset, io.SeekStart); err != nil {
-		return err
-	}
-	reader := bufio.NewReader(io.LimitReader(file, info.Size()-w.offset))
-	var length int64
-	for {
-		line, err := reader.ReadSlice('\n')
-		length += int64(len(line))
-		if err == bufio.ErrBufferFull {
-			continue
-		}
-		if err == io.EOF {
-			return nil // Leave an incomplete row for the next pass.
-		}
-		if err != nil {
-			return err
-		}
-		if length == int64(len(line)) {
-			if id, ok := parseClaudeBridgeRow(line); ok {
-				if id != "" {
-					w.id, w.detached = id, time.Time{}
-				} else if w.id != "" {
-					w.detached = info.ModTime()
-				}
+	reader := bufio.NewReader(io.NewSectionReader(file, w.offset, info.Size()-w.offset))
+	return readCompleteLogLines(reader, &w.offset, 0, func(line []byte) {
+		if id, ok := parseClaudeBridgeRow(line); ok {
+			if id != "" {
+				w.id, w.detached = id, time.Time{}
+			} else if w.id != "" {
+				w.detached = info.ModTime()
 			}
 		}
-		w.offset += length
-		length = 0
-	}
+	})
 }
 
 func (w *claudeBridgeWatch) successor(path string, now time.Time) string {

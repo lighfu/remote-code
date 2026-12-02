@@ -18,7 +18,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Sort
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ExpandLess
@@ -31,19 +30,15 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -63,10 +58,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.lifecycle.repeatOnLifecycle
 import dev.remotecode.R
 import dev.remotecode.RemoteCodeApp
 import dev.remotecode.data.ConnState
@@ -76,10 +69,13 @@ import dev.remotecode.data.UsageInfo
 import dev.remotecode.data.UsageWindow
 import dev.remotecode.data.connectionIdentity
 import dev.remotecode.i18n.localizedUsageLabel
+import dev.remotecode.ui.common.BackScaffold
 import dev.remotecode.ui.common.BrandIcon
+import dev.remotecode.ui.common.pollWhileStarted
+import dev.remotecode.ui.common.rememberNow
+import dev.remotecode.ui.common.rememberUiSubmission
 import dev.remotecode.ui.theme.LocalExtraColors
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -100,30 +96,26 @@ internal fun UsageAutoRefresh(enabled: Boolean = true, live: Boolean = false) {
         val target = repo.api.server?.takeIf { it.token == token && it.connectionIdentity() == identity }
             ?: return@LaunchedEffect
         val interval = if (live) DashboardUsageRefreshIntervalMs else UsageRefreshIntervalMs
-        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            while (isActive) {
-                repo.refreshUsage(expectedServer = target, live = live)
-                delay(interval)
-            }
-        }
+        lifecycle.pollWhileStarted(interval) { repo.refreshUsage(expectedServer = target, live = live) }
     }
 }
 
-private data class QuotaRow(val key: String, val provider: String, val window: UsageWindow) {
+private data class QuotaRow(val key: String, val window: UsageWindow) {
     val remaining: Int get() = 100 - window.usedPercent.coerceIn(0, 100)
-    val resetsAt: Long? get() = window.resetsAt?.takeIf { it > 0 }
+    val resetsAt: Long? get() = window.resetTimestamp
     val resetTime: Long get() = resetsAt ?: Long.MAX_VALUE
 }
 
-private fun quotaRows(usage: UsageInfo?): List<QuotaRow> = Providers.all.flatMap { provider ->
+private fun quotaGroups(usage: UsageInfo?, order: UsageOrder) = Providers.all.mapNotNull { provider ->
+    val windows = usage?.of(provider)?.windows?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
     val occurrences = mutableMapOf<String, Int>()
-    usage?.of(provider)?.windows.orEmpty().map { window ->
+    provider to windows.map { window ->
         val descriptor = listOf(provider, window.labelKey ?: window.label, window.labelCount?.toString(), window.scopeKey ?: window.scope)
             .joinToString("|") { value -> value?.let { "${it.length}:$it" } ?: "-" }
         val occurrence = occurrences.getOrDefault(descriptor, 0)
         occurrences[descriptor] = occurrence + 1
-        QuotaRow("$descriptor|$occurrence", provider, window)
-    }
+        QuotaRow("$descriptor|$occurrence", window)
+    }.sortedWith(order.comparator)
 }
 
 private enum class UsageOrder(val label: Int, val comparator: Comparator<QuotaRow>) {
@@ -137,27 +129,14 @@ fun UsageDashboardScreen(onBack: () -> Unit) {
     val usage by repo.usage.collectAsStateWithLifecycle()
     val connection by repo.connection.collectAsStateWithLifecycle()
     val connected = connection == ConnState.Connected
-    val scope = rememberCoroutineScope()
+    val refreshUsage = rememberUiSubmission()
     var order by rememberSaveable { mutableStateOf(UsageOrder.Remaining) }
     var showSort by remember { mutableStateOf(false) }
     var showAccountDetails by rememberSaveable { mutableStateOf(false) }
-    var refreshing by remember { mutableStateOf(false) }
     UsageAutoRefresh(live = true)
 
-    val quotas = remember(usage, order) { quotaRows(usage).sortedWith(order.comparator) }
-    val quotaGroups = remember(quotas) { quotas.groupBy(QuotaRow::provider) }
-    val providers = Providers.all.filter { it in quotaGroups }
-    val lifecycle = LocalLifecycleOwner.current.lifecycle
-    val hasResetTimes = quotas.any { it.resetsAt != null }
-    var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(lifecycle, hasResetTimes) {
-        if (hasResetTimes) lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            while (isActive) {
-                now = System.currentTimeMillis()
-                delay(10_000L)
-            }
-        }
-    }
+    val quotas = remember(usage, order) { quotaGroups(usage, order) }
+    val now = rememberNow(10_000, LocalLifecycleOwner.current.lifecycle, enabled = quotas.any { (_, rows) -> rows.any { it.resetsAt != null } })
     val accounts = remember(usage) {
         Providers.all.associateWith { usage?.of(it) }.filterValues { summary ->
             summary == null || summary.windows.isEmpty() || !summary.error.isNullOrBlank() ||
@@ -166,54 +145,35 @@ fun UsageDashboardScreen(onBack: () -> Unit) {
     }
     val hasAccountToggle = quotas.isNotEmpty() && accounts.isNotEmpty()
 
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = { Text(stringResource(R.string.screen_usage_card_007)) },
-                navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, stringResource(R.string.chat_back))
-                    }
-                },
-                actions = {
-                    if (quotaGroups.values.any { it.size > 1 }) Box {
-                        IconButton(onClick = { showSort = true }) {
-                            Icon(Icons.AutoMirrored.Rounded.Sort, stringResource(R.string.usage_dashboard_sort))
-                        }
-                        DropdownMenu(expanded = showSort, onDismissRequest = { showSort = false }) {
-                            UsageOrder.entries.forEach { option ->
-                                DropdownMenuItem(
-                                    text = { Text(stringResource(option.label)) },
-                                    onClick = {
-                                        order = option
-                                        showSort = false
-                                    },
-                                    modifier = Modifier.semantics { selected = order == option },
-                                    trailingIcon = if (order == option) {
-                                        { Icon(Icons.Rounded.Check, contentDescription = null) }
-                                    } else null,
-                                )
-                            }
-                        }
-                    }
-                    IconButton(enabled = connected && !refreshing, onClick = {
-                        val target = repo.api.server?.takeIf { it.token == repo.settings.value?.server?.token }
-                            ?: return@IconButton
-                        refreshing = true
-                        scope.launch {
-                            try {
-                                repo.refreshUsage(force = true, expectedServer = target)
-                            } finally {
-                                refreshing = false
-                            }
-                        }
-                    }) {
-                        Icon(Icons.Rounded.Refresh, stringResource(R.string.screen_usage_card_008))
-                    }
-                },
-            )
-        },
-    ) { padding ->
+    BackScaffold(R.string.screen_usage_card_007, onBack, R.string.chat_back, actions = {
+        if (quotas.any { (_, rows) -> rows.size > 1 }) Box {
+            IconButton(onClick = { showSort = true }) {
+                Icon(Icons.AutoMirrored.Rounded.Sort, stringResource(R.string.usage_dashboard_sort))
+            }
+            DropdownMenu(expanded = showSort, onDismissRequest = { showSort = false }) {
+                UsageOrder.entries.forEach { option ->
+                    DropdownMenuItem(
+                        text = { Text(stringResource(option.label)) },
+                        onClick = {
+                            order = option
+                            showSort = false
+                        },
+                        modifier = Modifier.semantics { selected = order == option },
+                        trailingIcon = if (order == option) {
+                            { Icon(Icons.Rounded.Check, contentDescription = null) }
+                        } else null,
+                    )
+                }
+            }
+        }
+        IconButton(enabled = connected && !refreshUsage.running, onClick = {
+            val target = repo.api.server?.takeIf { it.token == repo.settings.value?.server?.token }
+                ?: return@IconButton
+            refreshUsage.launch { repo.refreshUsage(force = true, expectedServer = target) }
+        }) {
+            Icon(Icons.Rounded.Refresh, stringResource(R.string.screen_usage_card_008))
+        }
+    }) { padding ->
         BoxWithConstraints(Modifier.fillMaxSize().padding(padding)) {
             val typography = MaterialTheme.typography
             val fontScale = LocalDensity.current.fontScale
@@ -226,8 +186,8 @@ fun UsageDashboardScreen(onBack: () -> Unit) {
                 (typography.labelLarge.lineHeight.value.dp * fontScale + 24.dp).coerceAtLeast(48.dp)
             } else 0.dp
             val reservedHeight = topInset + bottomInset + noticeHeight + footerHeight +
-                groupHeight * providers.size + groupSpacing * (providers.size - 1).coerceAtLeast(0)
-            val rowMinHeight = ((maxHeight - reservedHeight) / quotas.size.coerceAtLeast(1)).coerceAtLeast(0.dp)
+                groupHeight * quotas.size + groupSpacing * (quotas.size - 1).coerceAtLeast(0)
+            val rowMinHeight = ((maxHeight - reservedHeight) / quotas.sumOf { it.second.size }.coerceAtLeast(1)).coerceAtLeast(0.dp)
             val largeMetricsHeight = (typography.headlineMedium.lineHeight.value + typography.bodyLarge.lineHeight.value).dp *
                 fontScale + 13.dp
             val largeMetrics = rowMinHeight >= largeMetricsHeight
@@ -244,8 +204,7 @@ fun UsageDashboardScreen(onBack: () -> Unit) {
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                providers.forEachIndexed { groupIndex, provider ->
-                    val rows = quotaGroups.getValue(provider)
+                quotas.forEachIndexed { groupIndex, (provider, rows) ->
                     item(key = "provider:$provider") {
                         QuotaProviderHeader(
                             provider,
@@ -325,7 +284,7 @@ private fun QuotaGauge(quota: QuotaRow, now: Long, minHeight: Dp, largeMetrics: 
             ?: stringResource(R.string.usage_dashboard_reset_unknown)
         resetsAt <= now -> stringResource(R.string.usage_dashboard_reset_pending)
         resetsAt - now < 60_000L -> stringResource(R.string.screen_usage_card_001)
-        else -> untilText(resetsAt, now, includeReset = false).orEmpty()
+        else -> untilText(resetsAt, now)
     }
     val colors = MaterialTheme.colorScheme
     val changeColor = if (change > 0) LocalExtraColors.current.success else color

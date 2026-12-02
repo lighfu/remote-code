@@ -1,5 +1,7 @@
 package dev.remotecode
 
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
@@ -10,6 +12,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.lifecycle.lifecycleScope
 import dev.remotecode.data.ServerConfig
 import dev.remotecode.data.composerCredential
+import dev.remotecode.data.pairedServer
 import dev.remotecode.data.pairedServerId
 import dev.remotecode.notify.ConnectionService
 import dev.remotecode.ui.AppNav
@@ -31,9 +34,7 @@ class MainActivity : ComponentActivity() {
 
     internal fun startPairingScan(): Boolean {
         pairingScanAt = SystemClock.elapsedRealtime()
-        val opened = openQrReader(this) != null
-        if (!opened) pairingScanAt = null
-        return opened
+        return openQrReader(this).also { if (!it) pairingScanAt = null }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -67,14 +68,9 @@ class MainActivity : ComponentActivity() {
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (!hasFocus || pairRequest.value != null) return
-        val clip = runCatching {
-            val cm = getSystemService(android.content.ClipboardManager::class.java)
-            cm?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this)?.toString()
-        }.getOrNull() ?: return
-        val link = findPairLink(clip) ?: return
-        if (link == offeredClip) return
-        offeredClip = link
-        val cfg = parsePairUri(Uri.parse(link)) ?: return
+        val cfg = clipboardPairing(this) { link ->
+            (link != offeredClip).also { if (it) offeredClip = link }
+        } ?: return
         val cur = (application as RemoteCodeApp).repository.settings.value?.server
         val same = cur != null && cur.token == cfg.token && (cur.url == cfg.url || cur.publicUrl == cfg.url)
         if (!same) pairRequest.value = cfg
@@ -101,21 +97,24 @@ class MainActivity : ComponentActivity() {
         fun findPairLink(text: String, includeComposerCredential: Boolean = false): String? =
             pairLinkPattern.find(text)?.value?.let { if (includeComposerCredential) it else it.substringBefore('#') }
 
+        internal fun clipboardPairing(
+            context: Context, includeComposerCredential: Boolean = false, acceptLink: (String) -> Boolean = { true },
+        ): ServerConfig? {
+            val text = runCatching {
+                val clipboard = context.getSystemService(ClipboardManager::class.java)?.primaryClip
+                clipboard?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(context)?.toString()
+            }.getOrNull() ?: return null
+            val link = findPairLink(text, includeComposerCredential)?.takeIf(acceptLink) ?: return null
+            return parsePairUri(Uri.parse(link), includeComposerCredential)
+        }
+
         fun parsePairUri(uri: Uri?, includeComposerCredential: Boolean = false): ServerConfig? {
             if (uri == null || uri.scheme != "remotecode" || uri.host != "pair") return null
-            val url = uri.getQueryParameter("url")?.trim().orEmpty()
-            val token = uri.getQueryParameter("token")?.trim().orEmpty()
-            if (url.isEmpty() || token.isEmpty()) return null
-            val composer = if (includeComposerCredential) uri.encodedFragment?.takeIf { it.startsWith("composerKey=") }
-                ?.let { composerCredential(url, it.removePrefix("composerKey=")) } else null
-            return ServerConfig(
-                url = url,
-                token = token,
-                name = uri.getQueryParameter("name").orEmpty(),
-                accessId = uri.getQueryParameter("cfid").orEmpty(),
-                accessSecret = uri.getQueryParameter("cfsecret").orEmpty(),
-                composerCredential = composer,
-            )
+            val param = uri::getQueryParameter
+            return pairedServer(param("url")?.trim(), param("token")?.trim(), param("name"), param("cfid"), param("cfsecret")) { url ->
+                if (includeComposerCredential) uri.encodedFragment?.takeIf { it.startsWith("composerKey=") }
+                    ?.let { composerCredential(url, it.removePrefix("composerKey=")) } else null
+            }
         }
     }
 }

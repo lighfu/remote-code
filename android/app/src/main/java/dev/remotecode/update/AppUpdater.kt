@@ -12,8 +12,11 @@ import android.provider.Settings
 import android.widget.Toast
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okio.HashingSource
+import okio.blackholeSink
+import okio.buffer
+import okio.source
 import java.io.File
-import java.security.MessageDigest
 
 object AppUpdater {
     private const val PREFS = "app_update"
@@ -26,16 +29,9 @@ object AppUpdater {
         val key = "${info.lastUpdateTime}"
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         prefs.getString("sha:$key", null)?.let { return@withContext it }
-        val digest = MessageDigest.getInstance("SHA-256")
-        File(context.applicationInfo.sourceDir).inputStream().use { input ->
-            val buf = ByteArray(64 * 1024)
-            while (true) {
-                val n = input.read(buf)
-                if (n < 0) break
-                digest.update(buf, 0, n)
-            }
-        }
-        val sha = digest.digest().joinToString("") { "%02x".format(it) }
+        val installed = HashingSource.sha256(File(context.applicationInfo.sourceDir).source())
+        installed.buffer().use { it.readAll(blackholeSink()) }
+        val sha = installed.hash.hex()
         prefs.edit().clear().putString("sha:$key", sha).apply()
         sha
     }

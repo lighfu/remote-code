@@ -1,6 +1,7 @@
 package host
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"math"
@@ -8,14 +9,56 @@ import (
 	"time"
 )
 
-func normalizeContext(v any) M {
-	c := clone(providerMap(v))
-	if len(c) == 0 {
-		return c
+type contextCategoryLabel struct{ id, name string }
+
+func contextCategory(label contextCategoryLabel, tokens any, kind string) M {
+	return M{"id": label.id, "name": label.name, "tokens": tokens, "kind": kind, "color": ""}
+}
+
+func conversationContext(tokens any) M {
+	return contextCategory(contextCategoryLabel{"messages", "Conversation"}, tokens, "estimated")
+}
+
+func appendWeightedContext(categories []M, labels []contextCategoryLabel, weights []int64, tokens float64) []M {
+	var total int64
+	for _, weight := range weights {
+		total += weight
 	}
-	if _, ok := c["model"].(string); !ok {
-		c["model"] = ""
+	if total == 0 {
+		return categories
 	}
+	var weightSoFar, tokensSoFar int64
+	for i, weight := range weights {
+		if weight == 0 {
+			continue
+		}
+		weightSoFar += weight
+		// Round cumulative shares so the rows add up to the measured usage.
+		next := int64(math.Round(tokens * float64(weightSoFar) / float64(total)))
+		categories = append(categories, contextCategory(labels[i], next-tokensSoFar, "estimated"))
+		tokensSoFar = next
+	}
+	return categories
+}
+
+func estimatedContext[T int64 | float64](model any, used, window float64, available T, categories []M) M {
+	if len(categories) == 0 {
+		categories = []M{conversationContext(T(used))}
+	}
+	percentage := 0.0
+	if window > 0 {
+		percentage = 100 * used / window
+		categories = append(categories, contextCategory(contextCategoryLabel{"free_space", "Available"}, available, "free"))
+	}
+	return M{"model": model, "totalTokens": T(used), "maxTokens": T(window), "percentage": percentage, "estimated": true, "categories": categories}
+}
+
+func estimatedContextDetails(detail M) M {
+	fillContextDetails(detail)
+	return detail
+}
+
+func fillContextDetails(c M) {
 	for _, key := range []string{"categories", "mcpServers", "memoryFiles", "skills", "agents"} {
 		if c[key] == nil {
 			c[key] = []M{}
@@ -24,25 +67,32 @@ func normalizeContext(v any) M {
 	if _, ok := c["messages"]; !ok {
 		c["messages"] = nil
 	}
-	if c["autoCompactThreshold"] == nil {
+	c["isAutoCompactEnabled"] = B(c, "isAutoCompactEnabled")
+}
+
+func normalizeContext(v any) M {
+	c := clone(providerMap(v))
+	if len(c) == 0 {
+		return c
+	}
+	c["model"] = S(c, "model")
+	fillContextDetails(c)
+	if _, ok := c["autoCompactThreshold"]; !ok {
 		c["autoCompactThreshold"] = nil
 	}
-	c["isAutoCompactEnabled"] = B(c, "isAutoCompactEnabled")
-	servers := map[string]M{}
+	type serverUsage struct{ tokens, tools float64 }
+	servers := map[string]serverUsage{}
 	for _, tool := range maps(c["mcpTools"]) {
 		name := S(tool, "serverName")
 		s := servers[name]
-		if s == nil {
-			s = M{"name": name, "tokens": 0, "tools": 0}
-			servers[name] = s
-		}
-		s["tokens"] = N(s, "tokens") + N(tool, "tokens")
-		s["tools"] = N(s, "tools") + 1
+		s.tokens += N(tool, "tokens")
+		s.tools++
+		servers[name] = s
 	}
 	if len(servers) > 0 {
-		rows := []M{}
-		for _, s := range servers {
-			rows = append(rows, s)
+		rows := make([]M, 0, len(servers))
+		for name, s := range servers {
+			rows = append(rows, M{"name": name, "tokens": s.tokens, "tools": s.tools})
 		}
 		sort.Slice(rows, func(i, j int) bool { return N(rows[i], "tokens") > N(rows[j], "tokens") })
 		c["mcpServers"] = rows
@@ -51,9 +101,7 @@ func normalizeContext(v any) M {
 		c["skills"] = maps(skills["skillFrontmatter"])
 	}
 	for _, agent := range maps(c["agents"]) {
-		if S(agent, "name") == "" {
-			agent["name"] = S(agent, "agentType")
-		}
+		agent["name"] = cmp.Or(S(agent, "name"), S(agent, "agentType"))
 	}
 	if mb, ok := c["messageBreakdown"].(map[string]any); ok {
 		tools := []M{}
@@ -65,7 +113,7 @@ func normalizeContext(v any) M {
 	return c
 }
 func (a *App) contextSnapshot(ctx context.Context, rec *Record, cached bool) (M, error) {
-	if S(rec.Info, "provider") == "claude" && usesClaudeAgentTranscript(rec.Info) {
+	if usesClaudeAgentTranscript(rec.Info) {
 		// Agent transcript analytics already keeps an incremental file cursor.
 		// Read it directly so a manual refresh includes requests just written by Claude.
 		detail, err := a.do(ctx, "contextDetail", rec, M{})
@@ -73,47 +121,65 @@ func (a *App) contextSnapshot(ctx context.Context, rec *Record, cached bool) (M,
 	}
 	return a.loadContextSnapshot(ctx, rec, cached, func(ctx context.Context) (any, error) {
 		switch S(rec.Info, "provider") {
-		case "codex":
-			return a.codexContextDetail(rec)
-		case "antigravity":
-			return agyContextDetail(rec, a.Config.Raw)
+		case "codex", "antigravity":
+			return providerEstimatedContext(rec, a.Config.Raw)
 		default:
 			return a.do(ctx, "contextDetail", rec, M{"cached": false})
 		}
 	})
 }
 
-func (a *App) codexContextDetail(rec *Record) (M, error) {
-	snapshot, _ := codexContextBreakdown(analyticsSessionID(rec.Info), a.Config.Raw)
-	used, window := snapshot.used, snapshot.window
-	// The socket can report a new measurement before it appears in the rollout.
-	if window <= 0 || time.Since(rec.contextReportedAt) < sessionUsageFlushWait {
-		current := providerMap(rec.Info["context"])
+func providerEstimatedContext(rec *Record, config M) (detail M, err error) {
+	provider := S(rec.Info, "provider")
+	if readErr := readAnalyticsTranscript(provider, analyticsPath(provider, analyticsSessionID(rec.Info)), config, func(s *analyticsState, _ int64) {
+		detail, err = s.estimateContext(rec, provider)
+	}); readErr != nil {
+		return (&analyticsState{}).estimateContext(rec, provider)
+	}
+	return detail, err
+}
+
+func (s *analyticsState) estimateContext(rec *Record, provider string) (M, error) {
+	current := providerMap(rec.Info["context"])
+	used, window := s.used, s.window
+	model := S(rec.Info, "model")
+	if provider == "antigravity" {
 		used, window = N(current, "used"), N(current, "max")
+		if used <= 0 {
+			used = s.used
+		}
+		if window <= 0 && s.used > 0 {
+			window = agyDefaultContextWindow
+		}
+		if agyModelUnset(model) {
+			model = s.agyContext.model
+		}
+	} else {
+		// The socket can report a new measurement before it appears in the rollout.
+		if window <= 0 || time.Since(rec.contextReportedAt) < sessionUsageFlushWait {
+			used, window = N(current, "used"), N(current, "max")
+		}
+		model = cmp.Or(model, s.model)
 	}
 	if window <= 0 {
 		return nil, errors.New("Context size is not known yet")
 	}
-	model := S(rec.Info, "model")
-	if model == "" {
-		model = snapshot.model
+	var categories []M
+	if provider == "antigravity" {
+		categories = s.agyContext.categories(int64(used), s.used)
+	} else if used > 0 {
+		categories = appendWeightedContext(nil, codexContextLabels[:], s.codexContext.weights[:], used)
 	}
-	categories := snapshot.categories(used)
-	if len(categories) == 0 {
-		categories = []M{{"id": "messages", "name": "Conversation", "tokens": int64(used), "kind": "estimated", "color": ""}}
-	}
-	categories = append(categories, M{"id": "free_space", "name": "Available", "tokens": int64(max(0, window-used)), "kind": "free", "color": ""})
-	return M{
-		"model": model, "totalTokens": int64(used), "maxTokens": int64(window),
-		"percentage": 100 * used / window, "estimated": true, "categories": categories,
-	}, nil
+	return estimatedContext(model, used, window, int64(max(0, window-used)), categories), nil
 }
 
 func (a *App) refreshLiveContext(ctx context.Context, rec *Record) {
 	if p, ok := a.Providers[S(rec.Info, "provider")].(*nativeProvider); ok && p.name == "claude" {
 		// Following a PC transcript marks it live even when no control channel is attached.
 		if session := p.session(S(rec.Info, "id")); session != nil {
-			_, _ = a.loadContextSnapshot(ctx, rec, false, session.claudeContextUsage)
+			_, _ = a.loadContextSnapshot(ctx, rec, false, func(ctx context.Context) (any, error) {
+				return session.Wire().claudeContextUsage(ctx)
+			})
 		}
 		return
 	}
@@ -135,12 +201,21 @@ type contextCacheValue struct {
 	detail     M
 }
 
-func (r *Record) noteContextMeasurement() {
+func providerContextSummary(used, window float64) M {
+	return M{"used": used, "max": window, "percent": math.Round(100 * used / window)}
+}
+
+func (r *Record) measureContext(used, window float64) bool {
+	current := providerMap(r.Info["context"])
+	if N(current, "used") == used && N(current, "max") == window {
+		return false
+	}
 	now := time.Now()
 	if !now.After(r.contextReportedAt) {
 		now = r.contextReportedAt.Add(time.Nanosecond)
 	}
 	r.contextReportedAt = now
+	return true
 }
 
 type contextFlight struct {
@@ -163,17 +238,16 @@ func (a *App) loadContextSnapshot(ctx context.Context, rec *Record, cached bool,
 	key := contextKey(rec.Info)
 	a.contextMu.Lock()
 	entry := a.contexts[key.id]
-	at := entry.at
 	flight := a.contextFlights[key]
 	if flight != nil && rec.contextReportedAt.After(flight.reportedAt) {
 		delete(a.contextFlights, key)
 		flight = nil
 	}
-	if entry.key == key && entry.detail != nil && !rec.contextReportedAt.After(entry.reportedAt) && (cached || time.Since(at) < 10*time.Second) {
+	if entry.key == key && entry.detail != nil && !rec.contextReportedAt.After(entry.reportedAt) && (cached || time.Since(entry.at) < 10*time.Second) {
 		a.contextMu.Unlock()
 		previous := snapshotMap(entry.detail)
-		previous["cachedAt"] = at.UnixMilli()
-		if cached && time.Since(at) > 30*time.Second && flight == nil {
+		previous["cachedAt"] = entry.at.UnixMilli()
+		if cached && time.Since(entry.at) > 30*time.Second && flight == nil {
 			a.startTask(func() { _, _ = a.loadContextSnapshot(a.taskCtx, rec, false, load) })
 		}
 		return previous, nil
@@ -223,27 +297,25 @@ func (a *App) applyContextSnapshot(entry contextCacheValue, flight *contextFligh
 	key, detail := entry.key, entry.detail
 	// A save or timeline update may hold the store lock. Other sessions can
 	// still read their cached context while we wait to commit this result.
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	rec := s.records[key.id]
-	if s.closed || rec == nil || contextKey(rec.Info) != key {
-		return false
-	}
-	a.contextMu.Lock()
-	defer a.contextMu.Unlock()
-	if a.contextFlights[key] != flight || rec.contextReportedAt.After(flight.reportedAt) {
-		// A live event superseded this read. Only its original callers can see it.
-		return true
-	}
-	if max := N(detail, "maxTokens"); max > 0 {
-		ctx := M{"used": N(detail, "totalTokens"), "max": max, "percent": math.Round(N(detail, "percentage"))}
-		previous := providerMap(rec.Info["context"])
-		if len(previous) != len(ctx) || N(previous, "used") != N(ctx, "used") || N(previous, "max") != max || N(previous, "percent") != N(ctx, "percent") {
-			rec.Info["context"] = ctx
-			s.dirty[key.id] = true
-			s.emitLocked(M{"type": "session", "session": rec.Info})
+	return editStoredRecord(s, key.id, false, func(rec *Record) bool {
+		if s.closed || contextKey(rec.Info) != key {
+			return false
 		}
-	}
-	a.contexts[key.id] = entry
-	return true
+		a.contextMu.Lock()
+		defer a.contextMu.Unlock()
+		if a.contextFlights[key] != flight || rec.contextReportedAt.After(flight.reportedAt) {
+			// A live event superseded this read. Only its original callers can see it.
+			return true
+		}
+		if max := N(detail, "maxTokens"); max > 0 {
+			ctx := M{"used": N(detail, "totalTokens"), "max": max, "percent": math.Round(N(detail, "percentage"))}
+			previous := providerMap(rec.Info["context"])
+			if len(previous) != len(ctx) || N(previous, "used") != N(ctx, "used") || N(previous, "max") != max || N(previous, "percent") != N(ctx, "percent") {
+				rec.Info["context"] = ctx
+				s.publishSessionLocked(key.id, rec.Info)
+			}
+		}
+		a.contexts[key.id] = entry
+		return true
+	})
 }

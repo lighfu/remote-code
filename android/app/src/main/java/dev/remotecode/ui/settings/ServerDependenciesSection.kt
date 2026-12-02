@@ -19,10 +19,8 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.SegmentedListItem
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -30,7 +28,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -48,11 +45,10 @@ import dev.remotecode.data.ServerDependency
 import dev.remotecode.data.connectionIdentity
 import dev.remotecode.i18n.appString
 import dev.remotecode.ui.common.BrandIcon
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
+import dev.remotecode.ui.common.SettingsSegment
+import dev.remotecode.ui.common.rememberUiSubmission
+import dev.remotecode.ui.common.runUiRequest
+import dev.remotecode.ui.common.pollWhileActive
 
 private fun dependencyError(error: Exception): String = when ((error as? ApiException)?.code) {
     404, 405 -> appString(R.string.server_dependencies_old_server)
@@ -67,69 +63,62 @@ internal fun ServerDependenciesSection(api: Api, server: ServerConfig?, connecte
     var snapshot by remember(identity) { mutableStateOf<ServerDependencies?>(null) }
     var error by remember(identity) { mutableStateOf<String?>(null) }
     var loading by remember(identity) { mutableStateOf(false) }
-    var submitting by remember(identity) { mutableStateOf(false) }
     var refresh by remember(identity) { mutableIntStateOf(0) }
     var mutationRevision by remember(identity) { mutableIntStateOf(0) }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    val scope = rememberCoroutineScope()
+    val installDependency = rememberUiSubmission(identity)
     val haptics = dev.remotecode.ui.common.rememberHaptics()
+
+    suspend fun refreshMetadata(target: ServerConfig, completed: Boolean): Boolean =
+        runUiRequest(onError = { false }) {
+            refreshAvailability(target, completed)
+            true
+        }
 
     LaunchedEffect(expanded, connected, identity, refresh, lifecycle) {
         if (!expanded || !connected || server == null) return@LaunchedEffect
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             var availabilityRefreshed: String? = null
-            while (currentCoroutineContext().isActive) {
+            pollWhileActive({ if (snapshot?.installing == true) 1_500 else 15_000 }) {
                 loading = true
                 val revision = mutationRevision
-                try {
-                    val next = api.dependencies(server)
-                    if (revision == mutationRevision) {
-                        val completed = next.completedInstallation(snapshot)
-                        snapshot = next
-                        error = null
-                        val availability = next.dependencies.joinToString { "${it.target}:${it.installed}:${it.status}:${it.path}" }
-                        if (!next.installing && availability != availabilityRefreshed) {
-                            try {
-                                refreshAvailability(server, completed)
-                                availabilityRefreshed = availability
-                            } catch (e: CancellationException) {
-                                throw e
-                            } catch (_: Exception) {
-                                // Retry metadata on the next status poll without losing install state.
-                            }
-                        }
-                    }
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
+                runUiRequest(onError = { e ->
                     // Keep the last status and install details through transient failures.
                     if (revision == mutationRevision) {
                         error = dependencyError(e)
                         if ((e as? ApiException)?.code in setOf(401, 403, 404, 405, 501)) return@repeatOnLifecycle
                     }
-                } finally {
-                    loading = false
+                }, onComplete = { loading = false }) poll@{
+                    val next = api.dependencies(server)
+                    if (revision != mutationRevision) return@poll
+                    val completed = next.completedInstallation(snapshot)
+                    snapshot = next
+                    error = null
+                    val availability = next.dependencies.joinToString { "${it.target}:${it.installed}:${it.status}:${it.path}" }
+                    if (!next.installing && availability != availabilityRefreshed) {
+                        // Retry failed metadata updates on the next poll.
+                        if (refreshMetadata(server, completed)) availabilityRefreshed = availability
+                    }
                 }
-                delay(if (snapshot?.installing == true) 1_500 else 15_000)
             }
         }
     }
 
-    SegmentedListItem(
-        onClick = { haptics.tick(); expanded = !expanded },
-        shapes = ListItemDefaults.segmentedShapes(1, 2),
-        colors = ListItemDefaults.segmentedColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
-        leadingContent = { Icon(Icons.Rounded.Download, null) },
-        supportingContent = { Text(stringResource(R.string.server_dependencies_description)) },
-        trailingContent = { Icon(if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore, null) },
-    ) { Text(stringResource(R.string.server_dependencies_title)) }
+    SettingsSegment(
+        title = stringResource(R.string.server_dependencies_title),
+        leading = { Icon(Icons.Rounded.Download, null) },
+        index = 1,
+        count = 2,
+        supporting = { Text(stringResource(R.string.server_dependencies_description)) },
+        trailing = { Icon(if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore, null) },
+    ) { haptics.tick(); expanded = !expanded }
 
     if (expanded) {
         Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(stringResource(R.string.server_dependencies_hint), modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
                 if (loading) CircularProgressIndicator(Modifier.padding(12.dp).size(20.dp), strokeWidth = 2.dp)
-                IconButton(onClick = { haptics.tick(); refresh++ }, enabled = connected && !loading && !submitting) {
+                IconButton(onClick = { haptics.tick(); refresh++ }, enabled = connected && !loading && !installDependency.running) {
                     Icon(Icons.Rounded.Refresh, stringResource(R.string.server_dependencies_refresh))
                 }
             }
@@ -145,37 +134,20 @@ internal fun ServerDependenciesSection(api: Api, server: ServerConfig?, connecte
                 val dependency = rows[target] ?: ServerDependency(target, name)
                 DependencyCard(
                     dependency = dependency,
-                    enabled = connected && server != null && snapshot?.supported == true && snapshot?.installing == false && !submitting && rows.containsKey(target),
+                    enabled = connected && server != null && snapshot?.supported == true && snapshot?.installing == false && !installDependency.running && rows.containsKey(target),
                     install = {
                         val expectedServer = server ?: return@DependencyCard
-                        if (submitting || snapshot?.installing == true) return@DependencyCard
+                        if (installDependency.running || snapshot?.installing == true) return@DependencyCard
                         haptics.confirm()
-                        submitting = true
-                        mutationRevision++
-                        scope.launch {
-                            try {
-                                val previous = snapshot
-                                val next = api.installDependency(dependency.target, expectedServer)
-                                snapshot = next
-                                error = null
-                                // A short install can finish before its accepted response is read.
-                                if (!next.installing && next.completedInstallation(previous)) {
-                                    try {
-                                        refreshAvailability(expectedServer, true)
-                                    } catch (e: CancellationException) {
-                                        throw e
-                                    } catch (_: Exception) {
-                                        // The next status refresh retries metadata.
-                                    }
-                                }
-                            } catch (e: CancellationException) {
-                                throw e
-                            } catch (e: Exception) {
-                                error = dependencyError(e)
-                            } finally {
-                                submitting = false
-                                refresh++
-                            }
+                        installDependency.launch(
+                            onStart = { mutationRevision++ }, onError = { error = dependencyError(it) }, onComplete = { refresh++ },
+                        ) {
+                            val previous = snapshot
+                            val next = api.installDependency(dependency.target, expectedServer)
+                            snapshot = next
+                            error = null
+                            // A short install can finish before its accepted response is read.
+                            if (!next.installing && next.completedInstallation(previous)) refreshMetadata(expectedServer, true)
                         }
                     },
                 )
@@ -220,9 +192,8 @@ private fun DependencyCard(dependency: ServerDependency, enabled: Boolean, insta
             }
             OutlinedButton(onClick = install, enabled = enabled && dependency.canInstall, modifier = Modifier.fillMaxWidth()) {
                 Text(when {
-                    dependency.inProgress -> stringResource(R.string.server_dependencies_installing)
+                    dependency.inProgress || installed -> status
                     dependency.failed -> stringResource(R.string.server_dependencies_retry)
-                    dependency.installed -> stringResource(R.string.server_dependencies_installed)
                     else -> stringResource(R.string.server_dependencies_install)
                 })
             }

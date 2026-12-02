@@ -24,29 +24,26 @@ data class NetTiming(
     val serverGzipMs: Double? = null,
 ) {
     companion object {
+        private val noClientTiming = NetTiming(0, 0)
+
         fun fromResponse(response: Response, headersMs: Long, bodyMs: Long): NetTiming {
             val cacheHit = response.cacheResponse != null && response.networkResponse == null
             // 304 の古い計測値を避け、今回のネットワーク応答を使う。
-            val received = response.networkResponse ?: response
-            val trace = response.request.tag(HttpTrace::class.java)?.snapshot()
-            return NetTiming(
+            val received = response.networkResponse ?: response.takeUnless { cacheHit }
+            val timings = received?.header("Server-Timing").serverMetrics()
+            val trace = response.request.tag(HttpTrace::class.java)?.snapshot() ?: noClientTiming
+            return trace.copy(
                 headersMs = headersMs.coerceAtLeast(0),
                 bodyMs = bodyMs.coerceAtLeast(0),
-                serverMs = if (cacheHit) null else serverDurationMs(received.header("Server-Timing")),
-                serverVersion = if (cacheHit) null else received.header("X-Remote-Code-Version"),
-                serverStartedAt = if (cacheHit) null else received.header("X-Remote-Code-Started-At")?.toLongOrNull()?.takeIf { it > 0 },
-                serverInstance = if (cacheHit) null else received.header("X-Remote-Code-Instance"),
+                serverMs = timings.duration("app"),
+                serverVersion = received?.header("X-Remote-Code-Version"),
+                serverStartedAt = received?.header("X-Remote-Code-Started-At")?.toLongOrNull()?.takeIf { it > 0 },
+                serverInstance = received?.header("X-Remote-Code-Instance"),
                 wireBytes = if (cacheHit) 0 else response.networkResponse?.header("Content-Length")?.toLongOrNull()?.takeIf { it >= 0 },
                 cacheHit = cacheHit,
-                queueMs = trace?.queueMs,
-                dnsMs = trace?.dnsMs,
-                connectMs = trace?.connectMs,
-                tlsMs = trace?.tlsMs,
-                connectionWaitMs = trace?.connectionWaitMs,
-                reusedConnection = trace?.reusedConnection,
-                serverHandlerMs = if (cacheHit) null else serverDurationMs(received.header("Server-Timing"), "handler"),
-                serverJsonMs = if (cacheHit) null else serverDurationMs(received.header("Server-Timing"), "json"),
-                serverGzipMs = if (cacheHit) null else serverDurationMs(received.header("Server-Timing"), "gzip"),
+                serverHandlerMs = timings.duration("handler"),
+                serverJsonMs = timings.duration("json"),
+                serverGzipMs = timings.duration("gzip"),
             )
         }
     }
@@ -70,15 +67,13 @@ private fun splitTimingHeader(value: String, separator: Char): List<String> {
     return parts
 }
 
-internal fun serverDurationMs(header: String?, name: String = "app"): Double? {
-    if (header.isNullOrBlank()) return null
-    for (metric in splitTimingHeader(header, ',')) {
-        val parameters = splitTimingHeader(metric, ';')
-        if (!parameters.first().equals(name, ignoreCase = true)) continue
-        for (parameter in parameters.drop(1)) {
-            if (!parameter.substringBefore('=').trim().equals("dur", ignoreCase = true)) continue
-            return parameter.substringAfter('=', "").trim().removeSurrounding("\"").toDoubleOrNull()?.takeIf { it.isFinite() && it >= 0 }
-        }
-    }
-    return null
-}
+internal fun serverDurationMs(header: String?, name: String = "app"): Double? = header.serverMetrics().duration(name)
+
+private fun String?.serverMetrics(): List<List<String>> =
+    if (isNullOrBlank()) emptyList() else splitTimingHeader(this, ',').map { splitTimingHeader(it, ';') }
+
+private fun List<List<String>>.duration(name: String): Double? = asSequence()
+    .filter { it.first().equals(name, ignoreCase = true) }
+    .flatMap { it.asSequence().drop(1) }
+    .firstOrNull { it.substringBefore('=').trim().equals("dur", ignoreCase = true) }
+    ?.substringAfter('=', "")?.trim()?.removeSurrounding("\"")?.toDoubleOrNull()?.takeIf { it.isFinite() && it >= 0 }

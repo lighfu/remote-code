@@ -2,10 +2,7 @@ package host
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"fmt"
-	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -53,19 +50,15 @@ func (s *configuredTunnelState) retry(available func() bool, start func(func()) 
 		return false
 	}
 	ctx, args := s.ctx, append([]string{}, s.args...)
-	s.running = true
-	if !start(func() {
+	s.running = start(func() {
 		defer func() {
 			s.mu.Lock()
 			s.running = false
 			s.mu.Unlock()
 		}()
 		worker(ctx, args)
-	}) {
-		s.running = false
-		return false
-	}
-	return true
+	})
+	return s.running
 }
 
 func (a *App) startConfiguredTunnel(ctx context.Context, args []string) {
@@ -84,12 +77,12 @@ func (a *App) retryConfiguredTunnel() {
 }
 
 func readQuickTunnel(path string) (quickTunnelState, error) {
-	var state quickTunnelState
 	b, err := os.ReadFile(path)
 	if err != nil {
-		return state, err
+		return quickTunnelState{}, err
 	}
-	if json.Unmarshal(b, &state) != nil || state.PID <= 0 || state.Port <= 0 || quickTunnelURL.FindString(state.URL) != state.URL || state.URL == "" {
+	state, err := decodeJSON[quickTunnelState](b, nil)
+	if err != nil || state.PID <= 0 || state.Port <= 0 || quickTunnelURL.FindString(state.URL) != state.URL || state.URL == "" {
 		return quickTunnelState{}, errors.New("invalid tunnel state")
 	}
 	return state, nil
@@ -137,18 +130,16 @@ func platformTunnel(ctx context.Context, a *App, args []string) {
 	name := cloudflaredName(bin)
 	state, _ := readQuickTunnel(path)
 	var done <-chan struct{}
-	if platformIsProcess(state.PID, name) {
-		if platformFlag(args, "--new-url") || state.Port != a.Config.Port || !quickTunnelHealthy(ctx, state.URL) {
-			if ctx.Err() != nil {
-				return
-			}
-			if err := platformKillProcess(state.PID); err != nil && platformIsProcess(state.PID, name) {
-				consoleLogf("[cloudflared] Could not replace the previous tunnel: %v", err)
-				return
-			}
-			state = quickTunnelState{}
+	if !platformIsProcess(state.PID, name) {
+		state = quickTunnelState{}
+	} else if platformFlag(args, "--new-url") || state.Port != a.Config.Port || !quickTunnelHealthy(ctx, state.URL) {
+		if ctx.Err() != nil {
+			return
 		}
-	} else {
+		if err := platformKillProcess(state.PID); err != nil && platformIsProcess(state.PID, name) {
+			consoleLogf("[cloudflared] Could not replace the previous tunnel: %v", err)
+			return
+		}
 		state = quickTunnelState{}
 	}
 	backoff := 3 * time.Second
@@ -161,7 +152,7 @@ func platformTunnel(ctx context.Context, a *App, args []string) {
 					return
 				}
 				consoleLogf("[cloudflared] %v. Retrying in %s.", err, backoff)
-				if !waitTunnelRetry(ctx, backoff) {
+				if !waitForRetry(ctx, backoff) {
 					return
 				}
 				backoff = min(backoff*2, time.Minute)
@@ -180,11 +171,11 @@ func platformTunnel(ctx context.Context, a *App, args []string) {
 			return
 		}
 		target := a.Config.PublicURL
-		_ = saveTunnelURL(a, target)
+		_ = saveRuntimeURL(a, target)
 		consoleURLReady(a, target)
 		backoff = 3 * time.Second
 		consoleLogf("[cloudflared] Connection lost. Checking for restart in %s.", backoff)
-		if !waitTunnelRetry(ctx, backoff) {
+		if !waitForRetry(ctx, backoff) {
 			return
 		}
 		// An explicit --tunnel-stop removes the saved state before terminating its process.
@@ -195,32 +186,9 @@ func platformTunnel(ctx context.Context, a *App, args []string) {
 	}
 }
 
-func waitTunnelRetry(ctx context.Context, delay time.Duration) bool {
-	timer := time.NewTimer(delay)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return false
-	case <-timer.C:
-		return true
-	}
-}
-
 func watchQuickTunnel(ctx context.Context, done <-chan struct{}, alive func() bool, interval time.Duration) bool {
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return false
-		case <-done:
-			return ctx.Err() == nil
-		case <-ticker.C:
-			if done == nil && !alive() {
-				return ctx.Err() == nil
-			}
-		}
-	}
+	outcome, _ := pollUntil(ctx.Done(), done, interval, 0, false, func(bool) bool { return done == nil && !alive() })
+	return outcome != pollCancelled && ctx.Err() == nil
 }
 
 func launchQuickTunnel(ctx context.Context, bin, data string, port int) (quickTunnelState, <-chan struct{}, error) {
@@ -229,7 +197,7 @@ func launchQuickTunnel(ctx context.Context, bin, data string, port int) (quickTu
 	if err != nil {
 		return quickTunnelState{}, nil, err
 	}
-	cmd := platformDetached(bin, "tunnel", "--url", fmt.Sprintf("http://127.0.0.1:%d", port), "--no-autoupdate", "--protocol", "http2")
+	cmd := platformDetached(bin, "tunnel", "--url", loopbackURL(port), "--no-autoupdate", "--protocol", "http2")
 	cmd.Stdout, cmd.Stderr = log, log
 	if err = cmd.Start(); err != nil {
 		_ = log.Close()
@@ -237,29 +205,25 @@ func launchQuickTunnel(ctx context.Context, bin, data string, port int) (quickTu
 	}
 	done := make(chan struct{})
 	go func() { _ = cmd.Wait(); _ = log.Close(); close(done) }()
-	deadline := time.NewTimer(time.Minute)
-	defer deadline.Stop()
-	ticker := time.NewTicker(250 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			_ = cmd.Process.Kill()
-			return quickTunnelState{}, nil, ctx.Err()
-		case <-deadline.C:
-			_ = cmd.Process.Kill()
-			<-done
-			return quickTunnelState{}, nil, errors.New("No public URL received. See data/cloudflared.log")
-		case <-done:
-			return quickTunnelState{}, nil, errors.New("Cloudflared stopped before publishing a URL")
-		case <-ticker.C:
-			b, err := os.ReadFile(logPath)
-			if err == nil {
-				if target := quickTunnelURL.FindString(string(b)); target != "" {
-					return quickTunnelState{PID: cmd.Process.Pid, Port: port, URL: target, StartedAt: time.Now().UTC()}, done, nil
-				}
-			}
+	var target string
+	outcome, _ := pollUntil(ctx.Done(), done, startupPollInterval, time.Minute, false, func(bool) bool {
+		if log, err := os.ReadFile(logPath); err == nil {
+			target = quickTunnelURL.FindString(string(log))
 		}
+		return target != ""
+	})
+	switch outcome {
+	case pollMatched:
+		return quickTunnelState{PID: cmd.Process.Pid, Port: port, URL: target, StartedAt: time.Now().UTC()}, done, nil
+	case pollCancelled:
+		_ = cmd.Process.Kill()
+		return quickTunnelState{}, nil, ctx.Err()
+	case pollExited:
+		return quickTunnelState{}, nil, errors.New("Cloudflared stopped before publishing a URL")
+	default:
+		_ = cmd.Process.Kill()
+		<-done
+		return quickTunnelState{}, nil, errors.New("No public URL received. See data/cloudflared.log")
 	}
 }
 
@@ -270,28 +234,22 @@ func quickTunnelHealthy(ctx context.Context, target string) bool {
 		if err != nil {
 			return false
 		}
-		resp, err := client.Do(req)
-		if err == nil {
-			var result M
-			decodeErr := json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&result)
-			_ = resp.Body.Close()
-			if resp.StatusCode == http.StatusOK && decodeErr == nil && S(result, "name") == "remote-code" && B(result, "ok") {
-				return true
-			}
+		if result, ok, err := readServerProbe(client, req, 4096); ok && err == nil && S(result, "name") == "remote-code" && B(result, "ok") {
+			return true
 		}
-		if i < 2 && !waitTunnelRetry(ctx, time.Second) {
+		if i < 2 && !waitForRetry(ctx, time.Second) {
 			return false
 		}
 	}
 	return false
 }
 
-func saveTunnelURL(a *App, target string) error {
+func saveRuntimeURL(a *App, target string) error {
 	return atomicJSON(filepath.Join(a.DataDir, "runtime.json"), M{"publicUrl": target, "updatedAt": time.Now().UTC().Format(time.RFC3339)})
 }
 
 func platformTunnelReady(ctx context.Context, a *App, args []string, target string) {
-	if err := saveTunnelURL(a, target); err != nil {
+	if err := saveRuntimeURL(a, target); err != nil {
 		consoleLogf("[cloudflared] Could not save public URL: %v", err)
 	}
 	a.Store.Emit(M{"type": "url", "url": target})

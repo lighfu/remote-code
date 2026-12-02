@@ -1,8 +1,6 @@
 package host
 
 import (
-	"encoding/json"
-	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -17,59 +15,36 @@ type desktopClip struct {
 }
 
 func registerDesktopClipboard(mux *http.ServeMux, supported bool, read func(*uint32) (desktopClip, error), write func(uint32, string) (desktopClip, error)) {
-	mux.HandleFunc("GET /api/desktop/clipboard", func(w http.ResponseWriter, r *http.Request) {
-		if !supported {
-			apiError(w, &HTTPError{501, "Clipboard sync requires Windows"})
-			return
-		}
+	registerDesktopJSON(mux, "GET /api/desktop/clipboard", "Clipboard sync", supported, func(_ http.ResponseWriter, r *http.Request) (any, error) {
 		if r.Method == http.MethodHead {
-			return
+			return nil, nil
 		}
 		var after *uint32
-		if r.URL.Query().Has("after") {
-			seq, err := strconv.ParseUint(r.URL.Query().Get("after"), 10, 32)
+		if query := r.URL.Query(); query.Has("after") {
+			seq, err := strconv.ParseUint(query.Get("after"), 10, 32)
 			if err != nil {
-				apiError(w, &HTTPError{400, "Invalid clipboard revision"})
-				return
+				return nil, &HTTPError{400, "Invalid clipboard revision"}
 			}
 			n := uint32(seq)
 			after = &n
 		}
-		clip, err := read(after)
-		if err != nil {
-			desktopError(w, r, err)
-			return
-		}
-		writeJSON(w, 200, clip)
+		return read(after)
 	})
-	mux.HandleFunc("POST /api/desktop/clipboard", func(w http.ResponseWriter, r *http.Request) {
-		if !supported {
-			apiError(w, &HTTPError{501, "Clipboard sync requires Windows"})
-			return
-		}
+	registerDesktopJSON(mux, "POST /api/desktop/clipboard", "Clipboard sync", supported, func(w http.ResponseWriter, r *http.Request) (any, error) {
 		var body struct {
 			Sequence *uint32 `json:"sequence"`
 			Text     *string `json:"text"`
 		}
-		r.Body = http.MaxBytesReader(w, r.Body, desktopClipboardLimit*6+256)
-		defer r.Body.Close()
-		d := json.NewDecoder(r.Body)
-		if d.Decode(&body) != nil || d.Decode(new(json.RawMessage)) != io.EOF || body.Sequence == nil || body.Text == nil || strings.ContainsRune(*body.Text, 0) {
-			apiError(w, &HTTPError{400, "Invalid clipboard update"})
-			return
+		if err := decodeJSONBody(w, r, desktopClipboardLimit*6+256, &body); err != nil || body.Sequence == nil || body.Text == nil || strings.ContainsRune(*body.Text, 0) {
+			return nil, &HTTPError{400, "Invalid clipboard update"}
 		}
 		if len(*body.Text) > desktopClipboardLimit {
-			apiError(w, &HTTPError{413, "Clipboard text exceeds 64 KiB"})
-			return
+			return nil, &HTTPError{413, "Clipboard text exceeds 64 KiB"}
 		}
 		if r.Context().Err() != nil {
-			return
+			return nil, nil
 		}
 		clip, err := write(*body.Sequence, *body.Text)
-		if err != nil {
-			desktopError(w, r, err)
-			return
-		}
-		writeJSON(w, 200, desktopClip{Sequence: clip.Sequence})
+		return desktopClip{Sequence: clip.Sequence}, err
 	})
 }

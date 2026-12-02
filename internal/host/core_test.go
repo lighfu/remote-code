@@ -21,6 +21,7 @@ type fakeProvider struct {
 	mu           sync.Mutex
 	calls        []string
 	historyError error
+	loadHistory  func(context.Context, *Record) error
 }
 
 func (p *fakeProvider) Available() bool { return true }
@@ -39,6 +40,9 @@ func (p *fakeProvider) Do(ctx context.Context, action string, rec *Record, b M) 
 		return []M{{"externalId": "external", "title": "Example", "cwd": "C:/example", "updatedAt": 1, "preview": ""}}, nil
 	}
 	if action == "rejoin" || action == "importHistory" {
+		if action == "importHistory" && p.loadHistory != nil {
+			return nil, p.loadHistory(ctx, rec)
+		}
 		return nil, p.historyError
 	}
 	if action == "usage" {
@@ -294,6 +298,25 @@ func TestSelectEntriesRetainsAgentsAncestorsAndCycles(t *testing.T) {
 	}
 }
 
+func TestTimelineRetentionPreservesLegacyDuplicateIDs(t *testing.T) {
+	entries := []M{
+		{"id": "older-parent", "parent": "missing"},
+		{"id": "newer-parent", "parent": "missing"},
+		{"id": "duplicate", "parent": "older-parent", "text": "older"},
+		nil,
+		{"id": "unrelated"},
+		{"id": "duplicate", "parent": "newer-parent", "text": "newer"},
+	}
+	selected := selectEntries(entries, 1)
+	if len(selected) != 3 || S(selected[0], "id") != "newer-parent" || S(selected[1], "text") != "older" || S(selected[2], "text") != "newer" {
+		t.Fatalf("API should keep both rows sharing the latest ID: %v", selected)
+	}
+	trimmed := trimTimeline(entries, 3)
+	if len(trimmed) != 3 || trimmed[0] != nil || S(trimmed[1], "id") != "unrelated" || S(trimmed[2], "text") != "newer" {
+		t.Fatalf("storage should prefer the most recent rows individually within the cap: %v", trimmed)
+	}
+}
+
 func TestSessionDetailKeepsConversationWhenActivityExceedsLimit(t *testing.T) {
 	a := testApp(t)
 	id := S(a.Store.Create(M{"provider": "codex"}).Info, "id")
@@ -431,8 +454,12 @@ func TestHTTPHistoryOpenReturnsSessionWhenProviderIsUnavailable(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &info); err != nil || w.Code != http.StatusOK || S(info, "externalId") != "new" || S(info, "id") == id {
 		t.Fatalf("new session could not display its import result: %v (%s)", err, w.Body)
 	}
-	if entries := a.Store.Get(S(info, "id")).Entries; len(entries) != 1 || S(entries[0], "level") != "error" || !strings.Contains(S(entries[0], "text"), "provider offline") {
-		t.Fatalf("new session does not contain the import error: %v", entries)
+	newID := S(info, "id")
+	if rec := a.Store.Get(newID); len(rec.Entries) != 0 || !historyImportPending(rec) {
+		t.Fatalf("failed history import was not left pending: %v", rec)
+	}
+	if w := testRequest(a, "GET", "/api/sessions/"+newID, ""); w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "provider offline") {
+		t.Fatalf("failed history recovery returned %d: %s", w.Code, w.Body)
 	}
 }
 

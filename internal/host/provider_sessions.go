@@ -1,10 +1,13 @@
 package host
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	stdmaps "maps"
 	"os"
+	"slices"
 	"strings"
 	"time"
 )
@@ -17,26 +20,18 @@ func (p *nativeProvider) ensureWithCodexSettings(ctx context.Context, rec *Recor
 	p.startMu.Lock()
 	defer p.startMu.Unlock()
 	sid := S(rec.Info, "id")
-	if r := p.session(sid); r != nil {
+	existing, _, err := p.startupState(sid)
+	if err != nil {
+		return nil, err
+	}
+	if existing != nil {
 		if p.name == "claude" {
-			p.clearClaudeIdle(r)
+			p.clearClaudeIdle(existing)
 		}
-		return r, nil
+		return existing, nil
 	}
-	p.mu.Lock()
-	closed := p.closed
-	p.mu.Unlock()
-	if closed {
-		return nil, errors.New("Provider is shutting down")
-	}
-	if p.name == "antigravity" {
-		// A mode change may have been saved while this session was disconnected.
-		if current := p.store.infoRecord(sid); current != nil {
-			rec = current
-		}
-	}
-	if p.name == "codex" && S(rec.Info, "codexAgentThread") != "" {
-		// Another request can have already forked this mirrored source.
+	if p.name == "antigravity" || p.name == "codex" && S(rec.Info, "codexAgentThread") != "" {
+		// A disconnected session may have a new mode or already have been forked.
 		if current := p.store.infoRecord(sid); current != nil {
 			rec = current
 		}
@@ -44,17 +39,17 @@ func (p *nativeProvider) ensureWithCodexSettings(ctx context.Context, rec *Recor
 	if p.name == "codex" && B(rec.Info, "desktop") {
 		return nil, errors.New("This conversation is open in Codex Desktop. It cannot be resumed in another process")
 	}
-	if p.name == "codex" && desktopThreadID.MatchString(S(rec.Info, "externalId")) {
-		owner, err := p.desktopClient().findOwner(ctx, S(rec.Info, "externalId"))
-		if err != nil && !errors.Is(err, os.ErrNotExist) && !desktopEndpointMissing(err) {
-			return nil, fmt.Errorf("Could not verify Codex Desktop ownership: %w", err)
+	if external := S(rec.Info, "externalId"); p.name == "codex" && desktopThreadID.MatchString(external) {
+		owned, err := p.discoverCodexDesktopOwner(ctx, sid, external)
+		if err != nil {
+			return nil, err
 		}
-		if owner != "" {
-			p.store.Update(sid, M{"desktop": true}, false)
+		if owned {
 			return nil, errors.New("This conversation is owned by Codex Desktop. Please reconnect before sending")
 		}
 	}
-	r := &nativeSession{external: S(rec.Info, "externalId"), blocks: map[int]string{}, parents: map[string]string{}}
+	r := &nativeSession{external: S(rec.Info, "externalId")}
+	var w *providerWire
 	if p.name == "claude" {
 		if r.External() != "" && !B(rec.Info, "_takeover") {
 			active, err := p.claudeActivePC(ctx, r.External())
@@ -65,143 +60,61 @@ func (p *nativeProvider) ensureWithCodexSettings(ctx context.Context, rec *Recor
 				return p.startClaudeRemote(ctx, rec, r)
 			}
 		}
-		p.mu.Lock()
-		if stop := p.followers[sid]; stop != nil {
-			stop()
-			delete(p.followers, sid)
-		}
-		p.mu.Unlock()
+		p.stopTranscriptFollower(sid)
 		p.store.Update(sid, M{"watching": false}, false)
-		bin, err := FindProviderExecutable(p.name)
-		if err != nil {
-			return nil, err
+		bin, findErr := FindProviderExecutable(p.name)
+		if findErr != nil {
+			return nil, findErr
 		}
 		args := p.claudeArgs(rec, false)
-		resumePath, cleanupResume, err := p.stageClaudeAgentResume(rec)
-		if err != nil {
-			return nil, err
+		resumePath, cleanupResume, resumeErr := p.stageClaudeAgentResume(rec)
+		if resumeErr != nil {
+			return nil, resumeErr
 		}
 		if resumePath != "" {
 			args = append(args, "--resume", resumePath, "--fork-session")
 		}
-		w, err := startProviderWire(bin, args, S(rec.Info, "cwd"), true, func(m M) { p.claudeMessage(sid, r, m) })
-		if err != nil {
-			if cleanupResume != nil {
-				cleanupResume()
-			}
-			p.mu.Lock()
-			delete(p.sessions, sid)
-			p.mu.Unlock()
-			return nil, err
-		}
+		w, err = startProviderWire(context.Background(), bin, args, S(rec.Info, "cwd"), true, func(m M) { p.claudeMessage(sid, r, m) })
 		if cleanupResume != nil {
-			go func() {
-				<-w.done
+			if err != nil {
 				cleanupResume()
-			}()
-		}
-		r.SetWire(w)
-		p.mu.Lock()
-		if p.closed {
-			p.mu.Unlock()
-			_ = w.close()
-			return nil, errors.New("Provider is shutting down")
-		}
-		p.sessions[sid] = r
-		p.mu.Unlock()
-		init, err := w.request(ctx, "initialize", p.claudeInitialize())
-		if err != nil {
-			p.mu.Lock()
-			if p.sessions[sid] == r {
-				delete(p.sessions, sid)
+			} else {
+				go func() {
+					<-w.done
+					cleanupResume()
+				}()
 			}
+		}
+	} else {
+		w, err = p.ensureRPC(ctx)
+	}
+	if err != nil {
+		return nil, err
+	}
+	r.SetWire(w)
+	p.mu.Lock()
+	if p.name == "claude" {
+		if !w.running() {
 			p.mu.Unlock()
-			_ = w.close()
+			return nil, w.exitErr
+		}
+	} else if p.activeRPCLocked() != w {
+		p.mu.Unlock()
+		return nil, errors.New("Agent process exited during session startup")
+	}
+	p.sessions[sid] = r
+	if external := r.External(); p.name != "claude" && external != "" {
+		p.byExternal[external] = sid
+	}
+	p.mu.Unlock()
+	if p.name == "claude" {
+		if err := p.initializeClaudeSession(ctx, rec, r, w); err != nil {
 			return nil, fmt.Errorf("Claude initialization failed: %w", err)
 		}
-		p.rememberClaudeInit(S(rec.Info, "cwd"), init)
 	} else {
-		w, err := p.ensureRPC(ctx)
-		if err != nil {
-			return nil, err
-		}
-		r.SetWire(w)
-		p.mu.Lock()
-		p.sessions[sid] = r
-		if r.External() != "" {
-			p.byExternal[r.External()] = sid
-		}
-		p.mu.Unlock()
 		var response M
 		if p.name == "codex" {
-			_, turnRevision := r.codexTurn()
-			if r.External() != "" {
-				params := M{"threadId": r.External(), "excludeTurns": true, "initialTurnsPage": M{"limit": 1, "sortDirection": "desc", "itemsView": "notLoaded"}}
-				if !preserve {
-					providerMerge(params, providerThreadMode(S(rec.Info, "mode")))
-					if model := S(rec.Info, "model"); model != "" {
-						params["model"] = model
-					}
-				}
-				response, err = w.request(ctx, "thread/resume", params)
-			} else {
-				params := M{"cwd": rec.Info["cwd"]}
-				providerMerge(params, providerThreadMode(S(rec.Info, "mode")))
-				if model := S(rec.Info, "model"); model != "" {
-					params["model"] = model
-				}
-				if f, ok := rec.Info["fastMode"].(bool); ok {
-					params["serviceTier"] = nil
-					if f {
-						params["serviceTier"] = "priority"
-					}
-				}
-				if source := S(rec.Info, "codexAgentThread"); source != "" {
-					params["threadId"], params["excludeTurns"], params["ephemeral"] = source, true, false
-					response, err = w.request(ctx, "thread/fork", params)
-					if fork := S(providerMap(response["thread"]), "id"); err == nil && (fork == "" || fork == source) {
-						err = errors.New("Codex did not return a separate subagent conversation")
-					}
-				} else {
-					response, err = w.request(ctx, "thread/start", params)
-				}
-			}
-			if err == nil {
-				thread := providerMap(response["thread"])
-				r.SetExternal(S(thread, "id"))
-				patch := M{}
-				if model := S(response, "model"); model != "" {
-					patch["model"] = model
-				}
-				if tier, ok := response["serviceTier"]; ok {
-					patch["fastMode"] = tier == "priority"
-					patch["serviceTier"] = tier
-				}
-				if preserve || S(rec.Info, "mode") == "" {
-					if mode := codexModeFromSettings(response["approvalPolicy"], response["sandbox"]); mode != "" {
-						patch["mode"] = mode
-					}
-				}
-				var turn string
-				turn, err = resumedCodexTurn(ctx, w, response)
-				if err == nil {
-					r.mu.Lock()
-					if r.codexTurnRevision == turnRevision {
-						r.turn = turn
-						state := providerMap(thread["status"])
-						if S(state, "type") == "active" || turn != "" {
-							patch["status"] = "running"
-							if len(array(state["activeFlags"])) > 0 {
-								patch["status"] = "waiting"
-							}
-						}
-					}
-					if len(patch) > 0 {
-						p.store.Update(sid, patch, false)
-					}
-					r.mu.Unlock()
-				}
-			}
+			err = p.openCodexThread(ctx, w, rec.Info, r, preserve)
 		} else {
 			params := M{"cwd": rec.Info["cwd"], "mcpServers": []any{}}
 			method := "session/new"
@@ -217,24 +130,23 @@ func (p *nativeProvider) ensureWithCodexSettings(ctx context.Context, rec *Recor
 				r.SetExternal(S(response, "sessionId"))
 			}
 		}
+		if err == nil && r.External() == "" {
+			err = errors.New("Agent returned no session ID")
+		}
 		if err != nil {
-			p.mu.Lock()
-			delete(p.sessions, sid)
-			if external := S(rec.Info, "externalId"); p.byExternal[external] == sid {
-				delete(p.byExternal, external)
-			}
-			p.mu.Unlock()
+			p.discardSession(sid, r)
 			return nil, err
 		}
-		if r.External() == "" {
-			return nil, errors.New("Agent returned no session ID")
-		}
 		p.mu.Lock()
+		if p.sessions[sid] != r {
+			p.mu.Unlock()
+			return nil, errors.New("Agent session disconnected during startup")
+		}
 		p.byExternal[r.External()] = sid
 		p.mu.Unlock()
 		if p.name == "antigravity" {
 			if err := p.initializeAgySession(ctx, rec, r, response); err != nil {
-				_ = p.detach(ctx, rec)
+				p.detach(ctx, rec)
 				return nil, err
 			}
 		}
@@ -249,128 +161,174 @@ func (p *nativeProvider) ensureWithCodexSettings(ctx context.Context, rec *Recor
 	}
 	return r, nil
 }
+
+func (p *nativeProvider) openCodexThread(ctx context.Context, w *providerWire, info M, r *nativeSession, preserve bool) error {
+	_, revision := r.codexTurn()
+	external := r.External()
+	method, params := "thread/start", M{"cwd": info["cwd"]}
+	if external != "" {
+		method, params = "thread/resume", M{"threadId": external, "excludeTurns": true, "initialTurnsPage": M{"limit": 1, "sortDirection": "desc", "itemsView": "notLoaded"}}
+	} else {
+		if source := S(info, "codexAgentThread"); source != "" {
+			method = "thread/fork"
+			params["threadId"], params["excludeTurns"], params["ephemeral"] = source, true, false
+		}
+		if fast, ok := info["fastMode"].(bool); ok {
+			params["serviceTier"] = codexServiceTier(fast)
+		}
+	}
+	if external == "" || !preserve {
+		providerMerge(params, providerThreadMode(S(info, "mode")))
+		if model := S(info, "model"); model != "" {
+			params["model"] = model
+		}
+	}
+	response, err := w.request(ctx, method, params)
+	if err != nil {
+		return err
+	}
+	thread := providerMap(response["thread"])
+	id := S(thread, "id")
+	if method == "thread/fork" && (id == "" || id == S(info, "codexAgentThread")) {
+		return errors.New("Codex did not return a separate subagent conversation")
+	}
+	r.SetExternal(id)
+	patch := M{}
+	applyCodexModelSettings(patch, response, S(response, "model"))
+	if mode := codexModeFromSettings(response["approvalPolicy"], response["sandbox"]); mode != "" && (preserve || S(info, "mode") == "") {
+		patch["mode"] = mode
+	}
+	turn, err := resumedCodexTurn(ctx, w, response)
+	if err != nil {
+		return err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.codexTurnRevision == revision {
+		r.turn = turn
+		if state := providerMap(thread["status"]); S(state, "type") == "active" || turn != "" {
+			patch["status"] = codexActiveStatus(state)
+		}
+	}
+	if len(patch) > 0 {
+		p.store.Update(S(info, "id"), patch, false)
+	}
+	return nil
+}
+
+func (p *nativeProvider) activeRPCLocked() *providerWire {
+	w := p.rpc
+	if w != nil && !w.running() {
+		p.rpcExitLocked(w.exitErr)
+		return nil
+	}
+	return w
+}
+
+func (p *nativeProvider) startupState(sid string) (*nativeSession, *providerWire, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return nil, nil, errors.New("Provider is shutting down")
+	}
+	wire := p.activeRPCLocked()
+	return p.sessions[sid], wire, nil
+}
+
 func (p *nativeProvider) ensureRPC(ctx context.Context) (*providerWire, error) {
 	p.initializeMu.Lock()
 	defer p.initializeMu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	p.mu.Lock()
-	if p.closed {
-		p.mu.Unlock()
-		return nil, errors.New("Provider is shutting down")
+	_, current, err := p.startupState("")
+	if err != nil || current != nil {
+		return current, err
 	}
-	if p.closed {
-		p.mu.Unlock()
-		return nil, errors.New("Provider is shutting down")
+
+	var w *providerWire
+	ready := make(chan struct{})
+	receive := p.codexMessage
+	params := M{"clientInfo": M{"name": "remote_code", "title": "Remote Code", "version": Version}, "capabilities": M{"experimentalApi": true, "requestAttestation": false}}
+	if p.name == "antigravity" {
+		receive = p.agyMessage
+		params = M{"protocolVersion": 1, "clientCapabilities": M{"fs": M{"readTextFile": false, "writeTextFile": false}, "terminal": false}}
 	}
-	w := p.rpc
-	p.mu.Unlock()
-	if w != nil {
-		select {
-		case <-w.done:
-		default:
-			return w, nil
+	w, err = p.startRPC(ctx, func(m M) {
+		<-ready
+		if m["_exit"] != nil {
+			p.rpcExit(w, errors.New(S(m, "_exit")))
+			return
 		}
+		p.mu.Lock()
+		current := w != nil && p.rpc == w
+		p.mu.Unlock()
+		if current {
+			receive(m)
+		}
+	})
+	if err == nil {
+		p.mu.Lock()
+		p.rpc = w
+		p.mu.Unlock()
 	}
+	close(ready)
+	if err != nil {
+		return nil, err
+	}
+	if _, err = w.request(ctx, "initialize", params); err == nil && p.name == "codex" {
+		err = w.write(M{"method": "initialized"})
+	}
+	if err != nil {
+		p.rpcExit(w, err)
+		_ = w.close()
+		return nil, err
+	}
+	return w, nil
+}
+
+func (p *nativeProvider) requestRPC(ctx context.Context, method string, params M) (M, error) {
+	w, err := p.ensureRPC(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return w.request(ctx, method, params)
+}
+
+func (p *nativeProvider) startRPC(ctx context.Context, onMessage func(M)) (*providerWire, error) {
 	bin, err := FindProviderExecutable(p.name)
 	if err != nil {
 		return nil, err
 	}
-	args := []string{"app-server"}
-	if p.name == "antigravity" {
-		args = []string{"acp"}
-	}
-	ready := make(chan struct{})
-	announced := false
-	defer func() {
-		if !announced {
-			close(ready)
-		}
-	}()
-	onMessage := func(m M) {
-		<-ready
-		p.mu.Lock()
-		current := p.rpc == w
-		p.mu.Unlock()
-		if !current {
-			return
-		}
-		if p.name == "codex" {
-			p.codexMessage(m)
-		} else {
-			p.agyMessage(m)
-		}
-	}
-	if p.name == "codex" {
-		config, configErr := LoadConfig(p.data)
-		if configErr != nil {
-			return nil, configErr
+	command := "app-server"
+	switch p.name {
+	case "antigravity":
+		command = "acp"
+	case "codex":
+		config, err := LoadConfig(p.data)
+		if err != nil {
+			return nil, err
 		}
 		if config.Raw["codexDaemon"] != false {
 			if executable := providerDaemonExecutable(ctx, bin); executable != "" {
-				w, err = startProviderProxy(ctx, executable, onMessage)
-				if err != nil {
-					return nil, err
-				}
+				return startProviderProxy(ctx, executable, onMessage)
 			}
 		}
 	}
-	if w == nil {
-		w, err = startProviderWire(bin, args, "", false, onMessage)
-	}
-	if err != nil {
-		return nil, err
-	}
-	p.mu.Lock()
-	if p.closed {
-		p.mu.Unlock()
-		_ = w.close()
-		return nil, errors.New("Provider is shutting down")
-	}
-	p.rpc = w
-	p.mu.Unlock()
-	close(ready)
-	announced = true
-	params := M{"clientInfo": M{"name": "remote_code", "title": "Remote Code", "version": Version}, "capabilities": M{"experimentalApi": true, "requestAttestation": false}}
-	if p.name == "antigravity" {
-		params = M{"protocolVersion": 1, "clientCapabilities": M{"fs": M{"readTextFile": false, "writeTextFile": false}, "terminal": false}}
-	}
-	if _, err = w.request(ctx, "initialize", params); err != nil {
-		_ = w.close()
-		p.mu.Lock()
-		if p.rpc == w {
-			p.rpc = nil
-		}
-		p.mu.Unlock()
-		return nil, err
-	}
-	if p.name == "codex" {
-		if err = w.write(M{"method": "initialized"}); err != nil {
-			return nil, err
-		}
-	}
-	return w, nil
+	return startProviderWire(context.Background(), bin, []string{command}, "", false, onMessage)
 }
 func (p *nativeProvider) claudeArgs(rec *Record, probe bool) []string {
 	args := []string{"--print", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--permission-prompt-tool", "stdio", "--allow-dangerously-skip-permissions", "--setting-sources", "user,project,local"}
 	if probe {
 		return append(args, "--no-session-persistence")
 	}
-	if id := S(rec.Info, "externalId"); id != "" {
-		args = append(args, "--resume", id)
-	}
-	if id := S(rec.Info, "resumeAt"); id != "" {
-		args = append(args, "--resume-session-at", id)
-	}
-	if mode := S(rec.Info, "mode"); mode != "" {
-		args = append(args, "--permission-mode", mode)
-	}
-	if model := S(rec.Info, "model"); model != "" {
-		args = append(args, "--model", model)
-	}
-	if effort := S(rec.Info, "effort"); effort != "" {
-		args = append(args, "--effort", effort)
+	for _, option := range []struct{ key, flag string }{
+		{"externalId", "--resume"}, {"resumeAt", "--resume-session-at"}, {"mode", "--permission-mode"},
+		{"model", "--model"}, {"effort", "--effort"},
+	} {
+		if value := S(rec.Info, option.key); value != "" {
+			args = append(args, option.flag, value)
+		}
 	}
 	settings := M{}
 	if val, ok := rec.Info["fastMode"].(bool); ok {
@@ -387,8 +345,19 @@ func (p *nativeProvider) claudeArgs(rec *Record, probe bool) []string {
 	}
 	return args
 }
-func (p *nativeProvider) claudeInitialize() M {
-	return M{"agentProgressSummaries": true, "forwardSubagentText": true, "hooks": M{"PreToolUse": []M{{"matcher": "AskUserQuestion", "hookCallbackIds": []string{"remote-code-question"}, "timeout": 86400}}}}
+func (p *nativeProvider) initializeClaudeSession(ctx context.Context, rec *Record, r *nativeSession, w *providerWire) error {
+	options := M{"agentProgressSummaries": true, "forwardSubagentText": true}
+	if !r.Remote() {
+		options["hooks"] = M{"PreToolUse": []M{{"matcher": "AskUserQuestion", "hookCallbackIds": []string{"remote-code-question"}, "timeout": 86400}}}
+	}
+	init, err := w.request(ctx, "initialize", options)
+	if err != nil {
+		p.discardSession(S(rec.Info, "id"), r)
+		_ = w.close()
+		return err
+	}
+	p.rememberClaudeInit(S(rec.Info, "cwd"), init)
+	return nil
 }
 
 func (p *nativeProvider) claudeContextDetail(ctx context.Context, rec *Record) (M, error) {
@@ -413,84 +382,67 @@ func (p *nativeProvider) claudeContextDetail(ctx context.Context, rec *Record) (
 			}
 		}
 	}
-	bin, err := FindProviderExecutable("claude")
-	if err != nil {
-		return nil, err
-	}
 	// A temporary fork reads the saved context in its own CLI process.
 	args := append(p.claudeArgs(rec, false), "--fork-session", "--no-session-persistence")
-	wire, err := startProviderWireContext(ctx, bin, args, S(rec.Info, "cwd"), true, func(M) {})
+	wire, err := startClaudeProbeWire(ctx, S(rec.Info, "cwd"), args)
 	if err != nil {
 		return nil, err
 	}
-	defer wire.close()
-	if _, err := wire.request(ctx, "initialize", M{}); err != nil {
-		return nil, fmt.Errorf("Claude context initialization failed: %w", err)
+	return wire.readClaudeProbeContext(ctx, ctx, "Claude context initialization failed")
+}
+
+func (w *providerWire) readClaudeProbeContext(ctx, initializeCtx context.Context, failure string) (M, error) {
+	defer w.close()
+	if _, err := w.request(initializeCtx, "initialize", M{}); err != nil {
+		return nil, fmt.Errorf("%s: %w", failure, err)
 	}
-	return wire.claudeContextUsage(ctx)
+	return w.claudeContextUsage(ctx)
 }
 
 func (p *nativeProvider) rememberClaudeInit(cwd string, init M) {
-	models := []M{}
-	for _, m := range providerRows(init["models"]) {
-		id := S(m, "value")
-		if id == "" {
-			id = S(m, "id")
-		}
-		if id == "" {
-			continue
-		}
-		efforts := m["supportedEffortLevels"]
-		if efforts == nil {
-			efforts = []string{}
-		}
-		label := S(m, "displayName")
-		if label == "" {
-			label = id
-		}
-		models = append(models, M{"id": id, "label": label, "description": S(m, "description"), "efforts": efforts, "isDefault": id == "default", "supportsFastMode": B(m, "supportsFastMode"), "resolvedModel": m["resolvedModel"]})
-	}
-	commands := []M{}
-	for _, m := range providerRows(init["commands"]) {
-		commands = append(commands, M{"name": S(m, "name"), "description": S(m, "description"), "argumentHint": S(m, "argumentHint"), "kind": "slash"})
-	}
-	p.mu.Lock()
-	if len(models) > 0 {
-		p.models = models
-	}
-	p.mu.Unlock()
-	if len(models) > 0 {
-		p.saveCache("models", models)
-	}
+	p.cacheModels(providerModelRows(init["models"], "value"), false)
 	if init["commands"] != nil {
+		commands := []M{}
+		for _, m := range providerRows(init["commands"]) {
+			commands = append(commands, M{"name": S(m, "name"), "description": S(m, "description"), "argumentHint": S(m, "argumentHint"), "kind": "slash"})
+		}
 		p.saveClaudeCommands(cwd, commands)
 	}
 }
-func (p *nativeProvider) probeClaude(ctx context.Context, cwd string) (M, error) {
-	bin, err := FindProviderExecutable("claude")
-	if err != nil {
-		return nil, err
-	}
+func (p *nativeProvider) probeClaude(ctx context.Context, cwd string, usage bool) (M, error) {
 	if cwd == "" {
 		cwd, _ = os.UserHomeDir()
 	}
-	rec := &Record{Info: M{}}
-	w, err := startProviderWire(bin, p.claudeArgs(rec, true), cwd, true, func(M) {})
+	w, err := startClaudeProbeWire(context.Background(), cwd, p.claudeArgs(nil, true))
 	if err != nil {
 		return nil, err
 	}
 	defer w.close()
+	if usage {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+	}
 	result, err := w.request(ctx, "initialize", M{})
+	if usage {
+		if err != nil {
+			return nil, err
+		}
+		return claudeUsageFromWire(ctx, w)
+	}
 	if err == nil {
 		p.rememberClaudeInit(cwd, result)
 	}
 	return result, err
 }
-func (p *nativeProvider) listModels(ctx context.Context) ([]M, error) {
+func (p *nativeProvider) cachedModels() ([]M, bool) {
 	p.mu.Lock()
-	rows := p.models
-	valid := time.Now().Before(p.modelsUntil)
-	p.mu.Unlock()
+	defer p.mu.Unlock()
+	return p.models, time.Now().Before(p.modelsUntil)
+}
+
+func (p *nativeProvider) listModels(ctx context.Context) ([]M, error) {
+	rows, valid := p.cachedModels()
 	if len(rows) == 0 {
 		rows = p.loadCache("models")
 	}
@@ -520,75 +472,71 @@ func (p *nativeProvider) listModels(ctx context.Context) ([]M, error) {
 func (p *nativeProvider) refreshModels(ctx context.Context) ([]M, error) {
 	p.modelsMu.Lock()
 	defer p.modelsMu.Unlock()
-	p.mu.Lock()
-	fresh := time.Now().Before(p.modelsUntil)
-	cached := clone(p.models)
-	p.mu.Unlock()
+	cached, fresh := p.cachedModels()
 	if fresh && len(cached) > 0 {
-		return cached, nil
+		return clone(cached), nil
 	}
-	rows, err := p.queryModels(ctx)
+	var rows []M
+	var err error
+	switch p.name {
+	case "claude":
+		_, err = p.probeClaude(ctx, "", false)
+		rows, _ = p.cachedModels()
+	case "antigravity":
+		rows, err = p.agyModels(ctx)
+	default:
+		var result M
+		result, err = p.requestRPC(ctx, "model/list", M{"limit": 100})
+		if err == nil {
+			rows = providerModelRows(result["data"], "model")
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
-	if len(rows) > 0 {
-		p.mu.Lock()
-		p.models = rows
-		p.modelsUntil = time.Now().Add(30 * time.Minute)
-		if p.name == "antigravity" {
-			p.modelsUntil = time.Now().Add(12 * time.Hour)
-		}
-		p.mu.Unlock()
-		p.saveCache("models", rows)
-	}
+	p.cacheModels(rows, true)
 	return clone(rows), nil
 }
-func (p *nativeProvider) queryModels(ctx context.Context) ([]M, error) {
-	if p.name == "claude" {
-		_, err := p.probeClaude(ctx, "")
-		p.mu.Lock()
-		defer p.mu.Unlock()
-		return p.models, err
-	}
-	if p.name == "antigravity" {
-		return p.agyModels(ctx)
-	}
-	w, err := p.ensureRPC(ctx)
-	if err != nil {
-		return nil, err
-	}
-	result, err := w.request(ctx, "model/list", M{"limit": 100})
-	if err != nil {
-		return nil, err
-	}
-	rows := []M{}
-	for _, m := range providerRows(result["data"]) {
-		efforts := []string{}
-		for _, e := range providerRows(m["supportedReasoningEfforts"]) {
-			efforts = append(efforts, S(e, "reasoningEffort"))
-		}
-		id := S(m, "model")
-		if id == "" {
-			id = S(m, "id")
-		}
-		if id == "" {
-			continue
-		}
-		fast := false
-		for _, tier := range providerRows(m["serviceTiers"]) {
-			fast = fast || S(tier, "id") == "priority"
-		}
-		label := S(m, "displayName")
-		if label == "" {
-			label = id
-		}
-		rows = append(rows, M{"id": id, "label": label, "description": S(m, "description"), "efforts": efforts, "isDefault": B(m, "isDefault"), "supportsFastMode": fast})
+
+func (p *nativeProvider) cacheModels(rows []M, extendValidity bool) {
+	if len(rows) == 0 {
+		return
 	}
 	p.mu.Lock()
 	p.models = rows
+	if extendValidity {
+		validFor := 30 * time.Minute
+		if p.name == "antigravity" {
+			validFor = 12 * time.Hour
+		}
+		p.modelsUntil = time.Now().Add(validFor)
+	}
 	p.mu.Unlock()
 	p.saveCache("models", rows)
-	return rows, nil
+}
+
+func providerModelRows(data any, idField string) []M {
+	rows := []M{}
+	for _, m := range providerRows(data) {
+		id := cmp.Or(S(m, idField), S(m, "id"))
+		if id == "" {
+			continue
+		}
+		row := M{"id": id, "label": cmp.Or(S(m, "displayName"), id), "description": S(m, "description")}
+		if idField == "value" {
+			row["efforts"] = cmp.Or(m["supportedEffortLevels"], any([]string{}))
+			row["isDefault"], row["supportsFastMode"], row["resolvedModel"] = id == "default", B(m, "supportsFastMode"), m["resolvedModel"]
+		} else {
+			efforts := []string{}
+			for _, e := range providerRows(m["supportedReasoningEfforts"]) {
+				efforts = append(efforts, S(e, "reasoningEffort"))
+			}
+			row["efforts"], row["isDefault"] = efforts, B(m, "isDefault")
+			row["supportsFastMode"] = slices.ContainsFunc(providerRows(m["serviceTiers"]), func(tier M) bool { return S(tier, "id") == "priority" })
+		}
+		rows = append(rows, row)
+	}
+	return rows
 }
 func (p *nativeProvider) listCommands(ctx context.Context, rec *Record) ([]M, error) {
 	if p.name == "claude" {
@@ -618,10 +566,7 @@ func (p *nativeProvider) listCommands(ctx context.Context, rec *Record) ([]M, er
 				continue
 			}
 			seen[name] = true
-			description := S(skill, "shortDescription")
-			if description == "" {
-				description = S(skill, "description")
-			}
+			description := cmp.Or(S(skill, "shortDescription"), S(skill, "description"))
 			rows = append(rows, M{"name": name, "description": description, "argumentHint": "", "kind": "skill", "path": S(skill, "path")})
 		}
 	}
@@ -632,20 +577,29 @@ func (p *nativeProvider) providerSID(external string) string {
 	defer p.mu.Unlock()
 	return p.byExternal[external]
 }
+
 func (p *nativeProvider) onExit(sid string, r *nativeSession, message string) {
 	p.mu.Lock()
-	if p.sessions[sid] != r {
-		p.mu.Unlock()
-		return
+	defer p.mu.Unlock()
+	if p.removeSessionLocked(sid, r) != nil {
+		p.clearDisconnectedLocked(sid, false, message)
+	}
+}
+
+func (p *nativeProvider) discardSession(sid string, r *nativeSession) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.removeSessionLocked(sid, r)
+}
+
+func (p *nativeProvider) removeSessionLocked(sid string, expected *nativeSession) *nativeSession {
+	r := p.sessions[sid]
+	if expected != nil && r != expected {
+		return nil
 	}
 	delete(p.sessions, sid)
-	for external, owner := range p.byExternal {
-		if owner == sid {
-			delete(p.byExternal, external)
-		}
-	}
-	p.clearDisconnectedLocked(sid, false, message)
-	p.mu.Unlock()
+	stdmaps.DeleteFunc(p.byExternal, func(_, owner string) bool { return owner == sid })
+	return r
 }
 
 // clearDisconnectedLocked finalizes local state before a new connection can attach.
@@ -653,11 +607,7 @@ func (p *nativeProvider) clearDisconnectedLocked(sid string, detach bool, reason
 	if p.agyLogs != nil {
 		p.agyLogs.stopSession(sid)
 	}
-	for id, request := range p.pending {
-		if request.sid == sid {
-			delete(p.pending, id)
-		}
-	}
+	stdmaps.DeleteFunc(p.pending, func(_ string, q nativePending) bool { return q.sid == sid })
 	if p.closed || !p.store.markProviderDisconnected(sid, detach) || detach {
 		return
 	}
@@ -683,21 +633,30 @@ func (p *nativeProvider) cancelTurnPending(sid, turn string) {
 	}
 	p.mu.Unlock()
 	for _, id := range ids {
-		rec := p.store.Get(sid)
-		if rec != nil {
+		if rec := p.store.infoRecord(sid); rec != nil {
 			_ = p.respond(rec, M{"requestId": id, "choice": "__cancel"})
 		}
 	}
 }
-func (p *nativeProvider) rpcExit(msg M) {
+func (p *nativeProvider) rpcExit(w *providerWire, err error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.rpc = nil
-	for id := range p.sessions {
-		p.clearDisconnectedLocked(id, false, S(msg, "_exit"))
+	if w != nil && p.rpc == w {
+		p.rpcExitLocked(err)
 	}
-	p.sessions = map[string]*nativeSession{}
-	p.byExternal = map[string]string{}
+}
+
+func (p *nativeProvider) rpcExitLocked(err error) {
+	p.rpc = nil
+	var reason string
+	if err != nil {
+		reason = err.Error()
+	}
+	for id := range p.sessions {
+		p.clearDisconnectedLocked(id, false, reason)
+	}
+	clear(p.sessions)
+	clear(p.byExternal)
 }
 func providerStatus(s string) string {
 	switch s {
@@ -711,18 +670,25 @@ func providerStatus(s string) string {
 	return "running"
 }
 func providerStamp(v any) int64 {
-	if s, ok := v.(string); ok {
-		if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
-			return t.UnixMilli()
-		}
+	if stamp, ok := parseProviderTimestamp(v); ok {
+		return stamp
 	}
-	if n, ok := v.(float64); ok {
-		if n < 1e12 {
-			return int64(n * 1000)
+	return nowMS()
+}
+
+func parseProviderTimestamp(v any) (int64, bool) {
+	switch v := v.(type) {
+	case string:
+		if t, err := time.Parse(time.RFC3339Nano, v); err == nil {
+			return t.UnixMilli(), true
 		}
-		return int64(n)
+	case float64:
+		if v < 1e12 {
+			return int64(v * 1000), true
+		}
+		return int64(v), true
 	}
-	return providerNow()
+	return 0, false
 }
 func providerTruncate(s string, n int) string {
 	r := []rune(s)
@@ -731,23 +697,25 @@ func providerTruncate(s string, n int) string {
 	}
 	return s
 }
-func providerQuestionRows(input M, preserveID bool) []M {
+func providerQuestionRows(input M, preserveID bool, labelAliases ...string) []M {
 	rows := []M{}
 	for i, q := range providerRows(input["questions"]) {
 		id := fmt.Sprint(i)
-		if preserveID && S(q, "id") != "" {
-			id = S(q, "id")
+		if preserveID {
+			id = cmp.Or(S(q, "id"), id)
 		}
 		opts := []M{}
-		switch o := q["options"].(type) {
-		case []any:
-			for _, v := range o {
-				if s, ok := v.(string); ok {
-					opts = append(opts, M{"label": s, "description": ""})
-				} else {
-					m := providerMap(v)
-					opts = append(opts, M{"label": S(m, "label"), "description": S(m, "description")})
+		options, _ := q["options"].([]any)
+		for _, v := range options {
+			if s, ok := v.(string); ok {
+				opts = append(opts, M{"label": s, "description": ""})
+			} else {
+				m := providerMap(v)
+				label := S(m, "label")
+				for _, key := range labelAliases {
+					label = cmp.Or(label, S(m, key))
 				}
+				opts = append(opts, M{"label": label, "description": S(m, "description")})
 			}
 		}
 		rows = append(rows, M{"id": id, "header": S(q, "header"), "question": S(q, "question"), "options": opts, "multiSelect": B(q, "multiSelect") || B(q, "is_multi_select"), "allowOther": true})
@@ -772,3 +740,22 @@ func providerAnswerList(v any) []string {
 	return []string{}
 }
 func providerAnswerText(v any) string { return strings.Join(providerAnswerList(v), ", ") }
+
+func formatProviderAnswer(questions []M, answers M, trim bool) string {
+	lines := make([]string, 0, len(questions))
+	for _, question := range questions {
+		answer := providerAnswerText(answers[S(question, "id")])
+		trimmed := strings.TrimSpace(answer)
+		if trimmed == "" {
+			continue
+		}
+		if trim {
+			answer = trimmed
+		}
+		if len(questions) > 1 {
+			answer = S(question, "question") + ": " + answer
+		}
+		lines = append(lines, answer)
+	}
+	return strings.Join(lines, "\n")
+}

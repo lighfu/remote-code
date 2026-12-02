@@ -101,7 +101,7 @@ func TestClaudeWorkflowAgentTimelineResumesWithinRecord(t *testing.T) {
 	for i := range blocks {
 		blocks[i] = M{"type": "text", "text": fmt.Sprintf("part %d", i)}
 	}
-	line, err := json.Marshal(M{"type": "assistant", "uuid": "dense", "message": M{"content": blocks}})
+	line, err := json.Marshal(M{"type": "assistant", "message": M{"content": blocks}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,7 +112,7 @@ func TestClaudeWorkflowAgentTimelineResumesWithinRecord(t *testing.T) {
 		t.Fatalf("bad first page: %d rows, position %+v, err %v", len(newest), older, err)
 	}
 	earlier, end, err := readClaudeAgentTimelinePage(source, older)
-	if err != nil || len(earlier) != 10 || end != (claudeAgentTimelinePosition{}) || S(earlier[0], "text") != "part 0" {
+	if err != nil || len(earlier) != 10 || end != (claudeAgentTimelinePosition{}) || S(earlier[0], "text") != "part 0" || S(earlier[0], "id") != "agent-message:line-0:0" {
 		t.Fatalf("bad continuation: %d rows, position %+v, err %v", len(earlier), end, err)
 	}
 }
@@ -123,6 +123,7 @@ func TestClaudeWorkflowAgentTimelinePagesNestedStoreEntries(t *testing.T) {
 	app.Store.Add(sid, M{"id": "target", "kind": "tool", "tool": "Agent", "status": "done", "detail": "Begin here"})
 	app.Store.Add(sid, M{"id": "different", "kind": "tool", "tool": "Agent"})
 	app.Store.Add(sid, M{"id": "hidden", "kind": "assistant", "parent": "different", "text": "Different worker"})
+	app.Store.Add(sid, M{"id": "reasoning", "kind": "thinking", "parent": "target", "text": "Working on it"})
 	for i := range claudeAgentTimelineRows + 2 {
 		app.Store.Add(sid, M{"id": fmt.Sprintf("reply-%d", i), "kind": "assistant", "parent": "target", "text": "Answer"})
 	}
@@ -132,8 +133,12 @@ func TestClaudeWorkflowAgentTimelinePagesNestedStoreEntries(t *testing.T) {
 	}
 	older, err := app.claudeWorkflowAgentTimeline(sid, "target", S(page, "before"))
 	rows := providerRows(older["entries"])
-	if err != nil || len(rows) != 3 || S(rows[0], "text") != "Begin here" || S(rows[1], "id") != "reply-0" || S(older, "before") != "" {
+	if err != nil || len(rows) != 4 || S(rows[0], "text") != "Begin here" || S(rows[1], "id") != "reasoning" || S(rows[2], "id") != "reply-0" || S(older, "before") != "" {
 		t.Fatalf("bad older entries: %#v; error: %v", older, err)
+	}
+	legacy, err := app.claudeWorkflowAgentTranscript(sid, "target")
+	if err != nil || len(legacy) != claudeAgentTimelineRows+3 || S(legacy[1], "id") != "reply-0" {
+		t.Fatalf("legacy transcript must omit thinking rows: %d rows, error: %v", len(legacy), err)
 	}
 	if _, err = app.claudeWorkflowAgentTimeline(sid, "different", S(page, "before")); err == nil {
 		t.Fatal("cursor could be reused for a different agent")

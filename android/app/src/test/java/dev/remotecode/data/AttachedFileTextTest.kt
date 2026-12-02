@@ -43,6 +43,13 @@ class AttachedFileTextTest {
     }
 
     @Test
+    fun onlyRecognizedEscapesAreDecodedInFileNames() {
+        val parsed = attachedFileText("""$header
+- [prefix\\suffix\q\[emoji😀\].txt](<$path>) (42 bytes)""")
+        assertEquals("""prefix\suffix\q[emoji😀].txt""", parsed.files.single().name)
+    }
+
+    @Test
     fun recognizesEnglishHeaderAndKeepsEarlierLegacyTextUntouched() {
         val body = "Draft\r\n\r\n$header\r\nNot an attachment list"
         val parsed = attachedFileText("$body\r\n\r\nAttachments (saved on PC):\r\n- [資料.txt](<$path>) (12 bytes)\r\n")

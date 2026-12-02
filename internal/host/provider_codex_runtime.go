@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	stdmaps "maps"
 	"strings"
 	"time"
 )
@@ -98,20 +99,38 @@ func (p *nativeProvider) interruptCodex(ctx context.Context, sid string, r *nati
 	return nil
 }
 
+var codexPermissionModes = map[string]struct{ approval, sandbox string }{
+	"read-only": {"on-request", "read-only"},
+	"auto":      {"on-request", "workspace-write"},
+	"untrusted": {"untrusted", "workspace-write"},
+	"full":      {"never", "danger-full-access"},
+}
+
+var codexSandboxPolicies = map[string]M{
+	"read-only":          {"type": "readOnly", "networkAccess": false},
+	"workspace-write":    {"type": "workspaceWrite", "writableRoots": []string{}, "networkAccess": false, "excludeTmpdirEnvVar": false, "excludeSlashTmp": false},
+	"danger-full-access": {"type": "dangerFullAccess"},
+}
+
+func providerThreadMode(mode string) M {
+	if profile, ok := codexPermissionModes[mode]; ok {
+		return M{"approvalPolicy": profile.approval, "sandbox": profile.sandbox}
+	}
+	return M{}
+}
+
+func providerTurnMode(mode string) M {
+	if profile, ok := codexPermissionModes[mode]; ok {
+		return M{"approvalPolicy": profile.approval, "sandboxPolicy": stdmaps.Clone(codexSandboxPolicies[profile.sandbox])}
+	}
+	return M{}
+}
+
 func codexModeFromSettings(approval any, sandbox any) string {
-	switch S(providerMap(sandbox), "type") {
-	case "dangerFullAccess":
-		if approval == "never" {
-			return "full"
-		}
-	case "readOnly":
-		return "read-only"
-	case "workspaceWrite":
-		switch approval {
-		case "untrusted":
-			return "untrusted"
-		case "on-request":
-			return "auto"
+	kind := S(providerMap(sandbox), "type")
+	for mode, profile := range codexPermissionModes {
+		if kind == S(codexSandboxPolicies[profile.sandbox], "type") && (mode == "read-only" || approval == profile.approval) {
+			return mode
 		}
 	}
 	return ""
@@ -136,58 +155,66 @@ func resumedCodexTurn(ctx context.Context, w *providerWire, reply M) (string, er
 	if S(providerMap(thread["status"]), "type") != "active" || S(thread, "id") == "" {
 		return "", nil
 	}
-	id := S(thread, "id")
-	page, err := w.request(ctx, "thread/turns/list", M{"threadId": id, "limit": 1, "sortDirection": "desc", "itemsView": "notLoaded"})
-	if err == nil {
-		return activeCodexTurn(page["data"]), nil
+	turns, _, err := w.readCodexTurnPage(ctx, S(thread, "id"), "notLoaded", 1, true)
+	return activeCodexTurn(turns), err
+}
+
+func (w *providerWire) readCodexThread(ctx context.Context, id string, includeTurns bool) (M, error) {
+	result, err := w.request(ctx, "thread/read", M{"threadId": id, "includeTurns": includeTurns})
+	return providerMap(result["thread"]), err
+}
+
+func (w *providerWire) readCodexTurnPage(ctx context.Context, id, itemsView string, limit int, fallback bool) (turns []M, paged bool, err error) {
+	page, err := w.request(ctx, "thread/turns/list", M{"threadId": id, "limit": limit, "sortDirection": "desc", "itemsView": itemsView})
+	if !fallback || !providerUnsupported(err) {
+		return providerRows(page["data"]), true, err
 	}
-	if !providerUnsupported(err) {
-		return "", err
+	legacy, err := w.readCodexThread(ctx, id, true)
+	return providerRows(legacy["turns"]), false, err
+}
+
+func (w *providerWire) readCodexPages(ctx context.Context, method, description string, params M, consume func([]any) bool) error {
+	seen := map[string]bool{}
+	for {
+		page, err := w.request(ctx, method, params)
+		if err != nil {
+			return err
+		}
+		cursor := S(page, "nextCursor")
+		if consume(array(page["data"])) || cursor == "" {
+			return nil
+		}
+		if seen[cursor] {
+			return fmt.Errorf("Codex %s pagination did not advance", description)
+		}
+		seen[cursor] = true
+		params["cursor"] = cursor
 	}
-	legacy, err := w.request(ctx, "thread/read", M{"threadId": id, "includeTurns": true})
-	return activeCodexTurn(providerMap(legacy["thread"])["turns"]), err
 }
 
 func waitCodexIdle(ctx context.Context, idle func() (bool, error)) error {
 	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
-	ticker := time.NewTicker(50 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		if ready, err := idle(); ready || err != nil {
-			return err
-		}
-		select {
-		case <-ctx.Done():
-			return fmt.Errorf("Waiting for Codex to finish stopping: %w", ctx.Err())
-		case <-ticker.C:
-		}
+	var err error
+	outcome, _ := pollUntil[struct{}](ctx.Done(), nil, 50*time.Millisecond, 0, true, func(bool) bool {
+		var ready bool
+		ready, err = idle()
+		return ready || err != nil
+	})
+	if outcome == pollCancelled {
+		return fmt.Errorf("Waiting for Codex to finish stopping: %w", ctx.Err())
 	}
+	return err
 }
 
-func codexCommandText(prefix, name, args string) string {
+func providerCommandText(prefix, name, args string) string {
 	if args == "" {
 		return prefix + name
 	}
 	return prefix + name + " " + args
 }
 
-func (p *nativeProvider) runCodexCommand(ctx context.Context, rec *Record, name, args string) error {
-	if name != "review" && name != "compact" {
-		return p.send(ctx, rec, M{"text": codexCommandText("$", name, args)})
-	}
-	r, err := p.ensure(ctx, rec)
-	if err != nil {
-		return err
-	}
-	r.codexPromptMu.Lock()
-	defer r.codexPromptMu.Unlock()
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	sid := S(rec.Info, "id")
-	p.store.Add(sid, M{"kind": "user", "text": codexCommandText("/", name, args)})
-	p.store.Update(sid, M{"status": "running"}, true)
+func (p *nativeProvider) sendCodexTurnCommand(ctx context.Context, sid string, r *nativeSession, name, args string) error {
 	method := "thread/compact/start"
 	params := M{"threadId": r.External()}
 	if name == "review" {
@@ -227,7 +254,6 @@ func (p *nativeProvider) configureCodexFastMode(ctx context.Context, rec *Record
 		return err
 	}
 	sid := S(rec.Info, "id")
-	var tier any
 	if on {
 		if current := p.store.Get(sid); current != nil {
 			rec = current
@@ -235,11 +261,33 @@ func (p *nativeProvider) configureCodexFastMode(ctx context.Context, rec *Record
 		if err := p.requireCodexFastMode(ctx, S(rec.Info, "model")); err != nil {
 			return err
 		}
-		tier = "priority"
 	}
-	if _, err := r.Wire().request(ctx, "thread/settings/update", M{"threadId": r.External(), "serviceTier": tier}); err != nil {
+	if _, err := r.Wire().request(ctx, "thread/settings/update", M{"threadId": r.External(), "serviceTier": codexServiceTier(on)}); err != nil {
 		return err
 	}
 	p.store.Update(sid, M{"fastMode": on}, false)
 	return nil
+}
+
+func codexServiceTier(fast bool) any {
+	if fast {
+		return "priority"
+	}
+	return nil
+}
+
+func applyCodexModelSettings(patch, settings M, model string) {
+	if model != "" {
+		patch["model"] = model
+	}
+	if tier, ok := settings["serviceTier"]; ok {
+		patch["fastMode"], patch["serviceTier"] = tier == "priority", tier
+	}
+}
+
+func codexActiveStatus(state M) string {
+	if len(array(state["activeFlags"])) > 0 {
+		return "waiting"
+	}
+	return "running"
 }

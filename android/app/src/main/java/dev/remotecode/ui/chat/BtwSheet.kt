@@ -1,6 +1,10 @@
 package dev.remotecode.ui.chat
 
+import dev.remotecode.ui.common.AppModalBottomSheet
+import dev.remotecode.ui.common.runUiRequest
+import dev.remotecode.ui.common.ButtonIconLabel
 import dev.remotecode.R
+import dev.remotecode.ui.common.copyPlainText
 import dev.remotecode.i18n.appString
 import androidx.compose.ui.res.stringResource
 
@@ -42,12 +46,10 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -64,7 +66,6 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import dev.remotecode.RemoteCodeApp
 import dev.remotecode.data.BtwItem
-import dev.remotecode.ui.common.hapticArea
 import dev.remotecode.ui.common.rememberHaptics
 import kotlinx.coroutines.launch
 
@@ -91,18 +92,85 @@ fun BtwSheet(sessionId: String, initial: String?, onDismiss: () -> Unit, onUseIn
     var asked by rememberSaveable { mutableStateOf(false) }
     val list = rememberLazyListState()
 
+    fun remove(itemId: String? = null) = scope.launch { runCatching { repo.removeBtw(sessionId, itemId) } }
+
     fun ask(q: String) {
         val question = q.trim()
         if (question.isEmpty()) return
         haptics.confirm()
         error = null
         scope.launch {
-            try {
+            runUiRequest(R.string.chat_btw_sheet_016, catchCancellation = true, onError = {
+                error = it
+                if (text.isBlank()) text = question
+            }) {
                 repo.askBtw(sessionId, question)
                 if (text.trim() == question) text = ""
-            } catch (e: Exception) {
-                error = e.message ?: appString(R.string.chat_btw_sheet_016)
-                if (text.isBlank()) text = question
+            }
+        }
+    }
+
+    @Composable
+    fun BtwTurnView(item: BtwItem) {
+        val removeTurn = { haptics.tick(); remove(item.id); Unit }
+        Column(Modifier.fillMaxWidth().animateContentSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
+                Surface(
+                    shape = RoundedCornerShape(20.dp, 20.dp, 6.dp, 20.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    modifier = Modifier.widthIn(max = 320.dp),
+                ) {
+                    ChatSelectionContainer {
+                        Text(item.question, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp))
+                    }
+                }
+            }
+            when (item.status) {
+                "pending" -> Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(start = 4.dp)) {
+                    LoadingIndicator(Modifier.size(28.dp))
+                    Spacer(Modifier.size(8.dp))
+                    Box(Modifier.weight(1f)) {
+                        if (item.response.isNullOrEmpty()) {
+                            Text(stringResource(R.string.chat_btw_sheet_008), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        } else ChatSelectionContainer { Text(item.response, style = MaterialTheme.typography.bodyLarge) }
+                    }
+                    IconButton(onClick = removeTurn) { Icon(Icons.Rounded.Close, stringResource(R.string.chat_btw_sheet_007)) }
+                }
+                "error" -> Column(Modifier.padding(start = 4.dp)) {
+                    item.response?.takeIf { it.isNotEmpty() }?.let { MarkdownText(it) }
+                    Row(verticalAlignment = Alignment.Top) {
+                        Icon(Icons.Rounded.ErrorOutline, null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.error)
+                        Spacer(Modifier.size(8.dp))
+                        Text(item.error ?: stringResource(R.string.chat_btw_sheet_006), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error)
+                    }
+                    Row {
+                        TextButton(onClick = { remove(item.id); ask(item.question) }) { ButtonIconLabel(Icons.Rounded.Refresh, stringResource(R.string.chat_btw_sheet_005), spacing = 4.dp) }
+                        TextButton(onClick = removeTurn) { Text(stringResource(R.string.chat_btw_sheet_001)) }
+                    }
+                }
+                else -> Column {
+                    if (item.synthetic) {
+                        Text(
+                            stringResource(R.string.chat_btw_sheet_004),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 4.dp),
+                        )
+                    } else {
+                        MarkdownText(item.response.orEmpty())
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (!item.synthetic) IconButton(onClick = {
+                            context.copyPlainText(appString(R.string.chat_btw_sheet_012), item.response.orEmpty())
+                            haptics.tick()
+                        }) { Icon(Icons.Rounded.ContentCopy, stringResource(R.string.chat_btw_sheet_003), Modifier.size(20.dp)) }
+                        TextButton(onClick = { onUseInChat(item.question) }) {
+                            ButtonIconLabel(Icons.AutoMirrored.Rounded.Reply, stringResource(R.string.chat_btw_sheet_002), spacing = 4.dp)
+                        }
+                        Spacer(Modifier.weight(1f))
+                        IconButton(onClick = removeTurn) { Icon(Icons.Rounded.DeleteOutline, stringResource(R.string.chat_btw_sheet_001), Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant) }
+                    }
+                }
             }
         }
     }
@@ -118,18 +186,14 @@ fun BtwSheet(sessionId: String, initial: String?, onDismiss: () -> Unit, onUseIn
         if (items.isNotEmpty()) list.animateScrollToItem(items.size - 1)
     }
 
-    ModalBottomSheet(
-        modifier = hapticArea(),
-        onDismissRequest = onDismiss,
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-    ) {
+    AppModalBottomSheet(onDismiss) {
         Column(Modifier.fillMaxHeight(0.92f).navigationBarsPadding().imePadding()) {
             Row(Modifier.padding(start = 20.dp, end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Rounded.QuestionAnswer, null, tint = MaterialTheme.colorScheme.primary)
                 Spacer(Modifier.size(10.dp))
                 Text(stringResource(R.string.chat_btw_sheet_015), style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
                 if (items.isNotEmpty()) {
-                    TextButton(onClick = haptics.tick { scope.launch { runCatching { repo.removeBtw(sessionId) } } }) { Text(stringResource(R.string.chat_btw_sheet_014)) }
+                    TextButton(onClick = haptics.tick { remove() }) { Text(stringResource(R.string.chat_btw_sheet_014)) }
                 }
             }
             LazyColumn(
@@ -153,20 +217,7 @@ fun BtwSheet(sessionId: String, initial: String?, onDismiss: () -> Unit, onUseIn
                     }
                 }
                 items(items, key = { it.id }) { item ->
-                    BtwTurnView(
-                        item,
-                        onCopy = {
-                            val cm = context.getSystemService(android.content.ClipboardManager::class.java)
-                            cm?.setPrimaryClip(android.content.ClipData.newPlainText(appString(R.string.chat_btw_sheet_012), item.response.orEmpty()))
-                            haptics.tick()
-                        },
-                        onRetry = {
-                            scope.launch { runCatching { repo.removeBtw(sessionId, item.id) } }
-                            ask(item.question)
-                        },
-                        onUseInChat = { onUseInChat(item.question) },
-                        onRemove = { haptics.tick(); scope.launch { runCatching { repo.removeBtw(sessionId, item.id) } } },
-                    )
+                    BtwTurnView(item)
                 }
             }
             error?.let {
@@ -191,69 +242,6 @@ fun BtwSheet(sessionId: String, initial: String?, onDismiss: () -> Unit, onUseIn
                     modifier = Modifier.size(48.dp),
                 ) {
                     if (pending) LoadingIndicator(Modifier.size(26.dp)) else Icon(Icons.Rounded.ArrowUpward, stringResource(R.string.chat_btw_sheet_009))
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun BtwTurnView(item: BtwItem, onCopy: () -> Unit, onRetry: () -> Unit, onUseInChat: () -> Unit, onRemove: () -> Unit) {
-    Column(Modifier.fillMaxWidth().animateContentSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
-            Surface(
-                shape = RoundedCornerShape(20.dp, 20.dp, 6.dp, 20.dp),
-                color = MaterialTheme.colorScheme.secondaryContainer,
-                modifier = Modifier.widthIn(max = 320.dp),
-            ) {
-                ChatSelectionContainer {
-                    Text(item.question, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp))
-                }
-            }
-        }
-        when (item.status) {
-            "pending" -> Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(start = 4.dp)) {
-                LoadingIndicator(Modifier.size(28.dp))
-                Spacer(Modifier.size(8.dp))
-                Box(Modifier.weight(1f)) {
-                    if (item.response.isNullOrEmpty()) {
-                        Text(stringResource(R.string.chat_btw_sheet_008), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    } else ChatSelectionContainer { Text(item.response, style = MaterialTheme.typography.bodyLarge) }
-                }
-                IconButton(onClick = onRemove) { Icon(Icons.Rounded.Close, stringResource(R.string.chat_btw_sheet_007)) }
-            }
-            "error" -> Column(Modifier.padding(start = 4.dp)) {
-                item.response?.takeIf { it.isNotEmpty() }?.let { MarkdownText(it) }
-                Row(verticalAlignment = Alignment.Top) {
-                    Icon(Icons.Rounded.ErrorOutline, null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.error)
-                    Spacer(Modifier.size(8.dp))
-                    Text(item.error ?: stringResource(R.string.chat_btw_sheet_006), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error)
-                }
-                Row {
-                    TextButton(onClick = onRetry) { Icon(Icons.Rounded.Refresh, null, Modifier.size(18.dp)); Spacer(Modifier.size(4.dp)); Text(stringResource(R.string.chat_btw_sheet_005)) }
-                    TextButton(onClick = onRemove) { Text(stringResource(R.string.chat_btw_sheet_001)) }
-                }
-            }
-            else -> Column {
-                if (item.synthetic) {
-                    Text(
-                        stringResource(R.string.chat_btw_sheet_004),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(horizontal = 4.dp),
-                    )
-                } else {
-                    MarkdownText(item.response.orEmpty())
-                }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    if (!item.synthetic) IconButton(onClick = onCopy) { Icon(Icons.Rounded.ContentCopy, stringResource(R.string.chat_btw_sheet_003), Modifier.size(20.dp)) }
-                    TextButton(onClick = onUseInChat) {
-                        Icon(Icons.AutoMirrored.Rounded.Reply, null, Modifier.size(18.dp))
-                        Spacer(Modifier.size(4.dp))
-                        Text(stringResource(R.string.chat_btw_sheet_002))
-                    }
-                    Spacer(Modifier.weight(1f))
-                    IconButton(onClick = onRemove) { Icon(Icons.Rounded.DeleteOutline, stringResource(R.string.chat_btw_sheet_001), Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant) }
                 }
             }
         }

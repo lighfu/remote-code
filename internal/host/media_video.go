@@ -33,16 +33,15 @@ func retainSentVideo(dataDir, id string) {
 		return
 	}
 	path := string(decoded)
-	if !filepath.IsAbs(path) || mediaVideos[strings.ToLower(filepath.Ext(path))] == "" {
+	if !filepath.IsAbs(path) || mediaKind(strings.ToLower(filepath.Ext(path))) != "video" {
 		return
 	}
-	source, err := os.Open(path)
+	source, info, err := openRegularFile(path, os.ErrInvalid, nil)
 	if err != nil {
 		return
 	}
 	defer source.Close()
-	info, err := source.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > mediaVideoLimit {
+	if info.Size() <= 0 || info.Size() > mediaVideoLimit {
 		return
 	}
 	target := sentVideoFile(dataDir, path)

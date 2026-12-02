@@ -4,6 +4,7 @@ data class AttachedFileReference(val name: String, val path: String, val size: L
 data class AttachedFileText(val text: String, val files: List<AttachedFileReference> = emptyList())
 
 private val ATTACHMENTS_HEADERS = listOf("添付ファイル（PC に保存済み）:", "Attachments (saved on PC):")
+private val escapedAttachmentName = Regex("""\\([\\\[\]])""")
 
 /** サーバーが付加した添付一覧だけを分離する。 */
 fun attachedFileText(original: String): AttachedFileText {
@@ -39,14 +40,7 @@ private fun attachedFileLine(line: String): AttachedFileReference? {
     // 通常の Markdown 一覧を添付と誤認しない。
     val bucket = path.substringAfterLast("/attachments/", "").substringBefore('/')
     if (bucket.length != 36 || bucket.any { it !in "0123456789abcdefABCDEF-" } || !path.contains("/attachments/$bucket/file/")) return null
-    val rawName = line.substring(3, nameEnd)
-    val name = buildString {
-        var index = 0
-        while (index < rawName.length) {
-            if (rawName[index] == '\\' && index + 1 < rawName.length && rawName[index + 1] in "\\[]") index++
-            append(rawName[index++])
-        }
-    }
+    val name = line.substring(3, nameEnd).replace(escapedAttachmentName) { it.groupValues[1] }
     if (name.isBlank() || name.any { it.code < 32 }) return null
     return AttachedFileReference(name, path, size)
 }

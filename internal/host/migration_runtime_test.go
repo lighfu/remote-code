@@ -90,3 +90,37 @@ func TestQuickTunnelWatchReportsProcessExitAndLeavesTunnelOnServerStop(t *testin
 		t.Fatal("stopping the server must not start another tunnel")
 	}
 }
+
+func TestPollUntilPreservesImmediateProbeAndTimeout(t *testing.T) {
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+	matched, _ := pollUntil[struct{}](cancelled.Done(), nil, time.Hour, 0, true, func(initial bool) bool {
+		return initial
+	})
+	if matched != pollMatched {
+		t.Fatalf("immediate probe outcome = %v", matched)
+	}
+	deadline, stop := context.WithTimeout(t.Context(), 2*time.Second)
+	defer stop()
+	timedOut, _ := pollUntil[struct{}](deadline.Done(), nil, time.Hour, time.Millisecond, false, func(bool) bool {
+		t.Fatal("unexpected probe before the first tick")
+		return false
+	})
+	if timedOut != pollTimedOut {
+		t.Fatalf("timeout outcome = %v", timedOut)
+	}
+}
+
+func TestPollUntilWakesOnRefresh(t *testing.T) {
+	refresh := make(chan struct{}, 1)
+	refresh <- struct{}{}
+	result, _ := pollUntilWake[struct{}](t.Context().Done(), nil, refresh, time.Hour, time.Second, false, func(initial bool) bool {
+		if initial {
+			t.Fatal("a refresh should not be treated as the initial probe")
+		}
+		return true
+	})
+	if result != pollMatched {
+		t.Fatalf("refresh outcome = %v", result)
+	}
+}

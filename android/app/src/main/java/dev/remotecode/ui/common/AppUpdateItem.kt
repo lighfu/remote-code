@@ -13,23 +13,20 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.SegmentedListItem
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import androidx.lifecycle.repeatOnLifecycle
 import dev.remotecode.RemoteCodeApp
 import dev.remotecode.data.AppUpdateInfo
 import dev.remotecode.data.ConnectionIdentity
@@ -38,15 +35,12 @@ import dev.remotecode.data.connectionIdentity
 import dev.remotecode.update.AppUpdater
 import dev.remotecode.update.updateAvailable
 import dev.remotecode.update.usableUpdate
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.File
 
@@ -66,8 +60,7 @@ private data class UpdateSnapshot(val source: ConnectionIdentity? = null, val st
 private class AppUpdateController(private val app: RemoteCodeApp) {
     val snapshot = MutableStateFlow(UpdateSnapshot())
     private var target: ServerConfig? = null
-    private var checkJob: Job? = null
-    private var updateJob: Job? = null
+    private var work: Job? = null
     @Volatile private var generation = 0
 
     fun select(server: ServerConfig?) {
@@ -75,8 +68,7 @@ private class AppUpdateController(private val app: RemoteCodeApp) {
         target = server
         if (snapshot.value.source == identity) return
         generation++
-        checkJob?.cancel()
-        updateJob?.cancel()
+        work?.cancel()
         snapshot.value = UpdateSnapshot(identity)
     }
 
@@ -85,52 +77,53 @@ private class AppUpdateController(private val app: RemoteCodeApp) {
     }
 
     fun check(userAction: Boolean = false) {
-        if (checkJob?.isActive == true || updateJob?.isActive == true) return
-        val server = target ?: return
-        val ticket = generation
-        val previous = snapshot.value.state
-        if (previous !is UpdateState.Available && !(previous is UpdateState.Error && previous.userAction)) publish(ticket, UpdateState.Checking)
-        checkJob = app.scope.launch(Dispatchers.Main.immediate) {
-            try {
-                val info = app.repository.api.appUpdate(expectedServer = server)
-                val installedSha = AppUpdater.installedSha256(app)
-                val installedCode = app.packageManager.getPackageInfo(app.packageName, 0).longVersionCode
-                publish(ticket, when {
-                    !usableUpdate(info) -> UpdateState.NoApk
-                    updateAvailable(info, installedSha, installedCode) -> UpdateState.Available(info)
-                    else -> UpdateState.Latest
-                })
-            } catch (e: CancellationException) { throw e }
-            catch (e: Exception) {
-                // 通信失敗でも既存の更新案内を残す。
-                if (previous !is UpdateState.Available) publish(ticket, UpdateState.Error(e.message ?: appString(R.string.screen_app_update_item_001), userAction || previous is UpdateState.Error && previous.userAction))
-            }
-        }
+        if (work?.isActive != true) target?.let { start(it, userAction) }
     }
 
     fun update() {
-        if (updateJob?.isActive == true) return
         val info = (snapshot.value.state as? UpdateState.Available)?.info ?: return
         val server = target ?: return
         if (app.repository.api.server?.connectionIdentity() != server.connectionIdentity()) return
-        checkJob?.cancel()
+        work?.cancel()
+        start(server, userAction = true, install = info)
+    }
+
+    private fun start(server: ServerConfig, userAction: Boolean, install: AppUpdateInfo? = null) {
         val ticket = generation
-        publish(ticket, UpdateState.Downloading(0f))
-        updateJob = app.scope.launch(Dispatchers.Main.immediate) {
+        val previous = snapshot.value.state
+        val keepNotice = install == null && previous is UpdateState.Available
+        val userError = install == null && previous is UpdateState.Error && previous.userAction
+        if (install != null) publish(ticket, UpdateState.Downloading(0f))
+        else if (!keepNotice && !userError) publish(ticket, UpdateState.Checking)
+        work = app.scope.launch(Dispatchers.Main.immediate) {
             // 接続先ごとに APK の保存先を分ける。
             var file: File? = null
-            try {
+            runUiRequest(onError = { e ->
+                if (!keepNotice) {
+                    val label = if (install == null) R.string.screen_app_update_item_001 else R.string.screen_app_update_item_003
+                    publish(ticket, UpdateState.Error(e.message ?: appString(label), userAction || userError))
+                }
+            }, onComplete = { file?.delete() }) {
+                if (install == null) {
+                    val info = app.repository.api.appUpdate(expectedServer = server)
+                    val installedSha = AppUpdater.installedSha256(app)
+                    val installedCode = app.packageManager.getPackageInfo(app.packageName, 0).longVersionCode
+                    publish(ticket, when {
+                        !usableUpdate(info) -> UpdateState.NoApk
+                        updateAvailable(info, installedSha, installedCode) -> UpdateState.Available(info)
+                        else -> UpdateState.Latest
+                    })
+                    return@runUiRequest
+                }
                 val temporary = File.createTempFile("app-update-", ".apk", app.cacheDir)
                 file = temporary
                 val hash = app.repository.api.downloadApk(temporary, { progress -> publish(ticket, UpdateState.Downloading(progress.coerceIn(0f, 1f))) }, expectedServer = server)
                 currentCoroutineContext().ensureActive()
                 if (generation != ticket || app.repository.api.server?.connectionIdentity() != server.connectionIdentity()) return@launch
-                if (!hash.equals(info.sha256, ignoreCase = true)) throw IllegalStateException(appString(R.string.screen_app_update_item_002))
+                if (!hash.equals(install.sha256, ignoreCase = true)) throw IllegalStateException(appString(R.string.screen_app_update_item_002))
                 publish(ticket, UpdateState.Installing)
                 AppUpdater.install(app, temporary)
-            } catch (e: CancellationException) { throw e }
-            catch (e: Exception) { publish(ticket, UpdateState.Error(e.message ?: appString(R.string.screen_app_update_item_003), true)) }
-            finally { file?.delete() }
+            }
         }
     }
 }
@@ -149,49 +142,29 @@ fun AppUpdateItem(connected: Boolean, onlyWhenAvailable: Boolean = false, modifi
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
 
-    DisposableEffect(identity, connected, lifecycleOwner) {
-        val observer = LifecycleEventObserver { _, event ->
-            if (connected && event == Lifecycle.Event.ON_RESUME) {
-                updateController.select(server)
-                updateController.check()
-            }
+    if (connected) key(identity, lifecycleOwner) {
+        val resumeServer = remember { server }
+        LifecycleEventEffect(Lifecycle.Event.ON_RESUME, lifecycleOwner) {
+            updateController.select(resumeServer)
+            updateController.check()
         }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     LaunchedEffect(identity, connected, lifecycleOwner) {
         updateController.select(server)
-        if (connected) lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            while (isActive) {
-                updateController.check()
-                delay(60_000)
-            }
-        }
+        if (connected) lifecycleOwner.lifecycle.pollWhileStarted(60_000) { updateController.check() }
     }
 
     val active = state is UpdateState.Downloading || state == UpdateState.Installing
     if (onlyWhenAvailable && (!connected && !active || state !is UpdateState.Available && !active && !(state is UpdateState.Error && state.userAction))) return
 
-    SegmentedListItem(
-        onClick = {
-            when (state) {
-                is UpdateState.Available -> {
-                    if (!AppUpdater.canInstall(context)) {
-                        AppUpdater.openInstallPermission(context)
-                        Toast.makeText(context, appString(R.string.screen_app_update_item_004), Toast.LENGTH_LONG).show()
-                    } else updateController.update()
-                }
-                is UpdateState.Downloading, UpdateState.Installing, UpdateState.Checking -> Unit
-                else -> updateController.check(userAction = true)
-            }
-        },
+    SettingsSegment(
+        title = appString(if (onlyWhenAvailable) R.string.screen_app_update_item_014 else R.string.screen_app_update_item_015),
+        leading = { Icon(Icons.Rounded.SystemUpdate, null) },
         enabled = connected || active,
         modifier = modifier,
-        shapes = ListItemDefaults.segmentedShapes(0, 1),
-        colors = ListItemDefaults.segmentedColors(containerColor = if (state is UpdateState.Available || active) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainer),
-        leadingContent = { Icon(Icons.Rounded.SystemUpdate, null) },
-        supportingContent = {
+        prominent = state is UpdateState.Available || active,
+        supporting = {
             when (state) {
                 UpdateState.Checking -> Text(if (connected) appString(R.string.screen_app_update_item_005) else appString(R.string.screen_app_update_item_006))
                 UpdateState.Latest -> Text(stringResource(R.string.screen_app_update_item_007))
@@ -205,7 +178,18 @@ fun AppUpdateItem(connected: Boolean, onlyWhenAvailable: Boolean = false, modifi
                 is UpdateState.Error -> Text(stringResource(R.string.screen_app_update_item_013, state.message), color = MaterialTheme.colorScheme.error)
             }
         },
-    ) { Text(if (onlyWhenAvailable) appString(R.string.screen_app_update_item_014) else appString(R.string.screen_app_update_item_015)) }
+    ) {
+        when (state) {
+            is UpdateState.Available -> {
+                if (!AppUpdater.canInstall(context)) {
+                    AppUpdater.openInstallPermission(context)
+                    Toast.makeText(context, appString(R.string.screen_app_update_item_004), Toast.LENGTH_LONG).show()
+                } else updateController.update()
+            }
+            is UpdateState.Downloading, UpdateState.Installing, UpdateState.Checking -> Unit
+            else -> updateController.check(userAction = true)
+        }
+    }
 }
 
-private fun appVersion(context: Context): String = runCatching { context.packageManager.getPackageInfo(context.packageName, 0).versionName }.getOrNull() ?: "?"
+internal fun appVersion(context: Context): String = runCatching { context.packageManager.getPackageInfo(context.packageName, 0).versionName }.getOrNull() ?: "?"

@@ -15,10 +15,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
-import androidx.compose.material3.ListItemDefaults
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.RadioButton
-import androidx.compose.material3.SegmentedListItem
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -33,6 +30,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import dev.remotecode.R
+import dev.remotecode.ui.common.SettingsSegment
 import java.util.Locale
 
 private fun languageName(tag: String): String = Locale.forLanguageTag(if (tag == "zh-CN") "zh-Hans" else tag).let { it.getDisplayName(it) }
@@ -50,20 +48,16 @@ fun LanguageSettingsItem() {
     val automatic = stringResource(R.string.locale_automatic)
     val systemName = configuration.locales[0]?.let { it.getDisplayName(it) }.orEmpty()
 
-    SegmentedListItem(
-        onClick = {
-            if (Build.VERSION.SDK_INT >= 33) expanded = true
-            else runCatching { context.startActivity(Intent(Settings.ACTION_LOCALE_SETTINGS)) }
-                .onFailure { Toast.makeText(context, appString(R.string.locale_open_failed), Toast.LENGTH_SHORT).show() }
-        },
-        shapes = ListItemDefaults.segmentedShapes(0, 1),
-        colors = ListItemDefaults.segmentedColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
-        leadingContent = { Icon(Icons.Rounded.Language, null) },
-        supportingContent = {
+    SettingsSegment(title, leading = { Icon(Icons.Rounded.Language, null) },
+        supporting = {
             Text(if (Build.VERSION.SDK_INT >= 33) if (currentTag.isEmpty()) automatic else languageName(selected.ifEmpty { currentTag })
             else stringResource(R.string.locale_system_hint) + " · " + systemName)
         },
-    ) { Text(title) }
+    ) {
+        if (Build.VERSION.SDK_INT >= 33) expanded = true
+        else runCatching { context.startActivity(Intent(Settings.ACTION_LOCALE_SETTINGS)) }
+            .onFailure { Toast.makeText(context, appString(R.string.locale_open_failed), Toast.LENGTH_SHORT).show() }
+    }
 
     if (expanded && Build.VERSION.SDK_INT >= 33) {
         AlertDialog(

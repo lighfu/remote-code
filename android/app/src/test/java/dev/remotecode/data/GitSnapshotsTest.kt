@@ -65,7 +65,7 @@ class GitSnapshotsTest {
                 val started = CompletableDeferred<Unit>(); val response = CompletableDeferred<GitStatus>()
                 val read = async { snapshots.load("id", pc, "project", true, { true }) { started.complete(Unit); response.await() } }
                 started.await()
-                if (remove) snapshots.forget("id") else snapshots.clear()
+                if (remove) snapshots.forget("id") else snapshots.reset(dropValues = true)
                 response.complete(GitStatus(isRepo = true, branch = "stale")); read.await()
                 assertFalse(snapshots.values.value.containsKey("id"))
             }

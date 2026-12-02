@@ -62,31 +62,27 @@ func desktopButton(flags uint32) desktopWinEvent {
 	return desktopWinEvent{mouse: desktopMouseEvent{flags: flags}}
 }
 
+func desktopPixelOffset(x, y float64, size image.Point) image.Point {
+	return image.Pt(int(math.Round(x*float64(size.X-1))), int(math.Round(y*float64(size.Y-1))))
+}
+
 func desktopMove(target, virtual image.Rectangle, monitors []desktopDisplay, x, y float64) (desktopWinEvent, error) {
 	if !(x >= 0 && x <= 1 && y >= 0 && y <= 1) {
 		return desktopWinEvent{}, errors.New("pointer position outside display")
 	}
-	p := image.Pt(int(math.Round(x*float64(target.Dx()-1))), int(math.Round(y*float64(target.Dy()-1)))).Add(target.Min)
-	for _, monitor := range monitors {
-		if p.In(monitorRectangle(monitor)) {
-			// Windows bins 0..65535 into physical pixels of the virtual screen.
-			// Aim at the pixel center so the left edge of a monitor maps exactly.
-			center := func(offset, length int) int32 {
-				return int32((2*int64(offset) + 1) * 65536 / (2 * int64(length)))
-			}
-			return desktopWinEvent{mouse: desktopMouseEvent{
-				x: center(p.X-virtual.Min.X, virtual.Dx()), y: center(p.Y-virtual.Min.Y, virtual.Dy()),
-				flags: mouseMove | mouseAbsolute | mouseVirtual | mouseNoCoalesce,
-			}}, nil
-		}
+	p := target.Min.Add(desktopPixelOffset(x, y, target.Size()))
+	if !slices.ContainsFunc(monitors, func(m desktopDisplay) bool { return p.In(monitorRectangle(m)) }) {
+		return desktopWinEvent{}, &HTTPError{http.StatusUnprocessableEntity, "Pointer is between displays"}
 	}
-	return desktopWinEvent{}, &HTTPError{http.StatusUnprocessableEntity, "Pointer is between displays"}
-}
-
-var desktopKeyCodes = map[string]uint16{
-	"enter": 0x0d, "tab": 0x09, "backspace": 0x08, "escape": 0x1b,
-	"left": 0x25, "up": 0x26, "right": 0x27, "down": 0x28, "delete": 0x2e,
-	"printScreen": 0x2c,
+	// Windows bins 0..65535 into physical pixels of the virtual screen.
+	// Aim at the pixel center so the left edge of a monitor maps exactly.
+	center := func(offset, length int) int32 {
+		return int32((2*int64(offset) + 1) * 65536 / (2 * int64(length)))
+	}
+	return desktopWinEvent{mouse: desktopMouseEvent{
+		x: center(p.X-virtual.Min.X, virtual.Dx()), y: center(p.Y-virtual.Min.Y, virtual.Dy()),
+		flags: mouseMove | mouseAbsolute | mouseVirtual | mouseNoCoalesce,
+	}}, nil
 }
 
 func desktopKeyboardEvents(input desktopInput) ([]desktopWinEvent, error) {
@@ -117,13 +113,20 @@ func desktopKeyboardEvents(input desktopInput) ([]desktopWinEvent, error) {
 	return []desktopWinEvent{desktopKey(vk, 0, flags), desktopKey(vk, 0, flags|winKeyUp)}, nil
 }
 
-func desktopInputEvents(input desktopInput, monitors []desktopDisplay) ([]desktopWinEvent, error) {
+func desktopInputEvents(input desktopInput, monitors []desktopDisplay, cursor *image.Point) ([]desktopWinEvent, error) {
 	if input.Type == "cursorDragEnd" {
 		return []desktopWinEvent{desktopButton(mouseLeftUp)}, nil
 	}
 	target, virtual, err := desktopRectangles(monitors, input.Display)
 	if err != nil {
 		return nil, err
+	}
+	if cursor != nil {
+		keepalive := input.stationaryDrag()
+		input, err = desktopTouchpadInput(input, monitors, target, *cursor)
+		if err != nil || keepalive {
+			return nil, err
+		}
 	}
 	if input.Type == "key" || input.Type == "text" {
 		return desktopKeyboardEvents(input)
@@ -170,18 +173,14 @@ func desktopInputEvents(input desktopInput, monitors []desktopDisplay) ([]deskto
 
 // Convert touchpad deltas from the real cursor position while staying on a
 // visible monitor. Windows virtual desktops can have gaps and negative origins.
-func desktopTouchpadInput(in desktopInput, monitors []desktopDisplay, cursor image.Point) (desktopInput, error) {
-	target, _, err := desktopRectangles(monitors, in.Display)
-	if err != nil {
-		return in, err
-	}
+func desktopTouchpadInput(in desktopInput, monitors []desktopDisplay, target image.Rectangle, cursor image.Point) (desktopInput, error) {
 	if !cursor.In(target) {
 		if in.Type != "moveBy" {
 			return in, &HTTPError{http.StatusUnprocessableEntity, "Move the pointer onto the selected display first"}
 		}
 		cursor = target.Min.Add(target.Size().Div(2))
 	}
-	next := cursor.Add(image.Pt(int(math.Round(in.X*float64(target.Dx()-1))), int(math.Round(in.Y*float64(target.Dy()-1)))))
+	next := cursor.Add(desktopPixelOffset(in.X, in.Y, target.Size()))
 	var end image.Point
 	distance := math.Inf(1)
 	for _, d := range monitors {
@@ -195,25 +194,17 @@ func desktopTouchpadInput(in desktopInput, monitors []desktopDisplay, cursor ima
 			end, distance = p, squared
 		}
 	}
-	normalized := func(p image.Point) (float64, float64) {
-		return float64(p.X-target.Min.X) / float64(max(1, target.Dx()-1)), float64(p.Y-target.Min.Y) / float64(max(1, target.Dy()-1))
-	}
-	in.X, in.Y = normalized(cursor)
+	in.X, in.Y = desktopNormalizedPoint(cursor, target)
 	switch in.Type {
 	case "moveBy", "cursorDragMove":
 		in.Type = "move"
-		in.X, in.Y = normalized(end)
+		in.X, in.Y = desktopNormalizedPoint(end, target)
 	case "cursorDragBy":
 		in.Type = "drag"
-		in.EndX, in.EndY = normalized(end)
-	case "cursorClick":
-		in.Type = "click"
-	case "cursorDoubleClick":
-		in.Type = "doubleClick"
-	case "cursorRightClick":
-		in.Type = "rightClick"
-	case "cursorScroll":
-		in.Type = "scroll"
+		in.EndX, in.EndY = desktopNormalizedPoint(end, target)
+	case "cursorClick", "cursorDoubleClick", "cursorRightClick", "cursorScroll":
+		action := strings.TrimPrefix(in.Type, "cursor")
+		in.Type = strings.ToLower(action[:1]) + action[1:]
 	}
 	return in, nil
 }
@@ -254,44 +245,38 @@ func desktopPendingReleases(sent []desktopWinEvent) []desktopWinEvent {
 }
 
 func applyDesktopInput(input desktopInput) error {
-	leave, err := enterInteractiveDesktop()
-	if err != nil {
-		return err
-	}
-	defer leave()
-	if input.Type == "cursorDragEnd" {
-		return injectDesktopInput(input, nil)
-	}
-	if input.FrameAt != 0 && input.FrameAt <= desktopPausedAt.Load() {
-		return errDesktopPaused
-	}
-	monitors, err := desktopMonitors()
-	if err != nil {
-		return err
-	}
-	if input.Layout != desktopLayoutID(monitors) {
-		return errDesktopDisplayChanged
-	}
-	if input.Type == "moveBy" || strings.HasPrefix(input.Type, "cursor") {
-		keepalive := input.Type == "cursorDragMove" && input.X == 0 && input.Y == 0
-		var pos struct{ X, Y int32 }
-		ok, _, e := desktopCursorPos.Call(uintptr(unsafe.Pointer(&pos)))
-		if ok == 0 {
-			return fmt.Errorf("cannot locate desktop pointer: %w", e)
+	_, err := withInteractiveDesktop(func() (struct{}, error) {
+		return struct{}{}, applyInteractiveDesktopInput(input)
+	}, nil)
+	return err
+}
+
+func applyInteractiveDesktopInput(input desktopInput) error {
+	var err error
+	var monitors []desktopDisplay
+	var cursor *image.Point
+	if input.Type != "cursorDragEnd" {
+		if input.FrameAt != 0 && input.FrameAt <= desktopPausedAt.Load() {
+			return errDesktopPaused
 		}
-		input, err = desktopTouchpadInput(input, monitors, image.Pt(int(pos.X), int(pos.Y)))
+		monitors, err = desktopMonitors()
 		if err != nil {
 			return err
 		}
-		if keepalive {
-			return nil
+		if input.Layout != desktopLayoutID(monitors) {
+			return errDesktopDisplayChanged
+		}
+		if input.Type == "moveBy" || strings.HasPrefix(input.Type, "cursor") {
+			var pos struct{ X, Y int32 }
+			ok, _, e := desktopCursorPos.Call(uintptr(unsafe.Pointer(&pos)))
+			if ok == 0 {
+				return fmt.Errorf("cannot locate desktop pointer: %w", e)
+			}
+			point := image.Pt(int(pos.X), int(pos.Y))
+			cursor = &point
 		}
 	}
-	return injectDesktopInput(input, monitors)
-}
-
-func injectDesktopInput(input desktopInput, monitors []desktopDisplay) error {
-	events, err := desktopInputEvents(input, monitors)
+	events, err := desktopInputEvents(input, monitors, cursor)
 	if err != nil {
 		return err
 	}

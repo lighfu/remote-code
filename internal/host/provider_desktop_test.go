@@ -12,21 +12,42 @@ import (
 	"time"
 )
 
+func TestDesktopRequestRejectsReplacedConnection(t *testing.T) {
+	previous, oldPeer := net.Pipe()
+	current, newPeer := net.Pipe()
+	for _, conn := range []net.Conn{previous, oldPeer, current, newPeer} {
+		t.Cleanup(func() { _ = conn.Close() })
+	}
+	d := &providerDesktop{conn: current, clientID: "new-client", pending: make(map[string]chan providerReply)}
+	_, err := d.requestRaw(t.Context(), previous, "initialize", M{}, 0, "", time.Second)
+	if err == nil || err.Error() != "Codex Desktop connection changed" || len(d.pending) != 0 {
+		t.Fatalf("request escaped its connection: %v, pending=%d", err, len(d.pending))
+	}
+}
+
 func TestDesktopPatchAtomicAndCanonicalTurns(t *testing.T) {
-	state := M{"title": "before", "turns": []any{M{"id": "one", "text": "old"}}}
-	change := M{"type": "patches", "revision": float64(2), "baseRevision": float64(1), "patches": []any{M{"op": "replace", "path": []any{"title"}, "value": "after"}, M{"op": "replace", "path": []any{"turns", float64(0), "text"}, "value": "new"}, M{"op": "add", "path": []any{"turns", "-"}, "value": M{"id": "two"}}}}
+	state := M{"title": "before", "turns": []any{M{"id": "one", "text": "old"}}, "positions": M{"1": "one"}}
+	change := M{"type": "patches", "revision": float64(2), "baseRevision": float64(1), "patches": []any{
+		M{"op": "replace", "path": []any{"title"}, "value": "after"},
+		M{"op": "replace", "path": []any{"turns", float64(0), "text"}, "value": "new"},
+		M{"op": "add", "path": []any{"turns", "-"}, "value": M{"id": "two"}},
+		M{"op": "replace", "path": []any{"positions", float64(1)}, "value": "two"},
+	}}
 	next, revision, ok := desktopApplyChange(state, 1, change)
-	if !ok || revision != 2 || S(next, "title") != "after" || S(providerRows(next["turns"])[0], "text") != "new" {
+	if !ok || revision != 2 || S(next, "title") != "after" || S(providerRows(next["turns"])[0], "text") != "new" || S(providerMap(next["positions"]), "1") != "two" {
 		t.Fatalf("patch failed %#v %v %v", next, revision, ok)
 	}
-	if S(state, "title") != "before" || S(providerRows(state["turns"])[0], "text") != "old" {
+	if S(state, "title") != "before" || S(providerRows(state["turns"])[0], "text") != "old" || S(providerMap(state["positions"]), "1") != "one" {
 		t.Fatal("original snapshot was mutated")
 	}
-	for _, path := range [][]any{{"__proto__", "polluted"}, {"turns", "0"}, {"missing", "text"}} {
+	for _, path := range [][]any{{"__proto__", "polluted"}, {"turns", "0"}, {"turns", float64(-1)}, {"positions", 1.5}, {"missing", "text"}} {
 		bad := clone(change)
-		bad["patches"] = []any{M{"op": "replace", "path": path, "value": "bad"}}
+		bad["patches"] = []any{M{"op": "remove", "path": []any{"turns", float64(0)}}, M{"op": "replace", "path": path, "value": "bad"}}
 		if _, _, ok = desktopApplyChange(state, 1, bad); ok {
 			t.Fatalf("invalid patch accepted %#v", path)
+		}
+		if len(providerRows(state["turns"])) != 1 {
+			t.Fatal("failed patch mutated the original snapshot")
 		}
 	}
 	bad := clone(change)
@@ -103,8 +124,11 @@ func TestDesktopIPCFrameOwnerAndProjection(t *testing.T) {
 	var mu sync.Mutex
 	methods := []string{}
 	skillText := ""
+	confirmations := map[string]M{}
 	pcMessage := M{"id": "pc-msg", "type": "steeringUserMessage", "status": "accepted", "serverUserMessageId": "pc-accepted", "input": []any{M{"type": "text", "text": "From PC"}}}
 	state := M{"title": "Desktop conversation", "threadRuntimeStatus": M{"type": "idle"}, "turns": []any{M{"status": "completed", "items": []any{pcMessage}}}}
+	requests := []M{{"id": float64(42), "method": "item/tool/requestUserInput", "params": M{"questions": []M{{"id": "choice"}}}}}
+	state["requests"] = requests
 	go func() {
 		for {
 			req, err := desktopTestRead(server)
@@ -117,6 +141,10 @@ func TestDesktopIPCFrameOwnerAndProjection(t *testing.T) {
 			if method == "thread-follower-start-turn" {
 				turn := providerMap(providerMap(req["params"])["turnStart"])
 				skillText = providerText(providerMap(turn["request"])["input"])
+			}
+			switch method {
+			case "thread-follower-command-approval-decision", "thread-follower-file-approval-decision", "thread-follower-permissions-request-approval-response", "thread-follower-submit-user-input":
+				confirmations[method] = providerMap(req["params"])
 			}
 			mu.Unlock()
 			if S(req, "type") == "request" {
@@ -131,6 +159,12 @@ func TestDesktopIPCFrameOwnerAndProjection(t *testing.T) {
 					owner = "wrong-owner"
 				}
 				reply := M{"type": "response", "requestId": req["requestId"], "method": method, "resultType": "success", "result": result, "handledByClientId": owner}
+				switch method {
+				case "thread-follower-load-complete-history":
+					reply["method"] = "wrong-method"
+				case "thread-follower-read-model-settings":
+					reply["resultType"], reply["error"], reply["handledByClientId"] = "error", "lookup unavailable", "wrong-owner"
+				}
 				if desktopTestWrite(server, reply) != nil {
 					return
 				}
@@ -153,14 +187,56 @@ func TestDesktopIPCFrameOwnerAndProjection(t *testing.T) {
 	if !B(saved.Info, "desktop") || !B(saved.Info, "live") || S(saved.Info, "title") != "Desktop conversation" {
 		t.Fatalf("state not projected %#v", saved.Info)
 	}
-	found := false
+	found, requestID := false, ""
 	for _, entry := range saved.Entries {
 		if S(entry, "id") == "pc-accepted" && S(entry, "kind") == "user" && S(entry, "text") == "From PC" {
 			found = true
 		}
+		if S(entry, "kind") == "question" && S(entry, "status") == "pending" {
+			requestID = S(entry, "requestId")
+		}
 	}
 	if !found {
 		t.Fatalf("PC message missing %#v", saved.Entries)
+	}
+	if requestID == "" {
+		t.Fatal("Desktop question was not projected")
+	}
+	if err := d.respond(ctx, saved, M{"requestId": requestID, "answers": M{"choice": "selected", "unknown": "ignored"}}); err != nil {
+		t.Fatalf("Desktop question response failed: %v", err)
+	}
+	thread, sid := S(saved.Info, "externalId"), S(saved.Info, "id")
+	d.projectRequests("other-thread", sid, nil)
+	if pending := d.projectRequests(thread, sid, requests); pending != 0 {
+		t.Fatal("Desktop snapshot reopened the answered question before removing it")
+	}
+	d.projectRequests(thread, sid, nil)
+	if pending := d.projectRequests(thread, sid, requests); pending != 1 {
+		t.Fatal("Desktop snapshot did not register the question again after removing it")
+	}
+	approvals := []struct {
+		id, method, reply, choice string
+		request, want             M
+	}{
+		{"run", "item/commandExecution/requestApproval", "thread-follower-command-approval-decision", "accept", M{"command": "example"}, M{"decision": "accept"}},
+		{"patch", "item/fileChange/requestApproval", "thread-follower-file-approval-decision", "decline", M{}, M{"decision": "decline"}},
+		{"permissions", "item/permissions/requestApproval", "thread-follower-permissions-request-approval-response", "session", M{"permissions": M{"network": M{"enabled": true}}}, M{"response": M{"scope": "session", "permissions": M{"network": M{"enabled": true}}}}},
+	}
+	var approvalRequests []M
+	for _, approval := range approvals {
+		approvalRequests = append(approvalRequests, M{"id": approval.id, "method": approval.method, "params": approval.request})
+	}
+	if pending := d.projectRequests(thread, sid, approvalRequests); pending != len(approvals) {
+		t.Fatalf("Desktop snapshot registered %d approvals, want %d", pending, len(approvals))
+	}
+	for i, approval := range approvals {
+		id := "desktop:" + thread + ":string:" + approval.id
+		if err := d.respond(ctx, saved, M{"requestId": id, "choice": approval.choice}); err != nil {
+			t.Fatalf("Desktop approval %q failed: %v", approval.method, err)
+		}
+		if pending := N(store.infoRecord(sid).Info, "pending"); pending != float64(len(approvals)-i-1) {
+			t.Fatalf("Pending approvals after %q = %.0f", approval.method, pending)
+		}
 	}
 	if _, err := p.desktopDo(ctx, "runCommand", saved, M{"name": "example-skill", "args": "sample"}); err != nil {
 		t.Fatalf("Desktop could not run a skill: %v", err)
@@ -169,12 +245,33 @@ func TestDesktopIPCFrameOwnerAndProjection(t *testing.T) {
 	if err == nil {
 		t.Fatal("request accepted from wrong owner")
 	}
+	for method, want := range map[string]string{
+		"thread-follower-load-complete-history": "Codex Desktop response method mismatch",
+		"thread-follower-read-model-settings":   "Codex Desktop: lookup unavailable",
+	} {
+		if _, err := d.request(ctx, thread, method, M{}); err == nil || err.Error() != want {
+			t.Fatalf("%s got %v, want %q", method, err, want)
+		}
+	}
 	mu.Lock()
 	if len(methods) < 4 {
 		t.Fatalf("requests not observed %#v", methods)
 	}
 	if skillText != "$example-skill sample" {
 		t.Fatalf("incorrect skill forwarded to Desktop: %q", skillText)
+	}
+	questionResponse := confirmations["thread-follower-submit-user-input"]
+	answers := providerMap(providerMap(questionResponse["response"])["answers"])
+	if questionResponse["requestId"] != float64(42) || !reflect.DeepEqual(answers, M{"choice": M{"answers": []any{"selected"}}}) {
+		t.Fatalf("incorrect question response forwarded to Desktop: %#v", questionResponse)
+	}
+	for _, approval := range approvals {
+		response := confirmations[approval.reply]
+		want := approval.want
+		want["conversationId"], want["requestId"] = thread, approval.id
+		if !reflect.DeepEqual(response, want) {
+			t.Errorf("Desktop approval %q sent %#v, want %#v", approval.method, response, want)
+		}
 	}
 	mu.Unlock()
 }
@@ -314,6 +411,92 @@ func TestDesktopChildCardsAndRewind(t *testing.T) {
 	}
 }
 
+func TestDesktopChildActivityKeepsOriginalParentAndStatus(t *testing.T) {
+	store := providerTestStore(t)
+	const root, left, right, nested = "root-thread", "left", "right", "nested"
+	sid := S(store.Create(M{"provider": "codex", "externalId": root}).Info, "id")
+	p := NewProvider("codex", store, t.TempDir()).(*nativeProvider)
+	defer p.Close()
+	d := p.desktopClient()
+	activity := func(id, child, agentPath, kind string) M {
+		return M{"id": id, "type": "subAgentActivity", "agentThreadId": child, "kind": kind, "agentPath": agentPath}
+	}
+	turn := func(items ...M) M {
+		return M{"turns": []M{{"turnId": "turn", "status": "completed", "items": items}}}
+	}
+	store.Add(sid, M{"id": "agent:" + root, "kind": "tool", "tool": "Agent", "parent": "agent:" + left, "status": "running"})
+	store.Add(sid, M{"id": "agent:" + right, "kind": "tool", "tool": "Agent", "parent": "agent:" + left, "status": "running"})
+	d.project(root, &desktopBinding{sid: sid}, turn(
+		activity("left-start", left, "/root/left", "started"),
+		activity("right-finish", right, "/root/right", "completed"),
+	))
+	d.project(left, &desktopBinding{sid: sid, parent: "agent:" + left}, turn(
+		activity("root-echo", root, "/root", "interacted"),
+		activity("sibling-echo", right, "/root/right", "started"),
+		activity("real-child", nested, "/root/left/nested", "completed"),
+	))
+	// The bare app-server history projector also sees messages between siblings.
+	// An interaction does not restart a terminal card in either projection.
+	p.codexItem(sid, activity("interaction", right, "/root/right", "interacted"), true, "")
+	cards := map[string]M{}
+	for _, entry := range store.Get(sid).Entries {
+		if S(entry, "tool") == "Agent" {
+			cards[S(entry, "id")] = entry
+		}
+	}
+	if len(cards) != 3 || cards["agent:"+root] != nil {
+		t.Fatalf("unexpected projected cards: %v", cards)
+	}
+	if sibling := cards["agent:"+right]; S(sibling, "status") != "done" || S(sibling, "parent") != "" || S(sibling, "title") != right {
+		t.Fatalf("sibling activity overrode its original card: %v", sibling)
+	}
+	if child := cards["agent:"+nested]; S(child, "parent") != "agent:"+left || S(child, "status") != "done" {
+		t.Fatalf("nested agent was not projected under its owner: %v", child)
+	}
+}
+
+func TestDesktopChildHistoryReplayDoesNotChangeOwnerOrPublishDuplicates(t *testing.T) {
+	store := providerTestStore(t)
+	sid := S(store.Create(M{"provider": "codex"}).Info, "id")
+	tool := M{"id": "shared", "kind": "tool", "tool": "command", "parent": "original", "output": "real output"}
+	original := store.addDesktopEntry(sid, tool)
+	events, cancel := store.Subscribe()
+	defer cancel()
+	store.addDesktopEntry(sid, tool)
+	store.addDesktopEntry(sid, M{"id": "shared", "kind": "tool", "tool": "command", "parent": "copy", "output": "old output"})
+	select {
+	case event := <-events:
+		t.Fatalf("replay published a duplicate or moved row: %v", event)
+	default:
+	}
+	if row := store.Get(sid).Entries[0]; S(row, "parent") != "original" || S(row, "output") != "real output" || N(row, "ts") != N(original, "ts") {
+		t.Fatalf("replay mutated the original row: %v", row)
+	}
+	tool["output"] = "new output"
+	updated := store.addDesktopEntry(sid, tool)
+	if S(updated, "output") != "new output" || N(updated, "ts") != N(original, "ts") {
+		t.Fatalf("actual output update lost its identity: %v", updated)
+	}
+}
+
+func TestDesktopChildLifecycleIgnoresStaleStatusAndAcceptsRestart(t *testing.T) {
+	store := providerTestStore(t)
+	sid := S(store.Create(M{"provider": "codex"}).Info, "id")
+	store.addDesktopEntry(sid, M{"id": "agent", "kind": "tool", "tool": "Agent", "status": "done", "codexAgentStatusAt": 30})
+	current := func() M { return store.Get(sid).Entries[0] }
+	store.addDesktopEntry(sid, M{"id": "agent", "kind": "tool", "tool": "Agent", "status": "running", "codexAgentStatusAt": 10})
+	store.Patch(sid, "agent", M{"status": "running"})
+	store.Patch(sid, "agent", M{"status": "running", "codexAgentStatusAt": 30})
+	if row := current(); S(row, "status") != "done" || N(row, "codexAgentStatusAt") != 30 {
+		t.Fatalf("stale activity overrode completion: %v", row)
+	}
+	store.Patch(sid, "agent", M{"status": "running", "codexAgentStatusAt": 40})
+	store.Patch(sid, "agent", M{"status": "done", "codexAgentStatusAt": 30})
+	if row := current(); S(row, "status") != "running" || N(row, "codexAgentStatusAt") != 40 {
+		t.Fatalf("latest restart was overwritten: %v", row)
+	}
+}
+
 func TestDesktopHistoryWindowPreservesTurnsAndOrdersNewlyLoadedMessages(t *testing.T) {
 	store, err := OpenStore(t.TempDir())
 	if err != nil {
@@ -352,6 +535,55 @@ func TestDesktopHistoryWindowPreservesTurnsAndOrdersNewlyLoadedMessages(t *testi
 	want := []string{"old-prompt", "old-reply", "new-prompt", "local-note", "new-reply"}
 	if !reflect.DeepEqual(ids, want) {
 		t.Fatalf("Desktop projection changed existing conversation or order: %v, want %v", ids, want)
+	}
+}
+
+func TestCodexHistoryCompletionPolicies(t *testing.T) {
+	store, err := OpenStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	p := NewProvider("codex", store, t.TempDir()).(*nativeProvider)
+	defer p.Close()
+	desktopID := S(store.Create(M{"provider": "codex"}).Info, "id")
+	managedID := S(store.Create(M{"provider": "codex"}).Info, "id")
+	turns := []M{
+		{"id": "active", "status": "inProgress", "completedItemIds": []string{"listed"}, "items": []M{
+			{"id": "listed", "type": "commandExecution"},
+			{"id": "timestamp", "type": "commandExecution", "completedAtMs": 1},
+			{"id": "status", "type": "commandExecution", "status": "completed"},
+			{"id": "active", "type": "commandExecution"},
+		}},
+		{"id": "finished", "status": "completed", "items": []M{{"id": "finished", "type": "commandExecution"}}},
+	}
+	p.desktopClient().project("desktop-thread", &desktopBinding{sid: desktopID}, M{"turns": turns})
+	p.replayCodexManagedTurns(managedID, "managed-thread", "", turns)
+	rollout := codexAgentRollout{status: "done", turn: "finished", items: []codexObservedItem{
+		{M{"id": "first", "type": "commandExecution", "status": "failed"}, "finished", false},
+		{M{"id": "second", "type": "commandExecution"}, "other", false},
+		{M{"id": "first", "type": "commandExecution"}, "finished", false},
+	}}
+	tests := []struct {
+		name string
+		rows []M
+		want []string
+	}{
+		{"desktop", store.Get(desktopID).Entries, []string{"done", "done", "done", "running", "done"}},
+		{"mirror", p.projectCodexAgentHistory("", turns, false, nil), []string{"done", "done", "running", "running", "done"}},
+		{"raw", store.Get(managedID).Entries, []string{"running", "running", "running", "running", "done"}},
+		{"rollout", p.projectCodexAgentHistory("", nil, false, &rollout), []string{"done", "running"}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var statuses []string
+			for _, row := range test.rows {
+				statuses = append(statuses, S(row, "status"))
+			}
+			if !reflect.DeepEqual(statuses, test.want) {
+				t.Fatalf("item statuses %v, want %v", statuses, test.want)
+			}
+		})
 	}
 }
 

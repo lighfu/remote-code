@@ -3,12 +3,21 @@ package dev.remotecode.ui.chat
 import org.junit.Assert.*
 import org.junit.Test
 
+internal fun diffLines(text: String): List<DiffLine> = highlightDiff(text, "").rows.map(DiffCodeRow::line)
+
 class CodeTextTest {
     @Test fun lineCountsRespectEmptyFilesAndFinalNewlines() {
         assertEquals(emptyList<String>(), sourceLines(""))
         assertEquals(listOf("a", "b"), sourceLines("a\r\nb\r\n"))
         assertEquals(listOf(""), sourceLines("\n"))
         assertEquals(listOf("a", ""), sourceLines("a\n\n"))
+    }
+
+    @Test fun columnEstimatesKeepEachViewersTabWidthAndPrefixLimit() {
+        val text = "\t漢a"
+        assertEquals(7, codeColumns(text, tabWidth = 4))
+        assertEquals(11, codeColumns(text, tabWidth = 8))
+        assertEquals(6, codeColumns(text, tabWidth = 4, limit = 2))
     }
 
     @Test fun languagesAndTokensFollowTheFileType() {
@@ -33,7 +42,7 @@ class CodeTextTest {
     }
 
     @Test fun unifiedDiffKeepsSeparateOldAndNewNumbers() {
-        val lines = parseDiff("@@ -40,3 +40,4 @@\n same\n-old\n+new\n+extra\n tail")
+        val lines = diffLines("@@ -40,3 +40,4 @@\n same\n-old\n+new\n+extra\n tail")
         assertEquals(40, lines[1].old)
         assertEquals(41, lines[2].old)
         assertNull(lines[2].new)
@@ -45,21 +54,21 @@ class CodeTextTest {
     }
 
     @Test fun fileHeadersResetNumbersAndLegacyDiffDoesNotInventThem() {
-        val lines = parseDiff("@@ -5 +5 @@\n-a\n+b\n── 変更 next.ts\n- old\n+ new")
+        val lines = diffLines("@@ -5 +5 @@\n-a\n+b\n── 変更 next.ts\n- old\n+ new")
         assertNull(lines[4].old)
         assertEquals("old", lines[4].text)
         assertNull(lines[5].new)
-        val plus = parseDiff("--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n---counter\n+++counter")
+        val plus = diffLines("--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n---counter\n+++counter")
         assertEquals('-', plus[3].kind)
         assertEquals('+', plus[4].kind)
         assertEquals("++counter", plus[4].text)
     }
 
     @Test fun insertionAndDeletionHaveOnlyOneNumber() {
-        val added = parseDiff("@@ -0,0 +1,1 @@\n+hello")[1]
+        val added = diffLines("@@ -0,0 +1,1 @@\n+hello")[1]
         assertNull(added.old)
         assertEquals(1, added.new)
-        val removed = parseDiff("@@ -1,1 +0,0 @@\n-hello")[1]
+        val removed = diffLines("@@ -1,1 +0,0 @@\n-hello")[1]
         assertEquals(1, removed.old)
         assertNull(removed.new)
     }
@@ -67,7 +76,7 @@ class CodeTextTest {
     @Test fun fileChangeHunksNumberEmptyAndDiffLikeSourceLinesAcrossFiles() {
         val diff = "── New first.kt\n@@ -0,0 +1,4 @@\n+++ header\n+\n+@@ -4 +4 @@\n+── Delete fake\n" +
             "── Delete second.kt\n@@ -1,2 +0,0 @@\n--- old\n-\n── Modify other.kt\n@@ -39 +40 @@\n-old\n+new"
-        val rows = parseDiff(diff)
+        val rows = diffLines(diff)
         assertEquals(listOf("++ header", "", "@@ -4 +4 @@", "── Delete fake"), rows.slice(2..5).map { it.text })
         assertEquals(listOf(1, 2, 3, 4), rows.slice(2..5).map { it.new })
         assertTrue(rows.slice(2..5).all { it.kind == '+' && it.old == null })
@@ -78,7 +87,7 @@ class CodeTextTest {
     }
 
     @Test fun numberedLegacyChangesUseExplicitFileKindsAndBoundaries() {
-        val rows = parseDiff("── 新規 one.txt\n+ first\n+ \n── Created two.txt\n+ second\n── Deleted gone.txt\n- old\n── Modify more.txt\n+ unknown")
+        val rows = diffLines("── 新規 one.txt\n+ first\n+ \n── Created two.txt\n+ second\n── Deleted gone.txt\n- old\n── Modify more.txt\n+ unknown")
         assertEquals(1, rows[1].new)
         assertEquals(2, rows[2].new)
         assertEquals("", rows[2].text)
@@ -127,5 +136,14 @@ class CodeTextTest {
         assertTrue(rows[3].code.tokens.isEmpty())
         assertEquals(CodeInk.Comment, rows[4].code.tokens.single().ink)
         assertEquals(payload, rows.last().code.text)
+    }
+
+    @Test fun shellDiffKeepsBlankRowsInsideMultilineStrings() {
+        val patch = "@@ -1,2 +1,4 @@\r\n-echo old\r\n+printf \"first\r\n+\r\n+second\"\r\n same"
+        val rows = highlightDiff(patch, "file.sh").rows
+        assertEquals("", rows[3].code.text)
+        assertTrue(rows[3].code.tokens.isEmpty())
+        assertEquals(CodeInk.String, rows[4].code.tokens.single().ink)
+        assertEquals(CodeInk.Command, rows[5].code.tokens.single().ink)
     }
 }

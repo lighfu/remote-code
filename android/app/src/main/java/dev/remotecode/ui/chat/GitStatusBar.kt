@@ -14,40 +14,27 @@ import androidx.compose.material.icons.rounded.AccountTree
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.LocalMinimumInteractiveComponentSize
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.remotecode.RemoteCodeApp
-import dev.remotecode.data.ConnState
+import dev.remotecode.data.ConnectionIdentity
+import dev.remotecode.data.GitStatus
 import dev.remotecode.data.branchLabel
-import dev.remotecode.data.connectionIdentity
-import kotlinx.coroutines.CancellationException
+import dev.remotecode.data.readOrNull
 
 /** 取得間隔は Repository が管理する。 */
 @Composable
-fun GitStatusBar(sessionId: String, cwd: String, onClick: () -> Unit) {
+internal fun GitStatusBar(
+    sessionId: String, cwd: String, status: GitStatus, server: ConnectionIdentity?, connected: Boolean, onClick: () -> Unit,
+) {
     val repo = RemoteCodeApp.instance.repository
-    val statuses by repo.git.collectAsState()
-    val connection by repo.connection.collectAsState()
-    val settings by repo.settings.collectAsState()
-    val server = settings?.server?.connectionIdentity()
-    LaunchedEffect(sessionId, cwd, server, connection is ConnState.Connected) {
-        try { repo.refreshGit(sessionId) } catch (e: CancellationException) { throw e } catch (_: Exception) { /* 詳細画面から再試行できる。 */ }
-    }
-    val status = statuses[sessionId] ?: return
-    if (!status.isRepo && status.error == null) return
-    val connected = connection is ConnState.Connected
-    // フッターでは最小タッチ領域の上下余白を省く。
-    CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides 0.dp) {
+    LaunchedEffect(sessionId, cwd, server, connected) { readOrNull { repo.refreshGit(sessionId) } }
     Surface(
         onClick = onClick,
         shape = RoundedCornerShape(12.dp),
@@ -69,6 +56,5 @@ fun GitStatusBar(sessionId: String, cwd: String, onClick: () -> Unit) {
             }
             if (!connected || status.error != null) Text(if (!connected) stringResource(R.string.chat_git_status_bar_002) else stringResource(R.string.chat_git_status_bar_001), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
-    }
     }
 }

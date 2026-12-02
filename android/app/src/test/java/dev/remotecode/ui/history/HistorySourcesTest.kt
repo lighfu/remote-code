@@ -9,6 +9,13 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class HistorySourcesTest {
+    @Test fun worktreesUseTheParentProjectWithEitherPathSeparator() {
+        fun project(cwd: String) = HistoryItem("id", "Title", cwd = cwd).project
+        assertEquals("C:/projects/One", project("C:\\projects\\One\\.claude\\worktrees\\topic\\"))
+        assertEquals("/projects/One", project("/projects/One/.claude/worktrees/topic"))
+        assertEquals("/.claude/worktrees/topic", project("/.claude/worktrees/topic"))
+    }
+
     @Test fun bulkExpansionPreservesFilteredGroupsAndIndividualOverrides() {
         val visible = setOf("A", "B")
         val mixed = setOf("B", "hidden")

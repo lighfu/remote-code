@@ -1,8 +1,8 @@
 package host
 
 import (
-	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -14,8 +14,11 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
+
+var errClaudeCredentialDecode = errors.New("Failed to read Claude Code login credentials")
 
 func providerClaudeToken() (string, error) {
 	raw, err := os.ReadFile(filepath.Join(providerHome("claude"), ".credentials.json"))
@@ -24,7 +27,7 @@ func providerClaudeToken() (string, error) {
 	}
 	var credentials M
 	if json.Unmarshal(raw, &credentials) != nil {
-		return "", errors.New("Failed to read Claude Code login credentials")
+		return "", errClaudeCredentialDecode
 	}
 	token := S(providerMap(credentials["claudeAiOauth"]), "accessToken")
 	if token == "" {
@@ -58,10 +61,7 @@ func parseClaudePCAgents(raw []byte) (map[string]claudePCAgent, error) {
 		if external == "" {
 			continue
 		}
-		state := S(row, "status")
-		if state == "" {
-			state = S(row, "state")
-		}
+		state := cmp.Or(S(row, "status"), S(row, "state"))
 		state = strings.ToLower(state)
 		status := "running"
 		switch {
@@ -187,7 +187,7 @@ func (p *nativeProvider) claudeWatchRuntime(ctx context.Context, rec *Record) (*
 	if r := p.session(sid); r != nil {
 		return r, nil
 	}
-	current := p.store.Get(sid)
+	current := p.store.infoRecord(sid)
 	if current == nil || !B(current.Info, "watching") || B(current.Info, "archived") || S(current.Info, "externalId") != S(rec.Info, "externalId") {
 		return nil, errors.New("The watched Claude conversation changed")
 	}
@@ -220,8 +220,7 @@ func (p *nativeProvider) sendClaudeAutoCompact(r *nativeSession, tokens any) err
 			arg = "1M"
 		}
 	}
-	return r.Wire().write(M{"type": "user", "session_id": r.External(), "origin": M{"kind": "human"},
-		"parent_tool_use_id": nil, "uuid": NewID(), "message": M{"role": "user", "content": []M{{"type": "text", "text": "/autocompact " + arg}}}})
+	return r.Wire().write(claudeUserInput(r.External(), NewID(), []M{{"type": "text", "text": "/autocompact " + arg}}))
 }
 func (p *nativeProvider) claudeBridgeID(external string) (string, error) {
 	path := p.transcriptPath(external)
@@ -260,32 +259,21 @@ func (p *nativeProvider) startClaudeRemote(ctx context.Context, rec *Record, r *
 	r.SetWire(w)
 	r.SetRemote(true)
 	p.mu.Lock()
-	current := p.store.Get(sid)
-	if p.closed || current == nil || S(current.Info, "externalId") != r.External() ||
-		B(rec.Info, "watching") && !B(current.Info, "watching") {
-		p.mu.Unlock()
-		close(activate)
+	current := p.store.infoRecord(sid)
+	alive := !p.closed && current != nil && S(current.Info, "externalId") == r.External() &&
+		(!B(rec.Info, "watching") || B(current.Info, "watching"))
+	if alive {
+		p.sessions[sid], p.byExternal[r.External()] = r, sid
+	}
+	p.mu.Unlock()
+	close(activate)
+	if !alive {
 		_ = w.close()
 		return nil, errors.New("The watched Claude conversation changed")
 	}
-	p.sessions[sid] = r
-	p.byExternal[r.External()] = sid
-	p.mu.Unlock()
-	close(activate)
-	init, err := w.request(ctx, "initialize", M{"forwardSubagentText": true, "agentProgressSummaries": true})
-	if err != nil {
-		p.mu.Lock()
-		if p.sessions[sid] == r {
-			delete(p.sessions, sid)
-			if p.byExternal[r.External()] == sid {
-				delete(p.byExternal, r.External())
-			}
-		}
-		p.mu.Unlock()
-		_ = w.close()
+	if err := p.initializeClaudeSession(ctx, rec, r, w); err != nil {
 		return nil, err
 	}
-	p.rememberClaudeInit(S(rec.Info, "cwd"), init)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.sessions[sid] != r {
@@ -309,11 +297,7 @@ func claudeRemoteContextDetail(ctx context.Context, bridge string) (M, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer wire.close()
-	if _, err := wire.request(connectCtx, "initialize", M{}); err != nil {
-		return nil, fmt.Errorf("Claude Remote Control initialization failed: %w", err)
-	}
-	return wire.claudeContextUsage(ctx)
+	return wire.readClaudeProbeContext(ctx, connectCtx, "Claude Remote Control initialization failed")
 }
 
 var errClaudeRemoteUnauthorized = errors.New("Claude Remote Control authentication was rejected. Check the Claude Code sign-in on the PC, then reconnect.")
@@ -360,23 +344,13 @@ func claudeRemoteRequest(client *http.Client, request *http.Request, readToken f
 
 func startRemoteProviderWire(startCtx context.Context, client *http.Client, base, bridge string, readToken func() (string, error), onMessage func(M)) (*providerWire, error) {
 	ctx, cancel := context.WithCancel(context.Background())
-	w := &providerWire{claude: true, waiting: map[string]chan providerReply{}, done: make(chan struct{}), onMessage: onMessage}
-	var once sync.Once
+	w := newProviderWire(true, onMessage)
 	finish := func(err error) {
-		once.Do(func() {
-			cancel()
-			w.mu.Lock()
-			for id, ch := range w.waiting {
-				ch <- providerReply{err: err}
-				delete(w.waiting, id)
-			}
-			close(w.done)
-			w.mu.Unlock()
-			go onMessage(M{"_exit": err.Error()})
-		})
+		cancel()
+		w.finish(err)
 	}
 	w.closeFunc = func() error { finish(io.EOF); return nil }
-	var initializeID string // guarded by w.mu
+	var initializeID atomic.Value // The latest string ID sent by the request writer.
 	sendLock := make(chan struct{}, 1)
 	w.sendContextFunc = func(requestCtx context.Context, message M) error {
 		select {
@@ -394,9 +368,7 @@ func startRemoteProviderWire(startCtx context.Context, client *http.Client, base
 			message["session_id"] = bridge
 		}
 		if S(message, "type") == "control_request" && S(providerMap(message["request"]), "subtype") == "initialize" {
-			w.mu.Lock()
-			initializeID = S(message, "request_id")
-			w.mu.Unlock()
+			initializeID.Store(S(message, "request_id"))
 		}
 		raw, err := json.Marshal(M{"session_id": bridge, "events": []M{{"payload": message}}})
 		if err != nil {
@@ -426,24 +398,68 @@ func startRemoteProviderWire(startCtx context.Context, client *http.Client, base
 	go func() {
 		var sequence int64
 		initialized := false
-		first := true
 		seenRequests := map[string]bool{}
 		receive := func(payload M) {
-			if S(payload, "type") == "control_request" {
-				if id := S(payload, "request_id"); id != "" {
-					if seenRequests[id] {
-						return
-					}
-					seenRequests[id] = true
+			if id := S(payload, "request_id"); id != "" && S(payload, "type") == "control_request" {
+				if seenRequests[id] {
+					return
 				}
+				seenRequests[id] = true
 			}
 			w.receive(payload)
 		}
-		failures := 0
-		for {
-			if ctx.Err() != nil {
+		receiveFrame := func(event, id, data string) {
+			if event != "client_event" && event != "ephemeral_event" {
 				return
 			}
+			envelope, err := decodeJSON[M]([]byte(data), nil)
+			if err != nil {
+				return
+			}
+			payload := providerMap(envelope["payload"])
+			typ := S(payload, "type")
+			switch event {
+			case "client_event":
+				n, _ := strconv.ParseInt(id, 10, 64)
+				if n <= 0 {
+					n = int64(N(envelope, "sequence_num"))
+				}
+				if n > 0 && n <= sequence {
+					return
+				}
+				sequence = max(sequence, n)
+				if typ == "" || S(envelope, "source") != "worker" && (typ != "user" || hasClaudeToolResult(providerMap(payload["message"])["content"])) {
+					return
+				}
+			case "ephemeral_event":
+				sub := S(payload, "subtype")
+				if typ != "stream_event" && !(typ == "system" && (sub == "status" || sub == "api_retry" || isClaudeTaskEvent(sub))) {
+					return
+				}
+			}
+			// The transcript restores history. Only the worker's matching initialize
+			// response can start live delivery, after recovering pending approvals.
+			if !initialized {
+				reply := providerMap(payload["response"])
+				expected, _ := initializeID.Load().(string)
+				if typ != "control_response" || expected == "" || S(reply, "request_id") != expected {
+					return
+				}
+				initialized = S(reply, "subtype") == "success"
+				if initialized {
+					pending := cmp.Or(reply["pending_permission_requests"], providerMap(reply["response"])["pending_permission_requests"])
+					for _, request := range providerRows(pending) {
+						if S(request, "type") == "control_request" {
+							receive(request)
+						}
+					}
+				}
+			}
+			receive(payload)
+		}
+
+		failures := 0
+		for first := true; ctx.Err() == nil; first = false {
 			req, err := http.NewRequestWithContext(ctx, "GET", base+"/stream", nil)
 			if err != nil {
 				finish(err)
@@ -455,129 +471,38 @@ func startRemoteProviderWire(startCtx context.Context, client *http.Client, base
 			}
 			response, err := claudeRemoteRequest(client, req, readToken)
 			if first {
-				first = false
-				if err != nil {
-					ready <- err
-					finish(err)
-					return
-				}
-				if response.StatusCode != 200 {
+				if err == nil && response.StatusCode != http.StatusOK {
 					_ = response.Body.Close()
 					err = fmt.Errorf("Remote Control stream returned HTTP %d", response.StatusCode)
-					ready <- err
-					finish(err)
-					return
 				}
-				ready <- nil
+				ready <- err
 			}
-			if errors.Is(err, errClaudeRemoteUnauthorized) {
+			if err != nil && (first || errors.Is(err, errClaudeRemoteUnauthorized)) {
 				finish(err)
 				return
 			}
-			stable := false
-			if err == nil && response.StatusCode == 200 {
+			failures++
+			if err == nil && response.StatusCode == http.StatusOK {
 				connectedAt := time.Now()
-				err = readProviderSSE(response.Body, func(event, id, data string) {
-					if event != "client_event" && event != "ephemeral_event" {
-						return
-					}
-					var envelope M
-					if json.Unmarshal([]byte(data), &envelope) != nil {
-						return
-					}
-					if event == "client_event" {
-						n, _ := strconv.ParseInt(id, 10, 64)
-						if n <= 0 {
-							n = int64(N(envelope, "sequence_num"))
-						}
-						if n > 0 {
-							if n <= sequence {
-								return
-							}
-							sequence = n
-						}
-					}
-					payload := providerMap(envelope["payload"])
-					typ := S(payload, "type")
-					if typ == "" {
-						return
-					}
-					if event == "ephemeral_event" {
-						if typ != "stream_event" && typ != "system" {
-							return
-						}
-						if typ == "system" {
-							sub := S(payload, "subtype")
-							if sub != "status" && sub != "api_retry" && !isClaudeTaskEvent(sub) {
-								return
-							}
-						}
-					} else {
-						if S(envelope, "source") != "worker" {
-							if typ != "user" {
-								return
-							}
-							for _, part := range providerRows(providerMap(payload["message"])["content"]) {
-								if S(part, "type") == "tool_result" {
-									return
-								}
-							}
-						}
-					}
-					// The transcript supplies the history. The worker's initialize reply
-					// follows the retained stream and lists approvals still awaiting an answer.
-					if !initialized {
-						if typ != "control_response" {
-							return
-						}
-						reply := providerMap(payload["response"])
-						w.mu.Lock()
-						matches := initializeID != "" && S(reply, "request_id") == initializeID
-						w.mu.Unlock()
-						if !matches {
-							return
-						}
-						initialized = S(reply, "subtype") == "success"
-						if initialized {
-							pending := reply["pending_permission_requests"]
-							if pending == nil {
-								pending = providerMap(reply["response"])["pending_permission_requests"]
-							}
-							for _, request := range providerRows(pending) {
-								if S(request, "type") == "control_request" {
-									receive(request)
-								}
-							}
-						}
-					}
-					receive(payload)
-				})
+				err = readProviderSSE(response.Body, receiveFrame)
 				// A short-lived HTTP 200 must not hide a series of disconnects.
-				stable = time.Since(connectedAt) >= claudeRemoteStableStream
-				_ = response.Body.Close()
-			} else if response != nil {
+				if time.Since(connectedAt) >= claudeRemoteStableStream {
+					failures = 0
+				}
+			}
+			if response != nil {
 				_ = response.Body.Close()
 			}
 			if ctx.Err() != nil {
 				return
 			}
-			if stable {
-				failures = 0
-			} else {
-				failures++
-			}
 			if failures >= 12 {
-				if err == nil {
-					err = errors.New("Remote Control reconnect limit reached")
-				}
-				finish(err)
+				finish(cmp.Or(err, errors.New("Remote Control reconnect limit reached")))
 				return
 			}
 			backoff := time.Duration(min(30, 1<<min(max(failures-1, 0), 5))) * time.Second
-			select {
-			case <-ctx.Done():
+			if !waitForRetry(ctx, backoff) {
 				return
-			case <-time.After(backoff):
 			}
 		}
 	}()
@@ -593,30 +518,23 @@ func startRemoteProviderWire(startCtx context.Context, client *http.Client, base
 	}
 }
 func readProviderSSE(reader io.Reader, receive func(event, id, data string)) error {
-	scanner := bufio.NewScanner(reader)
-	scanner.Buffer(make([]byte, 65536), 32*1024*1024)
 	event, id := "", ""
 	data := []string{}
 	flush := func() {
 		if len(data) > 0 {
 			receive(event, id, strings.Join(data, "\n"))
 		}
-		event = ""
-		id = ""
-		data = nil
+		event, id, data = "", "", nil
 	}
-	for scanner.Scan() {
-		line := scanner.Text()
+	err := scanProviderLines(reader, 64<<10, 32<<20, func(raw []byte) {
+		line := string(raw)
 		if line == "" {
 			flush()
-			continue
-		}
-		if strings.HasPrefix(line, ":") {
-			continue
+			return
 		}
 		key, value, ok := strings.Cut(line, ":")
 		if !ok {
-			continue
+			return
 		}
 		value = strings.TrimPrefix(value, " ")
 		switch key {
@@ -627,7 +545,7 @@ func readProviderSSE(reader io.Reader, receive func(event, id, data string)) err
 		case "data":
 			data = append(data, value)
 		}
-	}
+	})
 	flush()
-	return scanner.Err()
+	return err
 }

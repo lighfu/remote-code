@@ -1,9 +1,10 @@
 package host
 
 import (
+	"cmp"
 	"fmt"
 	"regexp"
-	"time"
+	"slices"
 )
 
 type claudePlanItem struct {
@@ -35,19 +36,19 @@ func (p *claudePlanState) observe(row M) {
 	if (kind != "assistant" && kind != "user") || B(row, "isSidechain") {
 		return
 	}
+	changed := false
 	for _, block := range providerRows(providerMap(row["message"])["content"]) {
-		changed := false
 		switch S(block, "type") {
 		case "tool_use":
-			changed = p.tool(block)
+			changed = p.tool(block) || changed
 		case "tool_result":
-			changed = p.taskResult(block)
+			changed = p.taskResult(block) || changed
 		}
-		if changed {
-			p.touched = true
-			if at, err := time.Parse(time.RFC3339Nano, S(row, "timestamp")); err == nil {
-				p.updatedAt = at.UnixMilli()
-			}
+	}
+	if changed {
+		p.touched = true
+		if at, ok := parseProviderTimestamp(S(row, "timestamp")); ok {
+			p.updatedAt = at
 		}
 	}
 }
@@ -87,10 +88,7 @@ func (p *claudePlanState) tool(block M) bool {
 		return p.replaceItems(input["todos"])
 	case "TaskCreate":
 		if id != "" {
-			content := S(input, "subject")
-			if content == "" {
-				content = S(input, "description")
-			}
+			content := cmp.Or(S(input, "subject"), S(input, "description"))
 			if p.creating == nil {
 				p.creating = map[string]claudePlanItem{}
 			}
@@ -145,18 +143,12 @@ func (p *claudePlanState) updateItems(input M) bool {
 	}
 	if B(input, "advance") && len(p.items) > 0 {
 		start := 0
-		for i := range p.items {
-			if p.items[i].status == "in_progress" {
-				p.items[i].status = "completed"
-				start = i + 1
-				break
-			}
+		if i := slices.IndexFunc(p.items, func(item claudePlanItem) bool { return item.status == "in_progress" }); i >= 0 {
+			p.items[i].status = "completed"
+			start = i + 1
 		}
-		for i := start; i < len(p.items); i++ {
-			if p.items[i].status == "pending" {
-				p.items[i].status = "in_progress"
-				break
-			}
+		if i := slices.IndexFunc(p.items[start:], func(item claudePlanItem) bool { return item.status == "pending" }); i >= 0 {
+			p.items[start+i].status = "in_progress"
 		}
 		changed = true
 	}
@@ -204,22 +196,15 @@ func (p *claudePlanState) updateTask(input M) bool {
 	}
 	if status := S(input, "status"); status == "deleted" {
 		delete(p.tasks, id)
-		for i, ordered := range p.taskOrder {
-			if ordered == id {
-				p.taskOrder = append(p.taskOrder[:i], p.taskOrder[i+1:]...)
-				break
-			}
+		if i := slices.Index(p.taskOrder, id); i >= 0 {
+			p.taskOrder = slices.Delete(p.taskOrder, i, i+1)
 		}
 	} else {
 		if status != "" {
 			item.status = claudePlanStatus(status)
 		}
-		if content := S(input, "subject"); content != "" {
-			item.content = content
-		}
-		if activeForm := S(input, "activeForm"); activeForm != "" {
-			item.activeForm = activeForm
-		}
+		item.content = cmp.Or(S(input, "subject"), item.content)
+		item.activeForm = cmp.Or(S(input, "activeForm"), item.activeForm)
 		p.tasks[id] = item
 	}
 	p.useTasks = true

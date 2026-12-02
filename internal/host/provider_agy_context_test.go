@@ -55,6 +55,16 @@ func TestAntigravityContextDisplaysTranscriptBreakdown(t *testing.T) {
 	if S(detail, "model") != "gemini-4-carbon-medium" || N(detail, "totalTokens") != 9240 || !B(detail, "estimated") {
 		t.Fatalf("context did not preserve measured totals and model: %v", detail)
 	}
+	for _, key := range []string{"mcpServers", "memoryFiles", "skills", "agents"} {
+		if rows, ok := detail[key].([]any); !ok || len(rows) != 0 {
+			t.Errorf("%s = %v, want an empty array", key, detail[key])
+		}
+	}
+	for _, key := range []string{"messages", "autoCompactThreshold"} {
+		if value, exists := detail[key]; !exists || value != nil {
+			t.Errorf("%s = %v, want explicit null", key, value)
+		}
+	}
 	var ids []string
 	var total float64
 	for _, category := range providerRows(detail["categories"]) {
@@ -68,7 +78,7 @@ func TestAntigravityContextDisplaysTranscriptBreakdown(t *testing.T) {
 		t.Fatalf("unexpected breakdown: %v, total %g", detail["categories"], total)
 	}
 	rec.Info["context"] = M{"used": 1000, "max": 1048576}
-	compacted, err := agyContextDetail(rec, a.Config.Raw)
+	compacted, err := providerEstimatedContext(rec, a.Config.Raw)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -105,14 +115,19 @@ func TestAntigravityContextEstimatesSystemAndToolRecords(t *testing.T) {
 
 func TestAntigravityNewSessionAppliesProviderConfig(t *testing.T) {
 	for _, tc := range []struct {
-		name       string
-		init       M
-		wantModel  string
-		wantEffort string
-		wantCalls  []M
+		name        string
+		init        M
+		wantModel   string
+		wantEffort  string
+		wantCalls   []M
+		rejectModel bool
 	}{
 		{name: "provider default", init: M{"model": "default"}, wantModel: "gemini-4-carbon", wantEffort: "medium"},
 		{name: "selected model and effort", init: M{"model": "gemini-4-argon", "effort": "high"}, wantModel: "gemini-4-argon", wantEffort: "high", wantCalls: []M{
+			{"sessionId": "fake-agy-thread", "configId": "model", "value": "gemini-4-argon"},
+			{"sessionId": "fake-agy-thread", "configId": "thought_level", "value": "high"},
+		}},
+		{name: "startup is best effort", init: M{"model": "gemini-4-argon", "effort": "high"}, wantModel: "gemini-4-argon", wantEffort: "high", rejectModel: true, wantCalls: []M{
 			{"sessionId": "fake-agy-thread", "configId": "model", "value": "gemini-4-argon"},
 			{"sessionId": "fake-agy-thread", "configId": "thought_level", "value": "high"},
 		}},
@@ -139,7 +154,12 @@ func TestAntigravityNewSessionAppliesProviderConfig(t *testing.T) {
 						"modes": M{"currentModeId": "fast"},
 					}
 				case "session/set_config_option":
-					calls = append(calls, providerMap(m["params"]))
+					params := providerMap(m["params"])
+					calls = append(calls, params)
+					if tc.rejectModel && S(params, "configId") == "model" {
+						wire.receive(M{"id": m["id"], "error": M{"message": "Rejected model"}})
+						return nil
+					}
 				default:
 					t.Fatalf("unexpected ACP request: %v", m)
 				}
@@ -156,6 +176,16 @@ func TestAntigravityNewSessionAppliesProviderConfig(t *testing.T) {
 			}
 			if !reflect.DeepEqual(calls, tc.wantCalls) {
 				t.Fatalf("ACP settings: %v, want %v", calls, tc.wantCalls)
+			}
+			if tc.rejectModel {
+				calls = nil
+				err := p.configure(context.Background(), rec, "setModel", M{"model": "default", "effort": "low"})
+				if err == nil || err.Error() != "Rejected model" || len(calls) != 1 || S(calls[0], "value") != "default" {
+					t.Fatalf("explicit settings did not stop at the rejected model: %v %v", calls, err)
+				}
+				if current := store.infoRecord(S(rec.Info, "id")); S(current.Info, "model") != tc.wantModel || S(current.Info, "effort") != tc.wantEffort {
+					t.Fatalf("explicit failure changed settings: %v", current.Info)
+				}
 			}
 		})
 	}

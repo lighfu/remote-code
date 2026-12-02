@@ -53,12 +53,12 @@ data class ControlStep(
     val protocol: String? = null,
 )
 
-internal data class ControlPathsSelection(val providerId: String, val modeId: String?)
+internal data class ControlPathsSelection(val provider: ControlProvider, val mode: ControlMode?)
 
 internal fun ControlPathsSnapshot.resolveSelection(providerId: String?, modeId: String?): ControlPathsSelection? {
     val provider = providers.find { it.id == providerId } ?: providers.firstOrNull() ?: return null
     val mode = provider.modes.find { it.id == modeId } ?: provider.modes.firstOrNull()
-    return ControlPathsSelection(provider.id, mode?.id)
+    return ControlPathsSelection(provider, mode)
 }
 
 /** modeId が null なら全モード共通。 */

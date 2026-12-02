@@ -13,7 +13,6 @@ import dev.remotecode.data.DesktopStreamHttpError
 import dev.remotecode.data.DesktopStreamUnsupported
 import dev.remotecode.data.ServerConfig
 import dev.remotecode.i18n.appString
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -45,27 +44,20 @@ internal fun desktopAudioPlayback(api: DesktopApi, target: ServerConfig?, enable
     }
     LaunchedEffect(api, target, enabled, focused) {
         if (!enabled || target == null || !focused) return@LaunchedEffect
-        var retryMs = 1000L
-        while (true) {
-            try {
-                withContext(Dispatchers.IO) {
-                    playDesktopAudio(api, target) {
-                        error = null
-                        retryMs = 1000L
-                    }
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                error = if (e is DesktopStreamHttpError) appString(R.string.desktop_audio_http_error, e.status)
-                    else appString(R.string.desktop_audio_error)
-                if (e is DesktopStreamUnsupported || e is DesktopStreamHttpError && e.status in listOf(401, 403, 404, 501)) {
-                    unavailable = true
-                    break
+        val retry = DesktopBackoff(limitMs = 8_000L)
+        repeatDesktopRequest(onError = { e ->
+            error = if (e is DesktopStreamHttpError) appString(R.string.desktop_audio_http_error, e.status)
+            else appString(R.string.desktop_audio_error)
+            val unsupported = e is DesktopStreamUnsupported || e is DesktopStreamHttpError && e.status in UnavailableDesktopFeatureStatuses
+            if (unsupported) unavailable = true
+            !unsupported
+        }, waitForNext = { delay(retry.nextDelay()) }) {
+            withContext(Dispatchers.IO) {
+                playDesktopAudio(api, target) {
+                    error = null
+                    retry.reset()
                 }
             }
-            delay(retryMs)
-            retryMs = (retryMs * 2).coerceAtMost(8000L)
         }
     }
     return if (enabled && target != null && !focused && !unavailable) appString(R.string.desktop_audio_focus) else error

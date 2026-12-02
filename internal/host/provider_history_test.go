@@ -4,9 +4,27 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 )
+
+func TestClaudeTranscriptChainKeepsParentPrecedenceAndStopsAtCycles(t *testing.T) {
+	rows := map[string]M{
+		"head":   {"parentUuid": "middle", "logicalParentUuid": "other"},
+		"middle": {"logicalParentUuid": "head"},
+		"other":  {"parentUuid": "missing"},
+	}
+	var visited []string
+	visit := func(id string) { visited = append(visited, id) }
+	if got := claudeTranscriptChain("head", rows, visit); !slices.Equal(visited, []string{"head", "middle"}) || len(got) != 2 {
+		t.Fatalf("unexpected branch traversal: %v, %v", visited, got)
+	}
+	visited = nil
+	if got := claudeTranscriptChain("other", rows, visit); !slices.Equal(visited, []string{"other"}) || !got["missing"] {
+		t.Fatalf("unexpected missing parent traversal: %v, %v", visited, got)
+	}
+}
 
 func TestProviderTranscriptWatcherOnlyEmitsNewRows(t *testing.T) {
 	store := providerTestStore(t)
@@ -44,7 +62,7 @@ func TestProviderTranscriptWatcherOnlyEmitsNewRows(t *testing.T) {
 		t.Fatalf("Unchanged history emitted again: %v", event)
 	default:
 	}
-	write([]M{{"type": "assistant", "uuid": "reply2", "parentUuid": "reply", "message": M{"id": "message2", "content": []M{{"type": "text", "text": "Next"}}}}}, true)
+	write([]M{nil, {"type": "assistant", "uuid": "reply2", "parentUuid": "reply", "message": M{"id": "message2", "content": []M{{"type": "text", "text": "Next"}}}}}, true)
 	if err := p.readTranscript(store.Get(S(rec.Info, "id")), path); err != nil {
 		t.Fatal(err)
 	}
@@ -61,6 +79,34 @@ func TestProviderTranscriptWatcherOnlyEmitsNewRows(t *testing.T) {
 			}
 			return
 		}
+	}
+}
+
+func TestAgyTranscriptReplayPairsAppendedToolResults(t *testing.T) {
+	store := providerTestStore(t)
+	rec := store.Create(M{"provider": "antigravity", "externalId": "external"})
+	sid := S(rec.Info, "id")
+	p := NewProvider("antigravity", store, t.TempDir()).(*nativeProvider)
+	path := filepath.Join(t.TempDir(), "transcript.jsonl")
+	const initial = `{"type":"USER_INPUT","step_index":1,"content":"<USER_REQUEST>hello</USER_REQUEST>"}
+{"type":"PLANNER_RESPONSE","step_index":2,"tool_calls":[{"name":"first"},{"name":"second"}]}
+`
+	const results = `{"type":"TOOL_RESULT","step_index":3,"content":"one","status":"ERROR"}
+{"type":"TOOL_RESULT","step_index":4,"content":"two"}
+`
+	for _, data := range []string{initial, initial + results} {
+		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := p.readTranscript(rec, path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rows := store.Get(sid).Entries
+	if len(rows) != 3 || S(rows[0], "text") != "hello" || S(rows[1], "id") != "pc:external:2:tool:0" ||
+		S(rows[1], "status") != "error" || S(rows[1], "output") != "one" || S(rows[2], "id") != "pc:external:2:tool:1" ||
+		S(rows[2], "status") != "done" || S(rows[2], "output") != "two" {
+		t.Fatalf("wrong tool-result pairing across transcript reads: %v", rows)
 	}
 }
 

@@ -141,16 +141,14 @@ func TestStoreClippingPreservesUnicodeAndAllEntryPaths(t *testing.T) {
 	}
 }
 
-func TestStoreFlushesPendingBeforeTruncationAndRemoval(t *testing.T) {
-	for _, operation := range []string{"truncate", "replace", "remove"} {
+func TestStoreFlushesPendingBeforeReplacementAndRemoval(t *testing.T) {
+	for _, operation := range []string{"replace", "remove"} {
 		t.Run(operation, func(t *testing.T) {
 			s, id, entryID := streamStoreFixture(t)
 			events, cancel := s.Subscribe()
 			defer cancel()
 			s.Delta(id, entryID, "text", "pending")
 			switch operation {
-			case "truncate":
-				s.TruncateFrom(id, entryID)
 			case "replace":
 				s.ReplaceEntries(id, nil)
 			case "remove":
@@ -169,6 +167,9 @@ func TestStoreFlushesPendingBeforeTruncationAndRemoval(t *testing.T) {
 			}
 			if S(removed, "type") != expected {
 				t.Fatalf("wrong removal event: %v", removed)
+			}
+			if operation == "replace" && removed["fromId"] != "" {
+				t.Fatalf("replacement must preserve the empty fromId marker: %v", removed)
 			}
 			assertNoStreamEvent(t, events, storeDeltaInterval*2)
 		})

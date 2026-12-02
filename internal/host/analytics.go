@@ -3,6 +3,7 @@ package host
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	_ "embed"
 	"encoding/json"
 	"errors"
@@ -44,24 +45,33 @@ func reportedAmount(m M, key string) (float64, bool) {
 
 type analyticsUsage struct {
 	At                                  int64
-	Model, ID, Tier                     string
+	Model, Tier                         string
 	Read, Write5, Write1, Fresh, Output float64
 	CodexWrite12h                       float64 // included in Write5, the legacy Codex write-total field
 }
 
+func (u analyticsUsage) inputTokens() float64 { return u.Fresh + u.Read + u.Write5 + u.Write1 }
+
 type analyticsSample struct {
-	usage analyticsUsage
+	analyticsUsage
 	index int
 }
 
+func (s *analyticsSample) value() analyticsUsage {
+	if s == nil {
+		return analyticsUsage{}
+	}
+	return s.analyticsUsage
+}
+
 type analyticsSeries struct {
-	requests                                           []analyticsUsage
-	seen                                               map[string]analyticsSample
+	requests                                           []*analyticsSample
+	seen                                               map[string]*analyticsSample
 	count                                              int
 	input, cached, write5, write1, output, cost, saved float64
 	pricedRequests, savingsSamples                     int
 	missingCost, missingSavings                        bool
-	last                                               analyticsUsage
+	last                                               *analyticsSample
 	cacheBeforeRecent                                  analyticsCacheHistory
 	heatmap                                            cacheHeatmap
 	provider                                           string
@@ -79,7 +89,7 @@ func (h *analyticsCacheHistory) observe(provider string, u analyticsUsage) any {
 	var gap any
 	if h.at > 0 {
 		gap = u.At - h.at
-		miss := u.Read < (u.Fresh+u.Read+u.Write5+u.Write1)*0.5
+		miss := u.Read < u.inputTokens()*0.5
 		if provider == "claude" {
 			miss = u.Read == 0 && u.Write5+u.Write1 > 0
 		}
@@ -97,7 +107,13 @@ func (h *analyticsCacheHistory) observe(provider string, u analyticsUsage) any {
 }
 
 type analyticsState struct {
-	mu          sync.Mutex
+	mu sync.Mutex
+	analyticsTranscript
+	claudeAgent string
+}
+
+// Everything derived from one file generation is discarded together on reset.
+type analyticsTranscript struct {
 	offset      int64
 	rest        []byte
 	model, tier string
@@ -107,7 +123,6 @@ type analyticsState struct {
 	codexContext codexContextWeights
 	agyContext   agyContextWeights
 	claudePlan   claudePlanState
-	claudeAgent  string
 	claudeLimits map[string]float64
 	used, window float64
 	file         os.FileInfo
@@ -129,50 +144,54 @@ func analyticsPath(provider, id string) string {
 			}
 		}
 	}
-	root := providerHome(provider)
-	if provider == "codex" {
-		for _, dir := range []string{"sessions", "archived_sessions"} {
-			base := filepath.Join(root, dir)
-			var found string
-			_ = filepath.WalkDir(base, func(path string, d os.DirEntry, err error) error {
-				if err != nil {
-					return nil
-				}
-				if !d.IsDir() && strings.HasSuffix(d.Name(), "-"+id+".jsonl") {
-					found = path
-					return filepath.SkipAll
-				}
+	var found string
+	switch provider {
+	case "codex":
+		found = findCodexRollout(id)
+	case "claude":
+		found = findClaudeTranscript(id, false)
+	default:
+		found = findAgyTranscript(id, "transcript_full.jsonl", "transcript.jsonl")
+	}
+	if found != "" {
+		analyticsPaths.Store(key, found)
+	}
+	return found
+}
+
+func findCodexRollout(id string) string {
+	root, suffix := providerHome("codex"), "-"+id+".jsonl"
+	return findTranscriptFile([]string{filepath.Join(root, "sessions"), filepath.Join(root, "archived_sessions")}, 0,
+		func(name string) bool { return strings.HasSuffix(name, suffix) })
+}
+
+// Roots are searched in priority order. A zero depth leaves traversal unrestricted.
+func findTranscriptFile(roots []string, depth int, match func(string) bool) string {
+	for _, root := range roots {
+		var found string
+		_ = filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
+			if err != nil {
 				return nil
-			})
-			if found != "" {
-				analyticsPaths.Store(key, found)
-				return found
 			}
-		}
-		return ""
-	}
-	if provider == "claude" {
-		dirs, _ := os.ReadDir(filepath.Join(root, "projects"))
-		for _, dir := range dirs {
-			p := filepath.Join(root, "projects", dir.Name(), id+".jsonl")
-			if _, err := os.Stat(p); err == nil {
-				analyticsPaths.Store(key, p)
-				return p
+			if !entry.IsDir() && match(entry.Name()) {
+				found = path
+				return filepath.SkipAll
 			}
-		}
-		return ""
-	}
-	for _, name := range []string{"transcript_full.jsonl", "transcript.jsonl"} {
-		for _, folder := range []string{"antigravity", "antigravity-ide", "antigravity-cli"} {
-			p := filepath.Join(root, folder, "brain", id, ".system_generated", "logs", name)
-			if _, err := os.Stat(p); err == nil {
-				analyticsPaths.Store(key, p)
-				return p
+			if depth > 0 && entry.IsDir() && path != root {
+				relative, _ := filepath.Rel(root, path)
+				if strings.Count(relative, string(filepath.Separator)) >= depth {
+					return filepath.SkipDir
+				}
 			}
+			return nil
+		})
+		if found != "" {
+			return found
 		}
 	}
 	return ""
 }
+
 func analyticsPrice(provider, model string, raw M) M {
 	if provider != "claude" {
 		custom := providerMap(raw[provider+"Prices"])
@@ -196,18 +215,10 @@ func analyticsPrice(provider, model string, raw M) M {
 		}
 	}
 	models := providerMap(analyticsPrices[provider])
-	model = strings.Split(model, "[")[0]
-	if len(model) > 9 && model[len(model)-9] == '-' {
-		tail := model[len(model)-8:]
-		digits := true
-		for _, c := range tail {
-			if c < '0' || c > '9' {
-				digits = false
-			}
-		}
-		if digits {
-			model = model[:len(model)-9]
-		}
+	model, _, _ = strings.Cut(model, "[")
+	if dash := strings.LastIndexByte(model, '-'); dash > 0 && len(model)-dash == 9 &&
+		strings.IndexFunc(model[dash+1:], func(r rune) bool { return r < '0' || r > '9' }) < 0 {
+		model = model[:dash]
 	}
 	return providerMap(models[model])
 }
@@ -232,73 +243,56 @@ func analyticsCharge(provider string, u analyticsUsage, config M) (float64, floa
 	cost := (u.Fresh*N(p, "input") + u.Read*N(p, "cachedInput") + u.Output*N(p, "output")) / 1e6
 	return cost, u.Read * (N(p, "input") - N(p, "cachedInput")) / 1e6, true, true
 }
+
+func (s *analyticsSeries) accumulate(provider string, u analyticsUsage, config M, direction int) {
+	sign := float64(direction)
+	s.input += sign * u.inputTokens()
+	s.cached += sign * u.Read
+	s.write5 += sign * u.Write5
+	s.write1 += sign * u.Write1
+	s.output += sign * u.Output
+	cost, saved, priced, savingsKnown := analyticsCharge(provider, u, config)
+	s.cost += sign * cost
+	s.saved += sign * saved
+	if priced {
+		s.pricedRequests += direction
+	}
+	if savingsKnown {
+		s.savingsSamples += direction
+	}
+}
+
 func (s *analyticsSeries) add(provider, id string, u analyticsUsage, config M) {
 	s.provider = provider
-	u.ID = id
-	sample, updated := s.seen[id]
-	index := s.count
-	if updated {
-		old := sample.usage
-		index = sample.index
+	if sample := s.seen[id]; sample != nil {
+		old := sample.analyticsUsage
 		if old.At > 0 {
 			u.At = old.At
 		}
 		if old == u {
 			return
 		}
-		s.heatmap.replace(index, old, u)
-		s.input -= old.Fresh + old.Read + old.Write5 + old.Write1
-		s.cached -= old.Read
-		s.write5 -= old.Write5
-		s.write1 -= old.Write1
-		s.output -= old.Output
-		cost, saved, priced, savingsKnown := analyticsCharge(provider, old, config)
-		s.cost -= cost
-		s.saved -= saved
-		if priced {
-			s.pricedRequests--
-		}
-		if savingsKnown {
-			s.savingsSamples--
-		}
-	}
-	if id != "" {
-		if s.seen == nil {
-			s.seen = map[string]analyticsSample{}
-		}
-		s.seen[id] = analyticsSample{usage: u, index: index}
-	}
-	s.input += u.Fresh + u.Read + u.Write5 + u.Write1
-	s.cached += u.Read
-	s.write5 += u.Write5
-	s.write1 += u.Write1
-	s.output += u.Output
-	cost, saved, known, savingsKnown := analyticsCharge(provider, u, config)
-	s.cost += cost
-	s.saved += saved
-	if savingsKnown {
-		s.savingsSamples++
-	}
-	if known {
-		s.pricedRequests++
-	}
-	if updated {
-		for i := len(s.requests) - 1; i >= 0; i-- {
-			if s.requests[i].ID == id {
-				s.requests[i] = u
-				break
-			}
-		}
-		if s.last.ID == id {
-			s.last = u
-		}
+		s.heatmap.replace(sample.index, old, u)
+		s.accumulate(provider, old, config, -1)
+		// The recent window and last request observe the same corrected sample.
+		sample.analyticsUsage = u
+		s.accumulate(provider, u, config, 1)
 		return
 	}
-	s.last = u
-	s.heatmap.append(index, u)
-	s.requests = append(s.requests, u)
+	sample := &analyticsSample{analyticsUsage: u, index: s.count}
+	if id != "" {
+		if s.seen == nil {
+			s.seen = map[string]*analyticsSample{}
+		}
+		s.seen[id] = sample
+	}
+	s.accumulate(provider, u, config, 1)
+	s.last = sample
+	s.heatmap.append(s.count, u)
+	s.requests = append(s.requests, sample)
 	if len(s.requests) > 200 {
-		s.cacheBeforeRecent.observe(provider, s.requests[0])
+		s.cacheBeforeRecent.observe(provider, s.requests[0].analyticsUsage)
+		s.requests[0] = nil
 		s.requests = s.requests[1:]
 	}
 	s.count++
@@ -307,15 +301,14 @@ func (s *analyticsSeries) add(provider, id string, u analyticsUsage, config M) {
 func codexCountUsage(value M) analyticsUsage {
 	input := max(0, N(value, "input_tokens"))
 	details := providerMap(value["input_tokens_details"])
-	read, write := N(value, "cached_input_tokens"), N(value, "cache_write_input_tokens")
-	if value["cached_input_tokens"] == nil {
-		read = N(details, "cached_tokens")
+	cacheAmount := func(key, detailKey string) float64 {
+		if value[key] == nil {
+			return N(details, detailKey)
+		}
+		return N(value, key)
 	}
-	if value["cache_write_input_tokens"] == nil {
-		write = N(details, "cache_write_tokens")
-	}
-	read = min(input, max(0, read))
-	write = min(input-read, max(0, write))
+	read := min(input, max(0, cacheAmount("cached_input_tokens", "cached_tokens")))
+	write := min(input-read, max(0, cacheAmount("cache_write_input_tokens", "cache_write_tokens")))
 	longWrite := N(providerMap(details["cache_write_tokens_details"]), "ttl_12h_tokens")
 	return analyticsUsage{Read: read, Write5: write, CodexWrite12h: min(write, max(0, longWrite)), Fresh: input - read - write, Output: max(0, N(value, "output_tokens"))}
 }
@@ -338,7 +331,7 @@ func (s *analyticsState) codexTokenCount(record, info M, config M) {
 	s.codexTotal = total
 	usage.Model = s.model
 	usage.Tier = s.tier
-	usage.At = s.codexCounts.last.At
+	usage.At = s.codexCounts.last.value().At
 	if at, err := time.Parse(time.RFC3339Nano, S(record, "timestamp")); err == nil {
 		usage.At = at.UnixMilli()
 	}
@@ -369,22 +362,19 @@ func (s *analyticsState) line(provider string, line []byte, config M) {
 	var id string
 	switch provider {
 	case "claude":
-		if s.claudeAgent != "" {
-			if agent := S(r, "agentId"); agent != "" && agent != s.claudeAgent {
-				return
-			}
-			if kind == "result" {
-				for model, value := range providerMap(r["modelUsage"]) {
-					if window := N(providerMap(value), "contextWindow"); window > 0 {
-						if s.claudeLimits == nil {
-							s.claudeLimits = map[string]float64{}
-						}
-						s.claudeLimits[model] = window
+		if s.claudeAgent == "" {
+			s.claudePlan.observe(r)
+		} else if agent := S(r, "agentId"); agent != "" && agent != s.claudeAgent {
+			return
+		} else if kind == "result" {
+			for model, value := range providerMap(r["modelUsage"]) {
+				if window := N(providerMap(value), "contextWindow"); window > 0 {
+					if s.claudeLimits == nil {
+						s.claudeLimits = map[string]float64{}
 					}
+					s.claudeLimits[model] = window
 				}
 			}
-		} else {
-			s.claudePlan.observe(r)
 		}
 		if kind != "assistant" {
 			return
@@ -394,29 +384,24 @@ func (s *analyticsState) line(provider string, line []byte, config M) {
 		if len(usage) == 0 {
 			return
 		}
-		id = S(message, "id")
-		if id == "" {
-			id = S(r, "uuid")
-		}
-		u = claudeAnalyticsUsage(message, usage, s.seen[id].usage)
-		if s.claudeAgent != "" && (id == "" || u.Model == "<synthetic>" || u.Fresh+u.Read+u.Write5+u.Write1+u.Output == 0) {
+		id = cmp.Or(S(message, "id"), S(r, "uuid"))
+		u = claudeAnalyticsUsage(message, usage, s.seen[id].value())
+		used := u.inputTokens() + u.Output
+		if s.claudeAgent != "" && (id == "" || u.Model == "<synthetic>" || used == 0) {
 			return
 		}
 		u.At = providerStamp(r["timestamp"])
-		s.used = u.Fresh + u.Read + u.Write5 + u.Write1 + u.Output
+		s.used = used
 	case "codex":
 		payload := providerMap(r["payload"])
 		s.codexContext.record(kind, payload, int64(len(line)))
-		if kind == "turn_context" {
-			s.model = S(payload, "model")
-			if _, ok := payload["service_tier"]; ok {
-				s.tier = S(payload, "service_tier")
+		event := S(payload, "type")
+		if kind == "turn_context" || event == "thread_settings_applied" {
+			settings := payload
+			if kind != "turn_context" {
+				settings = providerMap(payload["thread_settings"])
 			}
-			return
-		}
-		if S(payload, "type") == "thread_settings_applied" {
-			settings := providerMap(payload["thread_settings"])
-			if model := S(settings, "model"); model != "" {
+			if model := S(settings, "model"); model != "" || kind == "turn_context" {
 				s.model = model
 			}
 			if _, ok := settings["service_tier"]; ok {
@@ -424,11 +409,11 @@ func (s *analyticsState) line(provider string, line []byte, config M) {
 			}
 			return
 		}
-		if S(payload, "type") == "token_count" {
+		if event == "token_count" {
 			s.codexTokenCount(r, providerMap(payload["info"]), config)
 			return
 		}
-		if kind != "token_usage_record" && S(payload, "type") != "token_usage_record" {
+		if kind != "token_usage_record" && event != "token_usage_record" {
 			return
 		}
 		usage := providerMap(payload["usage"])
@@ -436,24 +421,13 @@ func (s *analyticsState) line(provider string, line []byte, config M) {
 			return
 		}
 		u = codexCountUsage(usage)
-		u.Model, u.Tier = s.model, s.tier
-		if model := S(payload, "model"); model != "" {
-			u.Model = model
-		}
-		if tier := S(payload, "service_tier"); tier != "" {
-			u.Tier = tier
-		}
+		u.Model = cmp.Or(S(payload, "model"), s.model)
+		u.Tier = cmp.Or(S(payload, "service_tier"), s.tier)
 		u.At = providerStamp(r["timestamp"])
-		id = S(payload, "response_id")
-		if id == "" {
-			id = S(payload, "id")
-		}
+		id = cmp.Or(S(payload, "response_id"), S(payload, "id"))
 	case "antigravity":
 		s.agyContext.record(kind, r)
-		if kind != "PLANNER_RESPONSE" {
-			return
-		}
-		if r["input_tokens"] == nil && r["cache_read_tokens"] == nil && r["output_tokens"] == nil {
+		if kind != "PLANNER_RESPONSE" || r["input_tokens"] == nil && r["cache_read_tokens"] == nil && r["output_tokens"] == nil {
 			return
 		}
 		u.Model = s.agyContext.model
@@ -472,7 +446,7 @@ func (s *analyticsState) line(provider string, line []byte, config M) {
 		return
 	}
 	if u.At <= 0 {
-		u.At = s.last.At
+		u.At = s.last.value().At
 	}
 	s.add(provider, id, u, config)
 }
@@ -482,11 +456,13 @@ func claudeAnalyticsUsage(message, usage M, previous analyticsUsage) analyticsUs
 	if model := S(message, "model"); model != "" {
 		u.Model = model
 	}
-	if value, ok := reportedAmount(usage, "input_tokens"); ok {
-		u.Fresh = value
-	}
-	if value, ok := reportedAmount(usage, "cache_read_input_tokens"); ok {
-		u.Read = value
+	for _, field := range [...]struct {
+		key   string
+		value *float64
+	}{{"input_tokens", &u.Fresh}, {"cache_read_input_tokens", &u.Read}, {"output_tokens", &u.Output}} {
+		if value, ok := reportedAmount(usage, field.key); ok {
+			*field.value = value
+		}
 	}
 	if write, ok := reportedAmount(usage, "cache_creation_input_tokens"); ok {
 		long, known := reportedAmount(providerMap(usage["cache_creation"]), "ephemeral_1h_input_tokens")
@@ -496,46 +472,53 @@ func claudeAnalyticsUsage(message, usage M, previous analyticsUsage) analyticsUs
 		u.Write1 = min(write, long)
 		u.Write5 = write - u.Write1
 	}
-	if value, ok := reportedAmount(usage, "output_tokens"); ok {
-		u.Output = value
-	}
 	return u
 }
-func analyticsStateFor(path string) *analyticsState {
-	value, _ := analyticsFiles.LoadOrStore(path, &analyticsState{})
-	return value.(*analyticsState)
+func readAnalyticsTranscript(provider, path string, config M, project func(*analyticsState, int64)) error {
+	if path == "" {
+		return os.ErrNotExist
+	}
+	return readAnalyticsFile(path, provider, "", config, nil, project)
 }
 
-func analyticsRead(provider, path string, config M) (M, M, error) {
-	s := analyticsStateFor(path)
+// Read and project with the same cursor lock. Scoped agent logs pass an
+// already checked file handle and a cache key distinct from the parent log.
+func readAnalyticsFile(key, provider, agent string, config M, file *os.File, project func(*analyticsState, int64)) error {
+	value, _ := analyticsFiles.LoadOrStore(key, &analyticsState{})
+	s := value.(*analyticsState)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	size, err := s.read(provider, path, config)
-	if err != nil {
-		return nil, nil, err
-	}
-	series := &s.analyticsSeries
-	if provider == "codex" {
-		counts := &s.codexCounts
-		// Keep explicit cache writes when both sources cover the same usage.
-		if series.count == 0 || counts.last.At >= series.last.At &&
-			counts.input >= series.input && counts.output >= series.output &&
-			(counts.input > series.input || counts.output > series.output) {
-			series = counts
+	if file == nil {
+		var err error
+		file, err = os.Open(key)
+		if err != nil {
+			return err
 		}
+		defer file.Close()
 	}
-	stats, detail := series.result(size)
-	return stats, detail, nil
+	s.claudeAgent = agent
+	size, err := s.readFile(provider, file, config)
+	if err == nil {
+		project(s, size)
+	}
+	return err
 }
 
-// read updates the shared file cursor with the state mutex held by the caller.
-func (s *analyticsState) read(provider, path string, config M) (int64, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return 0, err
-	}
-	defer f.Close()
-	return s.readFile(provider, f, config)
+func analyticsRead(provider, path string, config M) (stats, detail M, err error) {
+	err = readAnalyticsTranscript(provider, path, config, func(s *analyticsState, size int64) {
+		series := &s.analyticsSeries
+		if provider == "codex" {
+			counts := &s.codexCounts
+			// Keep explicit cache writes when both sources cover the same usage.
+			if series.count == 0 || counts.last.value().At >= series.last.value().At &&
+				counts.input >= series.input && counts.output >= series.output &&
+				(counts.input > series.input || counts.output > series.output) {
+				series = counts
+			}
+		}
+		stats, detail = series.result(size)
+	})
+	return stats, detail, err
 }
 
 func (s *analyticsState) readFile(provider string, f *os.File, config M) (int64, error) {
@@ -543,44 +526,32 @@ func (s *analyticsState) readFile(provider string, f *os.File, config M) (int64,
 	if err != nil {
 		return 0, err
 	}
-	if s.file != nil && (!os.SameFile(s.file, info) || info.Size() < s.offset || info.Size() == s.offset && !info.ModTime().Equal(s.file.ModTime())) {
+	if s.file != nil && logFileChanged(s.file, info, s.offset, true) {
 		s.resetTranscript()
 	}
 	s.file = info
 	if info.Size() == s.offset {
 		return s.offset, nil
 	}
-	if _, err = f.Seek(s.offset, 0); err != nil {
-		return 0, err
-	}
-	return s.readUntil(provider, f, info.Size(), config)
+	window := io.NewSectionReader(f, s.offset, info.Size()-s.offset)
+	return s.readUntil(provider, window, info.Size(), config)
 }
 
 // Parse whole records directly out of a reusable buffer. Only a line that
 // crosses a buffer or append boundary needs an owned copy.
 func (s *analyticsState) readUntil(provider string, f io.Reader, end int64, config M) (int64, error) {
 	reader := bufio.NewReaderSize(io.LimitReader(f, end-s.offset), 64<<10)
-	pending := s.rest
 	for s.offset < end {
-		line, err := reader.ReadSlice('\n')
-		s.offset += int64(len(line))
-		if err == nil {
-			line = line[:len(line)-1]
-		}
-		if len(pending)+len(line) > 32<<20 {
-			s.resetTranscript()
-			return 0, errors.New("Transcript line exceeds 32 MB")
-		}
-		if len(pending) != 0 || err != nil {
-			pending = append(pending, line...)
-			line = pending
-		}
-		if err == nil {
-			s.line(provider, line, config)
-			pending = pending[:0]
-		} else if err != bufio.ErrBufferFull && (err != io.EOF || s.offset < end) {
-			// The file can be rewritten while we scan it. EOF before the
-			// stat size must terminate this read even when no bytes arrived.
+		line, consumed, err := readLogLineWithPrefix(reader, s.rest, -1, 32<<20)
+		s.offset += consumed
+		switch {
+		case err == nil:
+			s.line(provider, line[:len(line)-1], config)
+			s.rest = nil
+		case err == io.EOF && s.offset == end:
+			s.rest = bytes.Clone(line)
+		default:
+			// EOF before the stat size indicates a concurrent rewrite.
 			s.resetTranscript()
 			if err == io.EOF {
 				err = io.ErrUnexpectedEOF
@@ -588,51 +559,120 @@ func (s *analyticsState) readUntil(provider string, f io.Reader, end int64, conf
 			return 0, err
 		}
 	}
-	// Keep only the unfinished suffix between polls, not a multi-MiB buffer
-	// from an earlier compaction record.
-	s.rest = bytes.Clone(pending)
 	return s.offset, nil
 }
 
+// Count the entire row, returning its contents only if it fits in the buffer.
+func readSmallLogLine(reader *bufio.Reader) ([]byte, int64, error) {
+	return readLogLine(reader, 0)
+}
+
+// A zero limit keeps raw bytes for offset tracking and discards fragmented
+// lines, while a negative limit retains them. A positive limit keeps text
+// without the line ending, up to the cap.
+// Both modes drain oversized rows so the next read starts at a new line.
+func readLogLine(reader *bufio.Reader, limit int) ([]byte, int64, error) {
+	return readLogLineWithPrefix(reader, nil, limit, 0)
+}
+
+func readLogLineWithPrefix(reader *bufio.Reader, prefix []byte, limit, rawCap int) (line []byte, consumed int64, err error) {
+	line = prefix
+	for {
+		var part []byte
+		var more bool
+		if limit <= 0 {
+			part, err = reader.ReadSlice('\n')
+			more = err == bufio.ErrBufferFull
+		} else {
+			part, more, err = reader.ReadLine()
+		}
+		consumed += int64(len(part))
+		if rawCap > 0 && err == nil {
+			rawCap++ // The last fragment includes a newline.
+		}
+		if rawCap > 0 && len(line)+len(part) > rawCap {
+			return nil, consumed, errors.New("Transcript line exceeds 32 MB")
+		}
+		if !more && len(line) == 0 && consumed == int64(len(part)) && (limit <= 0 || consumed <= int64(limit)) {
+			return part, consumed, err
+		}
+		if limit >= 0 && consumed > int64(limit) {
+			line = nil
+		} else {
+			line = append(line, part...)
+		}
+		if !more {
+			return
+		}
+	}
+}
+
+func readCompleteLogLines(reader *bufio.Reader, offset *int64, limit int, visit func([]byte)) error {
+	for {
+		line, length, err := readLogLine(reader, limit)
+		if err == io.EOF {
+			return nil // Leave an incomplete row for the next pass.
+		}
+		if err != nil {
+			return err
+		}
+		*offset += length
+		visit(line)
+	}
+}
+
+func logFileChanged(previous, current os.FileInfo, offset int64, checkModTime bool) bool {
+	return previous == nil || !os.SameFile(previous, current) || current.Size() < offset ||
+		checkModTime && current.Size() == offset && !current.ModTime().Equal(previous.ModTime())
+}
+
+func afterFirstLogLine(data []byte) []byte {
+	_, tail, _ := bytes.Cut(data, []byte{'\n'})
+	return tail
+}
+
+func completeLogLines(data []byte) []byte {
+	return data[:bytes.LastIndexByte(data, '\n')+1]
+}
+
 func (s *analyticsState) resetTranscript() {
-	s.offset, s.rest, s.file, s.model, s.tier = 0, nil, nil, "", ""
-	s.analyticsSeries, s.codexCounts = analyticsSeries{}, analyticsSeries{}
-	s.codexTotal, s.codexContext = analyticsUsage{}, codexContextWeights{}
-	s.agyContext, s.claudePlan = agyContextWeights{}, claudePlanState{}
-	s.claudeLimits = nil
-	s.used, s.window = 0, 0
+	s.analyticsTranscript = analyticsTranscript{}
+}
+
+func analyticsCacheHit(read, input float64) float64 {
+	if input > 0 {
+		return read / input
+	}
+	return 0
+}
+
+func (s *analyticsSeries) mergeUsage(stats M) {
+	stats["partial"] = B(stats, "partial") || s.pricedRequests < s.count || s.missingCost
+	if s.pricedRequests > 0 {
+		stats["costUsd"] = N(stats, "costUsd") + s.cost
+	}
+	if s.count > 0 {
+		tokens := providerMap(stats["tokens"])
+		tokens["input"], tokens["cached"], tokens["output"] = N(tokens, "input")+s.input, N(tokens, "cached")+s.cached, N(tokens, "output")+s.output
+		stats["tokens"] = tokens
+	}
 }
 
 func (s *analyticsSeries) result(size int64) (M, M) {
 	cache := s.cacheBeforeRecent
 	recent := []M{}
 	for _, u := range s.requests {
-		gap := cache.observe(s.provider, u)
+		gap := cache.observe(s.provider, u.analyticsUsage)
 		recent = append(recent, M{"at": u.At, "model": u.Model, "read": u.Read, "write5m": u.Write5, "write1h": u.Write1, "uncached": u.Fresh, "output": u.Output, "gapMs": gap})
 	}
 	sort.SliceStable(recent, func(i, j int) bool { return N(recent[i], "at") > N(recent[j], "at") })
 	var summary any
 	if s.count > 0 {
-		lastInput := s.last.Fresh + s.last.Read + s.last.Write5 + s.last.Write1
-		hit := float64(0)
-		if lastInput > 0 {
-			hit = s.last.Read / lastInput
-		}
-		summary = M{"lastAt": s.last.At, "ttlMs": cache.ttl, "lastHit": hit}
+		summary = M{"lastAt": s.last.At, "ttlMs": cache.ttl, "lastHit": analyticsCacheHit(s.last.Read, s.last.inputTokens())}
 	}
-	var cost any
-	if s.pricedRequests > 0 {
-		cost = s.cost
-	}
-	stats := M{"costUsd": cost, "partial": s.pricedRequests < s.count || s.missingCost, "bytes": size, "cache": summary}
-	if s.count > 0 {
-		stats["tokens"] = M{"input": s.input, "cached": s.cached, "output": s.output}
-	}
-	hit := float64(0)
-	if s.input > 0 {
-		hit = s.cached / s.input
-	}
-	detail := M{"summary": summary, "totals": M{"read": s.cached, "write5m": s.write5, "write1h": s.write1, "uncached": max(0, s.input-s.cached-s.write5-s.write1), "requests": s.count, "hitRate": hit}, "expiredCount": cache.expired, "recent": recent}
+	stats := M{"costUsd": nil, "bytes": size, "cache": summary}
+	s.mergeUsage(stats)
+	detail := M{"summary": summary, "totals": M{"read": s.cached, "write5m": s.write5, "write1h": s.write1, "uncached": max(0, s.input-s.cached-s.write5-s.write1), "requests": s.count, "hitRate": analyticsCacheHit(s.cached, s.input)}, "expiredCount": cache.expired, "recent": recent}
 	if len(s.heatmap.Cells) > 0 {
 		detail["heatmap"] = cacheHeatmap{
 			RequestsPerCell: s.heatmap.RequestsPerCell,
@@ -657,9 +697,6 @@ func analyticsSessionID(info M) string {
 func (a *App) analytics(rec *Record) (M, M, error) {
 	p, id := S(rec.Info, "provider"), analyticsSessionID(rec.Info)
 	path := analyticsPath(p, id)
-	if path == "" {
-		return nil, nil, os.ErrNotExist
-	}
 	stats, detail, err := analyticsRead(p, path, a.Config.Raw)
 	if err != nil {
 		return nil, nil, err
@@ -671,24 +708,10 @@ func (a *App) analytics(rec *Record) (M, M, error) {
 			if !strings.HasSuffix(child.Name(), ".jsonl") {
 				continue
 			}
-			childStats, _, e := analyticsRead(p, filepath.Join(dir, child.Name()), a.Config.Raw)
-			if e != nil {
-				continue
-			}
-			stats["bytes"] = N(stats, "bytes") + N(childStats, "bytes")
-			if childStats["costUsd"] != nil {
-				stats["costUsd"] = N(stats, "costUsd") + N(childStats, "costUsd")
-			}
-			stats["partial"] = B(stats, "partial") || B(childStats, "partial")
-			t := providerMap(stats["tokens"])
-			c := providerMap(childStats["tokens"])
-			if len(c) == 0 {
-				continue
-			}
-			for _, k := range []string{"input", "cached", "output"} {
-				t[k] = N(t, k) + N(c, k)
-			}
-			stats["tokens"] = t
+			_ = readAnalyticsTranscript(p, filepath.Join(dir, child.Name()), a.Config.Raw, func(s *analyticsState, size int64) {
+				stats["bytes"] = N(stats, "bytes") + float64(size)
+				s.mergeUsage(stats)
+			})
 		}
 	}
 	return stats, detail, nil
@@ -706,91 +729,72 @@ func (a *App) readSessionAnalytics(rec *Record) bool {
 	}
 	defer a.analyticsBusy.Delete(id)
 	stats, detail, err := a.analytics(rec)
-	if err == nil {
-		changed := a.Store.applyAnalyticsStats(rec, stats)
-		if S(rec.Info, "provider") == "antigravity" && agyModelUnset(S(rec.Info, "model")) {
-			for _, request := range providerRows(detail["recent"]) {
-				if model := S(request, "model"); !agyModelUnset(model) {
-					a.Store.fillAgyConfig(rec, M{"model": model})
-					break
-				}
+	if err != nil {
+		return false
+	}
+	changed := a.Store.applyAnalyticsStats(rec, stats)
+	if S(rec.Info, "provider") == "antigravity" && agyModelUnset(S(rec.Info, "model")) {
+		for _, request := range providerRows(detail["recent"]) {
+			if model := S(request, "model"); !agyModelUnset(model) {
+				a.Store.fillAgyConfig(rec, M{"model": model})
+				break
 			}
 		}
-		return changed
 	}
-	return false
+	return changed
 }
 
 func (a *App) refreshClaudePlan(rec *Record) {
 	path := analyticsPath("claude", S(rec.Info, "externalId"))
-	if path == "" {
-		return
-	}
-	state := analyticsStateFor(path)
-	state.mu.Lock()
-	defer state.mu.Unlock()
-	if _, err := state.read("claude", path, a.Config.Raw); err != nil || !state.claudePlan.touched {
-		return
-	}
-	plan := state.claudePlan.snapshot()
-	if a.Store.applyClaudePlan(rec, plan) {
-		rec.Info["plan"] = plan
-	}
+	_ = readAnalyticsTranscript("claude", path, a.Config.Raw, func(s *analyticsState, _ int64) {
+		if s.claudePlan.touched {
+			if plan := s.claudePlan.snapshot(); a.Store.applyClaudePlan(rec, plan) {
+				rec.Info["plan"] = plan
+			}
+		}
+	})
 }
 
 func (s *Store) applyClaudePlan(source *Record, plan M) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	id := S(source.Info, "id")
-	current := s.records[id]
-	if s.closed || current == nil || S(current.Info, "provider") != "claude" ||
-		S(current.Info, "externalId") != S(source.Info, "externalId") || S(current.Info, "resumeAt") != S(source.Info, "resumeAt") {
-		return false
-	}
-	old, _ := json.Marshal(current.Info["plan"])
-	next, _ := json.Marshal(plan)
-	if string(old) != string(next) {
-		current.Info["plan"] = clone(plan)
-		s.dirty[id] = true
-		s.emitLocked(M{"type": "session", "session": current.Info})
-	}
-	return true
+	return s.updateCurrentSource(source, "claude", func(id string, current *Record) bool {
+		if S(current.Info, "resumeAt") != S(source.Info, "resumeAt") {
+			return false
+		}
+		s.replaceAnalyticsFieldLocked(id, current, "plan", current.Info["plan"], plan)
+		return true
+	})
 }
 
 func (s *Store) applyAnalyticsStats(source *Record, stats M) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	id := S(source.Info, "id")
-	current := s.records[id]
 	provider := S(source.Info, "provider")
-	if s.closed || current == nil || S(current.Info, "provider") != provider || S(current.Info, "externalId") != S(source.Info, "externalId") {
+	return s.updateCurrentSource(source, provider, func(id string, current *Record) bool {
+		previous := providerMap(current.Info["stats"])
+		tokens, prior := providerMap(stats["tokens"]), providerMap(previous["tokens"])
+		tokensChanged := N(tokens, "input") != N(prior, "input") || N(tokens, "cached") != N(prior, "cached") || N(tokens, "output") != N(prior, "output")
+		if stats["cache"] == nil && len(tokens) == 0 && len(previous) > 0 {
+			// No usage samples in this read. Keep the last cache and totals snapshot.
+			bytes := stats["bytes"]
+			stats = clone(previous)
+			stats["bytes"] = bytes
+		}
+		if S(previous, "costSource") == "provider" {
+			partial := tokensChanged || B(previous, "partial")
+			// ACP reports its cumulative cost independently of the transcript token counts.
+			if provider == "antigravity" || provider == "claude" && len(tokens) > 0 && (!partial || stats["costUsd"] == nil) {
+				stats["costUsd"], stats["costSource"], stats["partial"] = previous["costUsd"], "provider", provider == "claude" && partial
+			}
+		}
+		return s.replaceAnalyticsFieldLocked(id, current, "stats", previous, stats) &&
+			(tokensChanged || N(providerMap(stats["cache"]), "lastAt") != N(providerMap(previous["cache"]), "lastAt"))
+	})
+}
+
+func (s *Store) replaceAnalyticsFieldLocked(id string, rec *Record, field string, before any, after M) bool {
+	old, _ := json.Marshal(before)
+	next, _ := json.Marshal(after)
+	if bytes.Equal(old, next) {
 		return false
 	}
-	previous := providerMap(current.Info["stats"])
-	tokens, prior := providerMap(stats["tokens"]), providerMap(previous["tokens"])
-	if stats["cache"] == nil && len(tokens) == 0 && len(previous) > 0 {
-		// No usage samples in this read. Keep the last cache and totals snapshot.
-		bytes := stats["bytes"]
-		stats = clone(previous)
-		stats["bytes"] = bytes
-	}
-	if provider == "antigravity" && S(previous, "costSource") == "provider" {
-		// ACP reports the cumulative session cost independently of planner token records.
-		stats["costUsd"], stats["costSource"], stats["partial"] = previous["costUsd"], "provider", false
-	} else if provider == "claude" && S(previous, "costSource") == "provider" && len(tokens) > 0 {
-		matches := N(tokens, "input") == N(prior, "input") && N(tokens, "cached") == N(prior, "cached") && N(tokens, "output") == N(prior, "output")
-		if matches && !B(previous, "partial") || stats["costUsd"] == nil {
-			stats["costUsd"], stats["costSource"], stats["partial"] = previous["costUsd"], "provider", !matches || B(previous, "partial")
-		}
-	}
-	old, _ := json.Marshal(previous)
-	next, _ := json.Marshal(stats)
-	if string(old) != string(next) {
-		current.Info["stats"] = clone(stats)
-		s.dirty[id] = true
-		s.emitLocked(M{"type": "session", "session": current.Info})
-		return N(tokens, "input") != N(prior, "input") || N(tokens, "cached") != N(prior, "cached") ||
-			N(tokens, "output") != N(prior, "output") || N(providerMap(stats["cache"]), "lastAt") != N(providerMap(previous["cache"]), "lastAt")
-	}
-	return false
+	s.applyInfoPatchLocked(id, rec, M{field: after}, false)
+	return true
 }

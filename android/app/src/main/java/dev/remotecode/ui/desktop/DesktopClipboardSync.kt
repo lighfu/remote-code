@@ -17,7 +17,6 @@ import dev.remotecode.data.DesktopApi
 import dev.remotecode.data.ServerConfig
 import dev.remotecode.data.connectionIdentity
 import java.util.UUID
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -47,6 +46,10 @@ internal fun DesktopClipboardSync(api: DesktopApi, target: ServerConfig?, enable
         // in the desktop keyboard sheet also sync.
         fun focused() = WindowInspector.getGlobalWindowViews().any { it.hasWindowFocus() }
         var reportedFailure = false
+        fun reportTooLarge() {
+            errors.value(tooLarge.value)
+            reportedFailure = false
+        }
         suspend fun sync() {
             if (!focused()) return
             val seq = session.remoteSequence ?: api.clipboard(target).sequence.also { session.remoteSequence = it }
@@ -55,25 +58,21 @@ internal fun DesktopClipboardSync(api: DesktopApi, target: ServerConfig?, enable
             val stamp = description?.timestamp ?: 0L
             if (description != null && stamp > session.localStamp) {
                 val extras = description.extras
-                val isLocalText = extras?.getString(ClipOrigin) != session.origin &&
+                val value = if (extras?.getString(ClipOrigin) != session.origin &&
                     extras?.getBoolean("android.content.extra.IS_SENSITIVE", false) != true &&
-                    description.hasMimeType("text/*")
-                if (isLocalText) {
+                    description.hasMimeType("text/*")) {
                     val clip = clipboard.primaryClip
                     if (clip?.description?.timestamp != stamp) return
-                    val value = if (clip.itemCount == 1) clip.getItemAt(0).text?.toString() else null
-                    if (value != null && value.indexOf('\u0000') < 0) {
-                        if (value.length > ClipLimit || value.toByteArray().size > ClipLimit) {
-                            errors.value(tooLarge.value)
-                            reportedFailure = false
-                        } else {
-                            try {
-                                session.remoteSequence = api.copyToPc(target, seq, value).sequence
-                            } catch (e: ApiException) {
-                                if (e.code != 409) throw e
-                                // A newer PC copy arrived since the last poll. Fetch it next.
-                            }
-                        }
+                    clip.takeIf { it.itemCount == 1 }?.getItemAt(0)?.text?.toString()?.takeUnless { '\u0000' in it }
+                } else null
+                when {
+                    value == null -> Unit
+                    value.length > ClipLimit || value.toByteArray().size > ClipLimit -> reportTooLarge()
+                    else -> try {
+                        session.remoteSequence = api.copyToPc(target, seq, value).sequence
+                    } catch (e: ApiException) {
+                        if (e.code != 409) throw e
+                        // A newer PC copy arrived since the last poll. Fetch it next.
                     }
                 }
                 session.localStamp = stamp
@@ -82,10 +81,7 @@ internal fun DesktopClipboardSync(api: DesktopApi, target: ServerConfig?, enable
             if (!focused()) return
             // A phone copy may have arrived while the network request was in flight.
             if ((clipboard.primaryClipDescription?.timestamp ?: 0L) > session.localStamp) return
-            if (update.tooLarge && update.sequence != session.remoteSequence) {
-                errors.value(tooLarge.value)
-                reportedFailure = false
-            }
+            if (update.tooLarge && update.sequence != session.remoteSequence) reportTooLarge()
             update.text?.let { value ->
                 val clip = ClipData.newPlainText(label.value, value)
                 clip.description.extras = PersistableBundle().apply {
@@ -100,18 +96,14 @@ internal fun DesktopClipboardSync(api: DesktopApi, target: ServerConfig?, enable
         }
         clipboard.addPrimaryClipChangedListener(listener)
         try {
-            while (true) {
-                try {
-                    sync()
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
+            repeatDesktopRequest(
+                onError = { e ->
                     if (!reportedFailure) errors.value(failed.value)
                     reportedFailure = true
-                    if (e is ApiException && e.code in setOf(401, 403, 404, 501)) break
-                }
-                withTimeoutOrNull(1200) { wake.receive() }
-            }
+                    e !is ApiException || e.code !in UnavailableDesktopFeatureStatuses
+                },
+                waitForNext = { withTimeoutOrNull(1200) { wake.receive() } },
+            ) { sync() }
         } finally {
             clipboard.removePrimaryClipChangedListener(listener)
             wake.close()

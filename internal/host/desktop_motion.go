@@ -10,49 +10,22 @@ import (
 	"github.com/gorilla/websocket"
 )
 
+const desktopInputBodyLimit = 32 << 10
+
 // Ordered motion can be pipelined. A rejected command ends the stream before
 // a later movement (or wheel event) can be applied to the wrong cursor position.
 func registerDesktopMotion(mux *http.ServeMux, supported bool, state *desktopInputState, shutdown <-chan struct{}) {
-	slots := make(desktopGate, 2)
 	upgrader := eventUpgrader
 	upgrader.HandshakeTimeout = 5 * time.Second
-	mux.HandleFunc("GET /api/desktop/motion", func(w http.ResponseWriter, r *http.Request) {
-		if !supported {
-			apiError(w, &HTTPError{http.StatusNotImplemented, "Remote desktop requires Windows"})
-			return
-		}
-		if err := slots.acquire(r.Context(), shutdown, "Desktop motion connections are busy"); err != nil {
-			desktopError(w, r, err)
-			return
-		}
-		defer slots.release()
-		ws, err := upgrader.Upgrade(w, r, nil)
-		if err != nil {
-			return
-		}
-		defer ws.Close()
+	handle := webSocketHandler(&upgrader, func(ws *websocket.Conn, r *http.Request) {
 		ctx, cancel := context.WithCancel(r.Context())
 		defer cancel()
-		ws.SetReadLimit(32 << 10)
-		pong := func(string) error { return ws.SetReadDeadline(time.Now().Add(time.Minute)) }
-		_ = pong("")
-		ws.SetPongHandler(pong)
+		configureSocketRead(ws, desktopInputBodyLimit)
 		go func() {
-			ping := time.NewTicker(25 * time.Second)
-			defer ping.Stop()
-			for {
-				select {
-				case <-ctx.Done():
-					return
-				case <-shutdown:
-				case <-ping.C:
-					if ws.WriteControl(websocket.PingMessage, nil, time.Now().Add(5*time.Second)) == nil {
-						continue
-					}
-				}
+			outcome, _ := pollUntil(ctx.Done(), shutdown, socketPingPeriod, 0, false, func(bool) bool { return pingSocket(ws) != nil })
+			if outcome != pollCancelled {
 				cancel()
 				ws.Close() // Unblock an idle reader, including during server shutdown.
-				return
 			}
 		}()
 
@@ -77,17 +50,19 @@ func registerDesktopMotion(mux *http.ServeMux, supported bool, state *desktopInp
 			} else if input.Type == "cursorDragMove" {
 				heldDrag = input.DragID
 			}
-			_ = ws.SetWriteDeadline(time.Now().Add(eventWriteTimeout))
 			if failure != nil {
-				if ws.WriteJSON(M{"sequence": seq, "status": failure.Status, "error": failure.Message}) == nil {
+				if writeSocketJSON(ws, M{"sequence": seq, "status": failure.Status, "error": failure.Message}, eventWriteTimeout) == nil {
 					closeRejectedMotion(ws)
 				}
 				return
 			}
-			if ws.WriteJSON(M{"sequence": seq, "revision": revision}) != nil {
+			if writeSocketJSON(ws, M{"sequence": seq, "revision": revision}, eventWriteTimeout) != nil {
 				return
 			}
 		}
+	})
+	registerDesktopStreamRoute(mux, "GET /api/desktop/motion", "Remote desktop", supported, shutdown, "", "Desktop motion connections are busy", func(w http.ResponseWriter, r *http.Request) func() {
+		return func() { handle(w, r) }
 	})
 }
 
@@ -113,11 +88,10 @@ func parseDesktopMotion(kind int, data []byte, expected int64) (desktopInput, in
 	if kind != websocket.TextMessage || json.Unmarshal(data, &body) != nil || body == nil {
 		return desktopInput{}, 0, errors.New("Expected a desktop motion object")
 	}
-	number, ok := body["sequence"].(float64)
-	if !ok || number < 1 || number > (1<<53)-1 || float64(int64(number)) != number {
+	seq, ok := desktopPositiveInteger(body["sequence"])
+	if !ok {
 		return desktopInput{}, 0, errors.New("Invalid desktop motion sequence")
 	}
-	seq := int64(number)
 	if seq != expected {
 		return desktopInput{}, seq, errors.New("Desktop motion is out of order")
 	}

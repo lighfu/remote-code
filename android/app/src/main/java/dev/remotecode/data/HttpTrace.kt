@@ -18,40 +18,32 @@ internal class HttpTrace(private val now: () -> Long = System::nanoTime) : Event
     private var connectStarted: Long? = null
     private var tlsStarted: Long? = null
     private var acquired: Long? = null
-    private var connected = false
-    private var dns = 0L
-    private var connect = 0L
-    private var tls = 0L
-    private var hasDns = false
-    private var hasConnect = false
-    private var hasTls = false
+    private var dns: Long? = null
+    private var connect: Long? = null
+    private var tls: Long? = null
 
     @Synchronized fun dispatched() { dispatched = now() }
     @Synchronized override fun callStart(call: Call) { callStarted = now() }
-    @Synchronized override fun dnsStart(call: Call, domainName: String) { hasDns = true; dnsStarted = now() }
-    @Synchronized override fun dnsEnd(call: Call, domainName: String, inetAddressList: List<InetAddress>) { dnsStarted?.let { dns += now() - it }; dnsStarted = null }
-    @Synchronized override fun connectStart(call: Call, inetSocketAddress: InetSocketAddress, proxy: Proxy) { hasConnect = true; connectStarted = now() }
-    @Synchronized override fun secureConnectStart(call: Call) { hasTls = true; tlsStarted = now() }
-    @Synchronized override fun secureConnectEnd(call: Call, handshake: Handshake?) { tlsStarted?.let { tls += now() - it }; tlsStarted = null }
+    @Synchronized override fun dnsStart(call: Call, domainName: String) { dns = dns ?: 0L; dnsStarted = now() }
+    @Synchronized override fun dnsEnd(call: Call, domainName: String, inetAddressList: List<InetAddress>) { dnsStarted?.let { dns = (dns ?: 0L) + (now() - it) }; dnsStarted = null }
+    @Synchronized override fun connectStart(call: Call, inetSocketAddress: InetSocketAddress, proxy: Proxy) { connect = connect ?: 0L; connectStarted = now() }
+    @Synchronized override fun secureConnectStart(call: Call) { tls = tls ?: 0L; tlsStarted = now() }
+    @Synchronized override fun secureConnectEnd(call: Call, handshake: Handshake?) { tlsStarted?.let { tls = (tls ?: 0L) + (now() - it) }; tlsStarted = null }
     @Synchronized override fun connectEnd(call: Call, inetSocketAddress: InetSocketAddress, proxy: Proxy, protocol: Protocol?) { finishConnect() }
     @Synchronized override fun connectFailed(call: Call, inetSocketAddress: InetSocketAddress, proxy: Proxy, protocol: Protocol?, ioe: IOException) { finishConnect() }
-    @Synchronized override fun connectionAcquired(call: Call, connection: Connection) { connected = true; acquired = now() }
+    @Synchronized override fun connectionAcquired(call: Call, connection: Connection) { acquired = now() }
 
-    private fun finishConnect() { connectStarted?.let { connect += now() - it }; connectStarted = null }
+    private fun finishConnect() { connectStarted?.let { connect = (connect ?: 0L) + (now() - it) }; connectStarted = null }
 
-    @Synchronized fun snapshot(): HttpTraceSnapshot = HttpTraceSnapshot(
+    @Synchronized fun snapshot(): NetTiming = NetTiming(
+        headersMs = 0, bodyMs = 0,
         queueMs = dispatched?.let { ((it - created) / 1_000_000).coerceAtLeast(0) },
-        dnsMs = if (hasDns) dns / 1_000_000 else null,
-        connectMs = if (hasConnect) connect / 1_000_000 else null,
-        tlsMs = if (hasTls) tls / 1_000_000 else null,
-        connectionWaitMs = if (connected) ((acquired!! - (callStarted ?: created) - dns - connect) / 1_000_000).coerceAtLeast(0) else null,
-        reusedConnection = if (connected) !hasConnect else null,
+        dnsMs = dns?.div(1_000_000),
+        connectMs = connect?.div(1_000_000),
+        tlsMs = tls?.div(1_000_000),
+        connectionWaitMs = acquired?.let { ((it - (callStarted ?: created) - (dns ?: 0L) - (connect ?: 0L)) / 1_000_000).coerceAtLeast(0) },
+        reusedConnection = acquired?.let { connect == null },
     )
 }
-
-internal data class HttpTraceSnapshot(
-    val queueMs: Long?, val dnsMs: Long?, val connectMs: Long?, val tlsMs: Long?,
-    val connectionWaitMs: Long?, val reusedConnection: Boolean?,
-)
 
 internal val HttpTraceFactory = EventListener.Factory { call -> call.request().tag(HttpTrace::class.java) ?: EventListener.NONE }

@@ -1,7 +1,8 @@
 package host
 
 import (
-	"encoding/json"
+	"cmp"
+	"slices"
 	"strings"
 )
 
@@ -9,11 +10,9 @@ const claudeSkillDirectoryPrefix = "Base directory for this skill:"
 
 func claudeSkillDirectory(text string) (string, string, bool) {
 	line, _, _ := strings.Cut(text, "\n")
-	if !strings.HasPrefix(line, claudeSkillDirectoryPrefix) {
-		return "", "", false
-	}
-	directory := strings.TrimSpace(strings.TrimPrefix(line, claudeSkillDirectoryPrefix))
-	if directory == "" {
+	directory, found := strings.CutPrefix(line, claudeSkillDirectoryPrefix)
+	directory = strings.TrimSpace(directory)
+	if !found || directory == "" {
 		return "", "", false
 	}
 	name := strings.TrimRight(directory, `/\`)
@@ -35,27 +34,10 @@ func claudeInjectedSkill(msg M, text string) (M, bool) {
 		name = trusted
 	}
 	entry := M{"kind": "skill", "tool": "Skill", "title": name, "text": text, "path": directory}
-	for _, key := range []string{"sourceToolUseID", "source_tool_use_id", "_trusted_skill_source"} {
-		if id := S(msg, key); id != "" {
-			entry["sourceToolUseId"] = id
-			break
-		}
+	if id := cmp.Or(S(msg, "sourceToolUseID"), S(msg, "source_tool_use_id"), S(msg, "_trusted_skill_source")); id != "" {
+		entry["sourceToolUseId"] = id
 	}
 	return entry, true
-}
-
-func claudeHasInjectedSkill(msg M) bool {
-	for _, entry := range claudeUserTextEntries(msg, false) {
-		if S(entry, "kind") == "skill" {
-			return true
-		}
-	}
-	return false
-}
-
-func claudeHasSkillMetadata(msg M, text string) bool {
-	_, ok := claudeInjectedSkill(msg, text)
-	return ok
 }
 
 // Some live transports omit isMeta. A source tool ID, or a tool result in the
@@ -65,21 +47,14 @@ func (p *nativeProvider) claudeSkillMessage(sid string, msg M) M {
 	if B(msg, "isMeta") || S(msg, "type") != "user" {
 		return msg
 	}
-	hasSkillBody := false
-	content := providerMap(msg["message"])["content"]
-	if text, ok := content.(string); ok {
-		_, _, hasSkillBody = claudeSkillDirectory(text)
-	} else {
-		for _, block := range providerRows(content) {
-			if S(block, "type") == "text" {
-				if _, _, ok := claudeSkillDirectory(S(block, "text")); ok {
-					hasSkillBody = true
-					break
-				}
-			}
+	blocks := claudeUserContentBlocks(providerMap(msg["message"])["content"])
+	if !slices.ContainsFunc(blocks, func(block M) bool {
+		if S(block, "type") != "text" {
+			return false
 		}
-	}
-	if !hasSkillBody {
+		_, _, ok := claudeSkillDirectory(S(block, "text"))
+		return ok
+	}) {
 		return msg
 	}
 	ids := []string{}
@@ -88,7 +63,7 @@ func (p *nativeProvider) claudeSkillMessage(sid string, msg M) M {
 			ids = append(ids, id)
 		}
 	}
-	for _, block := range providerRows(providerMap(msg["message"])["content"]) {
+	for _, block := range blocks {
 		if S(block, "type") == "tool_result" && !B(block, "is_error") {
 			ids = append(ids, S(block, "tool_use_id"))
 		}
@@ -101,20 +76,13 @@ func (p *nativeProvider) claudeSkillMessage(sid string, msg M) M {
 		return msg
 	}
 	for _, entry := range rec.Entries {
-		if S(entry, "tool") != "Skill" || S(entry, "kind") != "tool" || S(entry, "status") != "done" {
+		id := S(entry, "id")
+		if id == "" || !slices.Contains(ids, id) || S(entry, "tool") != "Skill" || S(entry, "kind") != "tool" || S(entry, "status") != "done" {
 			continue
 		}
-		for _, id := range ids {
-			if id == "" || id != S(entry, "id") {
-				continue
-			}
-			var input M
-			if json.Unmarshal([]byte(S(entry, "detail")), &input) != nil || S(input, "skill") == "" {
-				continue
-			}
+		if input, err := decodeJSON[M]([]byte(S(entry, "detail")), nil); err == nil && S(input, "skill") != "" {
 			out := clone(msg)
-			out["_trusted_skill_name"] = S(input, "skill")
-			out["_trusted_skill_source"] = id
+			out["_trusted_skill_name"], out["_trusted_skill_source"] = S(input, "skill"), id
 			return out
 		}
 	}
@@ -124,16 +92,7 @@ func (p *nativeProvider) claudeSkillMessage(sid string, msg M) M {
 // Correct only exact transcript-backed rows; retain their IDs, times, complete
 // text, attachments and source. Missing metadata rows are inserted at their
 // recorded time rather than after a later user answer.
-func (s *Store) repairClaudeSkillEntries(sid string, injected []M) {
-	if len(injected) == 0 {
-		return
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	rec := s.records[sid]
-	if s.closed || rec == nil || S(rec.Info, "provider") != "claude" {
-		return
-	}
+func (s *Store) repairClaudeSkillsLocked(sid string, rec *Record, injected []M) {
 	changed := false
 	previewWasSkill := false
 	for _, skill := range injected {
@@ -141,16 +100,11 @@ func (s *Store) repairClaudeSkillEntries(sid string, injected []M) {
 		if id == "" {
 			continue
 		}
-		found := false
-		for _, entry := range rec.Entries {
-			if S(entry, "id") != id {
-				continue
-			}
-			found = true
+		if entry := rec.entry(id); entry != nil {
 			oldRendering := M{"kind": "user", "text": S(skill, "text")}
 			cleanClaudePCMessage(oldRendering)
 			if S(entry, "kind") != "user" || S(entry, "text") != S(skill, "text") && S(entry, "text") != S(oldRendering, "text") || S(entry, "messageOrigin") == "peer" {
-				break
+				continue
 			}
 			previewWasSkill = previewWasSkill || S(rec.Info, "preview") == preview(S(entry, "text"))
 			for _, key := range []string{"kind", "tool", "title", "text", "path", "sourceToolUseId"} {
@@ -159,62 +113,56 @@ func (s *Store) repairClaudeSkillEntries(sid string, injected []M) {
 				}
 			}
 			changed = true
-			break
+			continue
 		}
-		if found || N(skill, "ts") <= 0 {
+		if N(skill, "ts") <= 0 {
 			continue
 		}
 		entry := clone(skill)
 		storeLimitEntry(entry)
-		at := len(rec.Entries)
-		for i, old := range rec.Entries {
-			if N(old, "ts") > N(entry, "ts") {
-				at = i
-				break
-			}
+		if at := slices.IndexFunc(rec.Entries, func(old M) bool { return N(old, "ts") > N(entry, "ts") }); at >= 0 {
+			rec.Entries = slices.Insert(rec.Entries, at, entry)
+		} else {
+			rec.Entries = append(rec.Entries, entry)
 		}
-		rec.Entries = append(rec.Entries, nil)
-		copy(rec.Entries[at+1:], rec.Entries[at:])
-		rec.Entries[at] = entry
 		changed = true
 	}
 	if changed {
 		s.flushDeltasLocked(sid, "")
-		rec.Entries = trimTimeline(rec.Entries, storeMaxEntries)
-		s.dirty[sid] = true
-		s.emitLocked(M{"type": "entries_removed", "sessionId": sid, "fromId": ""})
+		s.setTimelineLocked(sid, rec, trimTimeline(rec.Entries, storeMaxEntries))
 		if previewWasSkill {
-			last := lastPreviewMessage(rec.Entries)
-			s.setPreviewLocked(rec, last, int64(N(last, "ts")))
+			s.refreshTimelinePreviewLocked(rec)
 		}
 	}
 }
 
-// Loaded sessions can contain an old live user rendering even when they are no
-// longer being watched. Repair those at startup using the original transcript.
-func (p *nativeProvider) repairLoadedClaudeSkillHistory() {
+// Replay older live Skill renderings before looking for unresolved task cards.
+func (p *nativeProvider) repairLoadedClaudeHistory() {
+	p.repairClaudeHistoryWhere(func(rec *Record) bool {
+		return slices.ContainsFunc(rec.Entries, func(entry M) bool {
+			_, _, skill := claudeSkillDirectory(S(entry, "text"))
+			return skill && S(entry, "kind") == "user" && S(entry, "title") == "From PC"
+		})
+	}, func(rec *Record, path string) {
+		if err := p.readTranscript(rec, path); err != nil {
+			consoleLogf("[claude] Skill history repair deferred: %v", err)
+		}
+	})
+	p.repairClaudeHistoryWhere(hasUnresolvedClaudeAgents, func(rec *Record, path string) {
+		p.repairClaudeTaskTranscript(S(rec.Info, "id"), path)
+	})
+}
+
+func (p *nativeProvider) repairClaudeHistoryWhere(needed func(*Record) bool, repair func(*Record, string)) {
 	for _, info := range p.store.List() {
-		if S(info, "provider") != "claude" || S(info, "externalId") == "" {
+		external := S(info, "externalId")
+		if S(info, "provider") != "claude" || external == "" {
 			continue
 		}
 		rec := p.store.Get(S(info, "id"))
-		if rec == nil {
-			continue
-		}
-		needsRepair := false
-		for _, entry := range rec.Entries {
-			if S(entry, "kind") == "user" && S(entry, "title") == "From PC" {
-				if _, _, ok := claudeSkillDirectory(S(entry, "text")); ok {
-					needsRepair = true
-					break
-				}
-			}
-		}
-		if needsRepair {
-			if path := p.transcriptPath(S(info, "externalId")); path != "" {
-				if err := p.readTranscript(rec, path); err != nil {
-					consoleLogf("[claude] Skill history repair deferred: %v", err)
-				}
+		if rec != nil && needed(rec) {
+			if path := p.transcriptPath(external); path != "" {
+				repair(rec, path)
 			}
 		}
 	}

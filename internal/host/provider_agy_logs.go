@@ -1,41 +1,87 @@
 package host
 
 import (
+	"bytes"
+	"cmp"
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
+	"iter"
+	stdmaps "maps"
 	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 )
 
 type agyLogHub struct {
-	p             *nativeProvider
-	mu            sync.Mutex
-	closed        bool
-	children      map[string]string
-	tasks         map[string]agyBackgroundTask
-	finishedTasks map[string]string
-	stops         map[string]context.CancelFunc
-	reports       map[string]string
+	p        *nativeProvider
+	mu       sync.Mutex
+	closed   bool
+	children map[agyLogKey]string
+	tasks    map[agyLogKey]agyBackgroundTask
+	stops    map[agyLogKey]context.CancelFunc
+	reports  map[agyLogKey]string
 }
+
+type agyLogKey struct{ sid, source string }
 
 type agyBackgroundTask struct {
 	entryID           string
 	transcriptEntryID string
 	live              bool
+	finished          string
+}
+
+// The caller selects a window after checking the open file's current metadata.
+func readAgyLog(path string, limit int64, offset func(os.FileInfo) (int64, bool)) ([]byte, error) {
+	file, info, err := openRegularFile(path, nil, nil)
+	if file == nil {
+		return nil, err
+	}
+	defer file.Close()
+	start, ok := offset(info)
+	if !ok {
+		return nil, nil
+	}
+	return io.ReadAll(io.NewSectionReader(file, start, limit))
+}
+
+type agyLogTail struct{ size, modified int64 }
+
+func (t *agyLogTail) read(path string, limit int64, rereadRewrites bool) ([]byte, error) {
+	return readAgyLog(path, limit, func(info os.FileInfo) (int64, bool) {
+		size, modified := info.Size(), info.ModTime().UnixNano()
+		if size == t.size && (!rereadRewrites || modified == t.modified) {
+			return 0, false
+		}
+		t.size, t.modified = size, modified
+		return max(0, size-limit), true
+	})
+}
+
+func agyLogRows(data []byte) iter.Seq[M] {
+	return func(yield func(M) bool) {
+		for line := range bytes.Lines(data) {
+			if row, err := decodeJSON[M](line, nil); err == nil && !yield(row) {
+				return
+			}
+		}
+	}
 }
 
 func (p *nativeProvider) agyHub() *agyLogHub {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.agyLogs == nil {
-		p.agyLogs = &agyLogHub{p: p, children: map[string]string{}, tasks: map[string]agyBackgroundTask{}, finishedTasks: map[string]string{}, stops: map[string]context.CancelFunc{}, reports: map[string]string{}}
+		p.agyLogs = &agyLogHub{
+			p: p, children: map[agyLogKey]string{}, tasks: map[agyLogKey]agyBackgroundTask{},
+			stops: map[agyLogKey]context.CancelFunc{}, reports: map[agyLogKey]string{},
+		}
 	}
 	return p.agyLogs
 }
@@ -54,8 +100,7 @@ func (p *nativeProvider) closeAgyLogs() {
 	liveSessions := map[string]bool{}
 	for key, task := range hub.tasks {
 		if task.live {
-			sid, _, _ := strings.Cut(key, "\x00")
-			liveSessions[sid] = true
+			liveSessions[key.sid] = true
 		}
 	}
 	clear(hub.tasks)
@@ -67,25 +112,16 @@ func (p *nativeProvider) closeAgyLogs() {
 func (h *agyLogHub) stopSession(sid string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	prefix := sid + "\x00"
 	for key, stop := range h.stops {
-		if strings.HasPrefix(key, prefix) {
+		if key.sid == sid {
 			stop()
 			delete(h.stops, key)
 			delete(h.children, key)
-			delete(h.tasks, key)
 		}
 	}
-	for key := range h.reports {
-		if strings.HasPrefix(key, prefix) {
-			delete(h.reports, key)
-		}
-	}
-	for key := range h.finishedTasks {
-		if strings.HasPrefix(key, prefix) {
-			delete(h.finishedTasks, key)
-		}
-	}
+	belongsToSession := func(key agyLogKey, _ string) bool { return key.sid == sid }
+	stdmaps.DeleteFunc(h.reports, belongsToSession)
+	stdmaps.DeleteFunc(h.tasks, func(key agyLogKey, _ agyBackgroundTask) bool { return key.sid == sid })
 }
 
 var agyChildID = regexp.MustCompile(`(?i)"conversationId"\s*:\s*"([a-f0-9-]{36})"`)
@@ -113,126 +149,206 @@ func agyLogPath(raw string) string {
 	}
 	return path
 }
-func agyParseChild(raw string) (string, string) {
-	m := agyChildID.FindStringSubmatch(raw)
+func agyParseLogLink(raw string, id, uri *regexp.Regexp) (string, string) {
+	m := id.FindStringSubmatch(raw)
 	if m == nil {
 		return "", ""
 	}
 	path := ""
-	if uri := agyChildURI.FindStringSubmatch(raw); uri != nil {
-		path = agyLogPath(uri[1])
+	if match := uri.FindStringSubmatch(raw); match != nil {
+		path = agyLogPath(match[1])
 	}
 	return m[1], path
 }
+func agyParseChild(raw string) (string, string) {
+	return agyParseLogLink(raw, agyChildID, agyChildURI)
+}
 func agyParseBackground(raw string) (string, string, string) {
-	m := agyBackgroundID.FindStringSubmatch(raw)
-	if m == nil {
+	id, path := agyParseLogLink(raw, agyBackgroundID, agyBackgroundURI)
+	if id == "" {
 		return "", "", ""
 	}
-	path := ""
-	if uri := agyBackgroundURI.FindStringSubmatch(raw); uri != nil {
-		path = agyLogPath(uri[1])
+	_, output, _ := strings.Cut(raw, "Log output:\n")
+	output, _, _ = strings.Cut(output, "\nYOU MUST")
+	return id, path, strings.TrimRight(strings.ReplaceAll(output, "\r\n", "\n"), "\n")
+}
+
+type agyAgentDescription struct{ title, prompt string }
+
+func describeAgyAgent(name string, args M, transcript bool) (agyAgentDescription, bool) {
+	description := agyAgentDescription{S(args, "Role"), S(args, "Prompt")}
+	invoked := strings.Contains(strings.ToLower(name), "invoke_subagent")
+	if transcript {
+		description.title = cmp.Or(description.title, S(args, "TypeName"))
+		return description, invoked || description.prompt != "" && (args["TypeName"] != nil || args["Role"] != nil)
 	}
-	output := ""
-	if at := strings.Index(raw, "Log output:\n"); at >= 0 {
-		output = raw[at+len("Log output:\n"):]
-		if end := strings.Index(output, "\nYOU MUST"); end >= 0 {
-			output = output[:end]
+	return description, invoked || args["Prompt"] != nil && args["Role"] != nil
+}
+
+func agyToolEntry(id, tool, title, status string, raw any, full bool, description agyAgentDescription, agent bool) M {
+	entry := M{"id": id, "kind": "tool"}
+	if status != "" {
+		entry["status"] = status
+	}
+	if agent {
+		entry["tool"], entry["title"], entry["detail"] = "Agent", description.title, description.prompt
+	} else if full {
+		entry["tool"], entry["title"], entry["detail"] = tool, title, providerPretty(raw)
+	}
+	return entry
+}
+
+type agyTranscriptProjection struct {
+	provider *nativeProvider
+	hub      *agyLogHub // Live watchers can report directly and attach more logs.
+	sid      string
+	parent   *string // Only child logs project rows beneath an agent card.
+	aliases  map[agyAgentDescription]string
+	pending  []string
+}
+
+func (p *agyTranscriptProjection) projectRootRows(external string, rows iter.Seq[M], seen map[string]bool) {
+	for row := range rows {
+		p.project(fmt.Sprintf("pc:%s:%.0f", external, N(row, "step_index")), row, p.hub != nil || seen[S(row, "_transcript_hash")])
+	}
+}
+
+func (p *agyTranscriptProjection) project(id string, row M, known bool) {
+	switch S(row, "type") {
+	case "USER_INPUT":
+		if p.hub != nil || known {
+			return
+		}
+		text := S(row, "content")
+		if _, rest, ok := strings.Cut(text, "<USER_REQUEST>"); ok {
+			if request, _, ok := strings.Cut(rest, "</USER_REQUEST>"); ok {
+				text = request
+			}
+		}
+		p.provider.store.Add(p.sid, M{"id": id, "ts": providerStamp(row["created_at"]), "kind": "user", "text": strings.TrimSpace(text), "title": "From PC"})
+	case "SYSTEM_MESSAGE":
+		if p.hub != nil {
+			p.hub.report(p.sid, S(row, "content"))
+		}
+	case "PLANNER_RESPONSE":
+		p.appendPlanner(id, row, known)
+	default:
+		p.toolResult(id, row, known)
+	}
+}
+
+func (p *agyTranscriptProjection) toolResult(id string, row M, known bool) {
+	content, status := S(row, "content"), "done"
+	if S(row, "status") == "ERROR" {
+		status = "error"
+	}
+	if len(p.pending) == 0 {
+		if p.parent != nil && content != "" {
+			p.provider.store.Add(p.sid, M{"id": id, "parent": *p.parent, "ts": providerStamp(row["created_at"]), "kind": "tool", "tool": strings.ToLower(S(row, "type")), "output": providerTruncate(content, 20000), "status": status})
+		}
+		return
+	}
+	toolID := p.pending[0]
+	p.pending = p.pending[1:]
+	if p.hub != nil {
+		if p.parent == nil {
+			status = "" // Root watching links logs without rewriting the tool output.
+		}
+		p.hub.observeTool(p.sid, toolID, content, "", status, true, nil)
+		return
+	}
+	if !known {
+		if child, _ := agyParseChild(content); child != "" && status != "error" {
+			status = "running"
+		}
+		if task, _, _ := agyParseBackground(content); task != "" {
+			status = "running"
+		}
+		p.provider.store.Patch(p.sid, toolID, M{"status": status, "output": content})
+	}
+}
+
+func (p *agyTranscriptProjection) appendPlanner(id string, row M, known bool) {
+	var ts int64
+	add := func(entry M) {
+		entry["ts"] = ts
+		if p.parent != nil {
+			entry["parent"] = *p.parent
+		}
+		p.provider.store.Add(p.sid, entry)
+	}
+	if !known {
+		ts = providerStamp(row["created_at"])
+		if text := S(row, "thinking"); text != "" {
+			add(M{"id": id + ":thought", "kind": "thinking", "text": text})
+		}
+		if text := S(row, "content"); text != "" {
+			add(M{"id": id, "kind": "assistant", "text": text})
+			if p.parent != nil {
+				p.provider.store.Patch(p.sid, *p.parent, M{"progress": providerTruncate(text, 180)})
+			}
 		}
 	}
-	return m[1], path, strings.TrimRight(strings.ReplaceAll(output, "\r\n", "\n"), "\n")
+	for i, call := range providerRows(row["tool_calls"]) {
+		toolID := fmt.Sprintf("%s:tool:%d", id, i)
+		name, raw := S(call, "name"), call["args"]
+		args := providerMap(raw)
+		description, agent := describeAgyAgent(name, args, true)
+		if alias, found := p.aliases[description]; agent && found {
+			toolID = alias
+		}
+		p.pending = append(p.pending, toolID)
+		if known {
+			continue
+		}
+		if p.parent != nil {
+			raw = args
+			if message := S(args, "Message"); name == "send_message" && message != "" {
+				p.provider.store.Patch(p.sid, *p.parent, M{"progress": providerTruncate(message, 180)})
+			}
+		}
+		add(agyToolEntry(toolID, name, name, "running", raw, true, description, agent))
+	}
 }
-func agySubagent(name string, args M) bool {
-	return strings.Contains(strings.ToLower(name), "invoke_subagent") || S(args, "Prompt") != "" && (args["TypeName"] != nil || args["Role"] != nil)
-}
+
 func (p *nativeProvider) agyObserveTool(sid string, entry M, raw, output string, r *nativeSession) {
 	if p.name != "antigravity" {
 		return
 	}
 	hub := p.agyHub()
 	entryID, tool := S(entry, "id"), S(entry, "tool")
-	if tool == "Agent" {
-		if child, path := agyParseChild(output + "\n" + raw); child != "" {
-			hub.linkChild(sid, entryID, child, path)
-		}
-	}
-	task, path, logOutput := agyParseBackground(output)
-	if task == "" {
-		// Preserve the existing log discovery for providers that include markers in the update envelope.
-		task, path, logOutput = agyParseBackground(raw)
-		r = nil
-	}
 	if tool != "Bash" && tool != "PowerShell" && tool != "command" {
 		r = nil
 	}
-	if task != "" {
-		hub.startTask(sid, entryID, task, path, logOutput, r)
-	}
+	hub.observeTool(sid, entryID, output, raw, "", tool == "Agent", r)
 }
-func (p *nativeProvider) agyObserveRecords(rec *Record, path string, messages []M) {
+func (p *nativeProvider) agyObserveRecords(rec *Record, messages iter.Seq[M]) {
 	if p.name != "antigravity" || rec == nil {
 		return
 	}
-	sid := S(rec.Info, "id")
-	pending := []string{}
-	hub := p.agyHub()
-	for _, row := range messages {
-		step := N(row, "step_index")
-		id := fmt.Sprintf("pc:%s:%.0f", S(rec.Info, "externalId"), step)
-		kind := S(row, "type")
-		if kind == "PLANNER_RESPONSE" {
-			for i, call := range providerRows(row["tool_calls"]) {
-				toolID := fmt.Sprintf("%s:tool:%d", id, i)
-				if agySubagent(S(call, "name"), providerMap(call["args"])) {
-					title := S(providerMap(call["args"]), "Role")
-					if title == "" {
-						title = S(providerMap(call["args"]), "TypeName")
-					}
-					for _, entry := range rec.Entries {
-						if S(entry, "tool") == "Agent" && S(entry, "title") == title && S(entry, "detail") == S(providerMap(call["args"]), "Prompt") {
-							toolID = S(entry, "id")
-							break
-						}
-					}
-				}
-				pending = append(pending, toolID)
-			}
-			continue
-		}
-		if kind == "SYSTEM_MESSAGE" {
-			hub.report(sid, S(row, "content"))
-			continue
-		}
-		if kind == "USER_INPUT" {
-			continue
-		}
-		if len(pending) > 0 {
-			toolID := pending[0]
-			pending = pending[1:]
-			raw := S(row, "content")
-			if child, log := agyParseChild(raw); child != "" {
-				hub.linkChild(sid, toolID, child, log)
-			}
-			if task, log, output := agyParseBackground(raw); task != "" {
-				hub.startTask(sid, toolID, task, log, output, nil)
-			}
+	project := agyTranscriptProjection{provider: p, hub: p.agyHub(), sid: S(rec.Info, "id"), aliases: make(map[agyAgentDescription]string)}
+	// Match the first existing ACP card for each recorded agent call.
+	for _, entry := range slices.Backward(rec.Entries) {
+		if S(entry, "tool") == "Agent" {
+			project.aliases[agyAgentDescription{S(entry, "title"), S(entry, "detail")}] = S(entry, "id")
 		}
 	}
-	_ = path
+	project.projectRootRows(S(rec.Info, "externalId"), messages, nil)
 }
+
 func (h *agyLogHub) report(sid, raw string) {
 	m := agyReport.FindStringSubmatch(raw)
 	if m == nil {
 		return
 	}
 	sender, content := m[1], strings.TrimSpace(m[2])
-	key := sid + "\x00" + sender
+	key := agyLogKey{sid, sender}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.closed || h.finishedTasks[key] != "" || h.reports[key] == content {
+	background, task := h.tasks[key]
+	if h.closed || background.finished != "" || h.reports[key] == content {
 		return
 	}
-	background, task := h.tasks[key]
 	entryID := h.children[key]
 	code := agyTaskCode.FindStringSubmatch(content)
 	status := "done"
@@ -241,23 +357,20 @@ func (h *agyLogHub) report(sid, raw string) {
 			status = "error"
 		}
 		// Cache the terminal status even if the transcript saw the exit before the live event.
-		h.finishedTasks[key] = status
+		h.tasks[key] = agyBackgroundTask{finished: status}
 	} else if entryID != "" {
 		h.reports[key] = content
 	}
 	stop := h.stops[key]
 	if task {
 		entryID = background.entryID
-		delete(h.tasks, key)
 		delete(h.stops, key)
+		if _, output, ok := strings.Cut(content, "Command output:\n"); ok {
+			content = output
+		}
 	}
 	if entryID == "" {
 		return
-	}
-	if task {
-		if at := strings.Index(content, "Command output:\n"); at >= 0 {
-			content = content[at+len("Command output:\n"):]
-		}
 	}
 	patch := M{"status": status, "output": providerTruncate(content, 20000)}
 	h.p.store.Patch(sid, entryID, patch)
@@ -275,12 +388,18 @@ func (h *agyLogHub) report(sid, raw string) {
 		}
 	}
 }
-func (h *agyLogHub) linkChild(sid, entryID, child, path string) {
-	key := sid + "\x00" + child
+
+// Report the presence of a child marker even if the child already has a watcher.
+func (h *agyLogHub) linkChild(sid, entryID, output string) bool {
+	child, path := agyParseChild(output)
+	if child == "" {
+		return false
+	}
+	key := agyLogKey{sid, child}
 	h.mu.Lock()
 	if h.closed || h.children[key] != "" || len(h.children) > 128 {
 		h.mu.Unlock()
-		return
+		return true
 	}
 	h.children[key] = entryID
 	ctx, stop := context.WithCancel(context.Background())
@@ -288,6 +407,24 @@ func (h *agyLogHub) linkChild(sid, entryID, child, path string) {
 	h.mu.Unlock()
 	h.p.store.Patch(sid, entryID, M{"status": "running"})
 	go h.followChild(ctx, sid, entryID, child, path)
+	return true
+}
+func (h *agyLogHub) observeTool(sid, entryID, output, envelope, status string, findChild bool, r *nativeSession) {
+	if findChild && h.linkChild(sid, entryID, output+"\n"+envelope) {
+		status = ""
+	}
+	if status != "" {
+		h.p.store.Patch(sid, entryID, M{"status": status, "output": providerTruncate(output, 20000)})
+	}
+	task, path, logOutput := agyParseBackground(output)
+	if task == "" && envelope != "" {
+		// An envelope-only replay can discover a log without counting as live work.
+		task, path, logOutput = agyParseBackground(envelope)
+		r = nil
+	}
+	if task != "" {
+		h.startTask(sid, entryID, task, path, logOutput, r)
+	}
 }
 func (h *agyLogHub) startTask(sid, entryID, task, path, output string, r *nativeSession) {
 	live := false
@@ -300,17 +437,17 @@ func (h *agyLogHub) startTask(sid, entryID, task, path, output string, r *native
 		// ACP can replay old tool updates while loading a session.
 		live = r.agyPromptActive.Load()
 	}
-	key := sid + "\x00" + task
+	key := agyLogKey{sid, task}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.closed {
 		return
 	}
-	if status := h.finishedTasks[key]; status != "" {
-		h.p.store.Patch(sid, entryID, M{"status": status})
-		return
-	}
 	if previous, exists := h.tasks[key]; exists {
+		if previous.finished != "" {
+			h.p.store.Patch(sid, entryID, M{"status": previous.finished})
+			return
+		}
 		if live && !previous.live {
 			if previous.entryID != entryID {
 				previous.transcriptEntryID = previous.entryID
@@ -338,45 +475,23 @@ func (h *agyLogHub) startTask(sid, entryID, task, path, output string, r *native
 	if path == "" {
 		return
 	}
-	go func() {
-		tick := time.NewTicker(700 * time.Millisecond)
-		defer tick.Stop()
-		last := int64(-1)
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-tick.C:
-				f, err := os.Open(path)
-				if err != nil {
-					continue
-				}
-				st, err := f.Stat()
-				if err != nil || !st.Mode().IsRegular() || st.Size() == last {
-					_ = f.Close()
-					continue
-				}
-				last = st.Size()
-				_, _ = f.Seek(max(0, st.Size()-20000), io.SeekStart)
-				bytes, err := io.ReadAll(io.LimitReader(f, 20000))
-				_ = f.Close()
-				if err == nil {
-					h.mu.Lock()
-					if current, exists := h.tasks[key]; exists {
-						h.p.store.Patch(sid, current.entryID, M{"output": strings.ToValidUTF8(strings.TrimRight(strings.ReplaceAll(string(bytes), "\r\n", "\n"), "\n"), "�")})
-					}
-					h.mu.Unlock()
-				}
+	tail := agyLogTail{size: -1}
+	go pollAtInterval(ctx.Done(), 700*time.Millisecond, false, func(bool) bool {
+		if raw, err := tail.read(path, 20000, false); err == nil && raw != nil {
+			h.mu.Lock()
+			if current, exists := h.tasks[key]; exists && current.finished == "" {
+				h.p.store.Patch(sid, current.entryID, M{"output": strings.ToValidUTF8(strings.TrimRight(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n"), "�")})
 			}
+			h.mu.Unlock()
 		}
-	}()
+		return true
+	})
 }
 
 func (h *agyLogHub) publishTaskCountLocked(sid string) {
-	prefix := sid + "\x00"
 	count := 0
 	for key, task := range h.tasks {
-		if task.live && strings.HasPrefix(key, prefix) {
+		if task.live && key.sid == sid {
 			count++
 		}
 	}
@@ -384,126 +499,43 @@ func (h *agyLogHub) publishTaskCountLocked(sid string) {
 }
 func (h *agyLogHub) followChild(ctx context.Context, sid, parent, child, path string) {
 	var offset int64
-	rest := ""
-	pending := []string{}
+	var rest []byte
+	projection := agyTranscriptProjection{provider: h.p, hub: h, sid: sid, parent: &parent}
 	seen := map[int64]bool{}
-	tick := time.NewTicker(2 * time.Second)
-	defer tick.Stop()
-	read := func() {
+	pollAtInterval(ctx.Done(), 2*time.Second, true, func(initial bool) bool {
+		if !initial && h.p.store.infoRecord(sid) == nil {
+			return false
+		}
 		if path == "" {
 			path = h.p.transcriptPath(child)
 		}
 		if path == "" {
-			return
+			return true
 		}
-		file, err := os.Open(path)
-		if err != nil {
-			return
-		}
-		defer file.Close()
-		st, err := file.Stat()
-		if err != nil || !st.Mode().IsRegular() {
-			return
-		}
-		if st.Size() < offset {
-			offset = 0
-			rest = ""
-			seen = map[int64]bool{}
-			pending = nil
-		}
-		if st.Size() == offset {
-			return
-		}
-		_, err = file.Seek(offset, io.SeekStart)
-		if err != nil {
-			return
-		}
-		raw, err := io.ReadAll(io.LimitReader(file, 8*1024*1024))
-		if err != nil {
-			return
+		raw, err := readAgyLog(path, 8<<20, func(info os.FileInfo) (int64, bool) {
+			if info.Size() < offset {
+				offset, rest, projection.pending = 0, nil, nil
+				seen = map[int64]bool{}
+			}
+			return offset, info.Size() != offset
+		})
+		if err != nil || raw == nil {
+			return true
 		}
 		offset += int64(len(raw))
-		lines := strings.Split(rest+string(raw), "\n")
-		rest = lines[len(lines)-1]
-		for _, line := range lines[:len(lines)-1] {
-			var row M
-			if json.Unmarshal([]byte(line), &row) != nil {
-				continue
-			}
+		raw = append(rest, raw...)
+		complete := completeLogLines(raw)
+		rest = raw[len(complete):]
+		for row := range agyLogRows(complete) {
 			step := int64(N(row, "step_index"))
 			if seen[step] {
 				continue
 			}
 			seen[step] = true
-			id := fmt.Sprintf("agyc:%s:%d", child, step)
-			ts := providerStamp(row["created_at"])
-			add := func(entry M) { entry["parent"] = parent; entry["ts"] = ts; h.p.store.Add(sid, entry) }
-			switch S(row, "type") {
-			case "USER_INPUT":
-				continue
-			case "SYSTEM_MESSAGE":
-				h.report(sid, S(row, "content"))
-			case "PLANNER_RESPONSE":
-				if text := S(row, "thinking"); text != "" {
-					add(M{"id": id + ":thought", "kind": "thinking", "text": text})
-				}
-				if text := S(row, "content"); text != "" {
-					add(M{"id": id, "kind": "assistant", "text": text})
-					h.p.store.Patch(sid, parent, M{"progress": providerTruncate(text, 180)})
-				}
-				for i, call := range providerRows(row["tool_calls"]) {
-					toolID := fmt.Sprintf("%s:tool:%d", id, i)
-					name := S(call, "name")
-					args := providerMap(call["args"])
-					entry := M{"id": toolID, "kind": "tool", "tool": name, "title": name, "detail": providerPretty(args), "status": "running"}
-					if agySubagent(name, args) {
-						entry["tool"] = "Agent"
-						entry["title"] = S(args, "Role")
-						if S(entry, "title") == "" {
-							entry["title"] = S(args, "TypeName")
-						}
-						entry["detail"] = S(args, "Prompt")
-					}
-					if name == "send_message" && S(args, "Message") != "" {
-						h.p.store.Patch(sid, parent, M{"progress": providerTruncate(S(args, "Message"), 180)})
-					}
-					add(entry)
-					pending = append(pending, toolID)
-				}
-			default:
-				content := S(row, "content")
-				status := "done"
-				if S(row, "status") == "ERROR" {
-					status = "error"
-				}
-				if len(pending) > 0 {
-					toolID := pending[0]
-					pending = pending[1:]
-					if childID, log := agyParseChild(content); childID != "" {
-						h.linkChild(sid, toolID, childID, log)
-					} else {
-						h.p.store.Patch(sid, toolID, M{"status": status, "output": providerTruncate(content, 20000)})
-					}
-					if task, log, out := agyParseBackground(content); task != "" {
-						h.startTask(sid, toolID, task, log, out, nil)
-					}
-				} else if content != "" {
-					add(M{"id": id, "kind": "tool", "tool": strings.ToLower(S(row, "type")), "output": providerTruncate(content, 20000), "status": status})
-				}
-			}
+			projection.project(fmt.Sprintf("agyc:%s:%d", child, step), row, false)
 		}
-	}
-	for {
-		read()
-		select {
-		case <-ctx.Done():
-			return
-		case <-tick.C:
-			if h.p.store.Get(sid) == nil {
-				return
-			}
-		}
-	}
+		return true
+	})
 }
 func (p *nativeProvider) agyBackgroundEntry(sid, id string) bool {
 	p.mu.Lock()
@@ -515,7 +547,7 @@ func (p *nativeProvider) agyBackgroundEntry(sid, id string) bool {
 	hub.mu.Lock()
 	defer hub.mu.Unlock()
 	for key, entry := range hub.tasks {
-		if strings.HasPrefix(key, sid+"\x00") && entry.entryID == id {
+		if key.sid == sid && entry.finished == "" && entry.entryID == id {
 			return true
 		}
 	}
@@ -527,7 +559,7 @@ func (p *nativeProvider) watchAgyRoot(sid, external string) {
 		return
 	}
 	hub := p.agyHub()
-	key := sid + "\x00root:" + external
+	key := agyLogKey{sid, "root:" + external}
 	hub.mu.Lock()
 	if hub.closed || hub.stops[key] != nil {
 		hub.mu.Unlock()
@@ -536,49 +568,23 @@ func (p *nativeProvider) watchAgyRoot(sid, external string) {
 	ctx, stop := context.WithCancel(context.Background())
 	hub.stops[key] = stop
 	hub.mu.Unlock()
-	go func() {
-		tick := time.NewTicker(2 * time.Second)
-		defer tick.Stop()
-		var lastSize int64 = -1
-		var lastTime int64
-		for {
-			rec := p.store.Get(sid)
-			if rec == nil {
-				return
-			}
-			path := p.transcriptPath(external)
-			if path != "" {
-				file, err := os.Open(path)
-				if err == nil {
-					st, statErr := file.Stat()
-					if statErr == nil && st.Mode().IsRegular() && (st.Size() != lastSize || st.ModTime().UnixNano() != lastTime) {
-						lastSize, lastTime = st.Size(), st.ModTime().UnixNano()
-						start := max(0, st.Size()-8*1024*1024)
-						_, _ = file.Seek(start, io.SeekStart)
-						raw, readErr := io.ReadAll(io.LimitReader(file, 8*1024*1024))
-						if readErr == nil {
-							rows := []M{}
-							lines := strings.Split(string(raw), "\n")
-							if start > 0 && len(lines) > 0 {
-								lines = lines[1:]
-							}
-							for _, line := range lines {
-								var row M
-								if json.Unmarshal([]byte(line), &row) == nil {
-									rows = append(rows, row)
-								}
-							}
-							p.agyObserveRecords(rec, path, rows)
-						}
-					}
-					_ = file.Close()
-				}
-			}
-			select {
-			case <-ctx.Done():
-				return
-			case <-tick.C:
-			}
+	tail := agyLogTail{size: -1}
+	go pollAtInterval(ctx.Done(), 2*time.Second, true, func(bool) bool {
+		rec := p.store.Get(sid)
+		if rec == nil {
+			return false
 		}
-	}()
+		path := p.transcriptPath(external)
+		if path == "" {
+			return true
+		}
+		const limit = 8 << 20
+		if raw, err := tail.read(path, limit, true); err == nil && raw != nil {
+			if tail.size > limit {
+				raw = afterFirstLogLine(raw)
+			}
+			p.agyObserveRecords(rec, agyLogRows(raw))
+		}
+		return true
+	})
 }

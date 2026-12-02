@@ -1,8 +1,9 @@
 package host
 
 import (
+	"cmp"
 	"context"
-	"reflect"
+	"path"
 	"slices"
 	"strings"
 	"time"
@@ -36,36 +37,29 @@ func (p *nativeProvider) openCodexAgentSession(ctx context.Context, parent *Reco
 	if entryID == "" || len(entryID) > 512 {
 		return nil, &HTTPError{400, "A valid agent entry ID is required"}
 	}
+	if followsCodexAgent(parent.Info) {
+		thread := S(parent.Info, "codexAgentThread")
+		if entry := parent.entry(entryID); entry != nil &&
+			!p.codexMirrorScope(parent.Info, p.codexAgentRollout(thread, false), "").includes(entry) {
+			return nil, &HTTPError{404, "Codex subagent not found"}
+		}
+	}
 	parentID := S(parent.Info, "id")
-	if rec := p.store.codexAgentSession(parentID, entryID, "", nil); rec != nil {
-		p.followCodexAgentDesktop(parent.Info, rec.Info)
-		p.refreshCodexAgentSession(ctx, rec, !B(rec.Info, "codexAgentHydrated"))
-		if current := p.store.infoRecord(S(rec.Info, "id")); current != nil {
-			return current.Info, nil
+	rec := p.store.codexAgentSession(parentID, entryID, "", nil)
+	if rec == nil {
+		source, err := p.resolveCodexAgentThread(ctx, parent, entryID)
+		if err != nil {
+			return nil, err
 		}
-		return nil, &HTTPError{404, "Session not found"}
-	}
-	source, err := p.resolveCodexAgentThread(ctx, parent, entryID)
-	if err != nil {
-		return nil, err
-	}
-	title = strings.TrimSpace(title)
-	if title == "" {
-		for _, entry := range parent.Entries {
-			if S(entry, "id") == entryID {
-				title = strings.TrimSpace(S(entry, "title"))
-				break
-			}
+		if strings.TrimSpace(title) == "" {
+			title = S(parent.entry(entryID), "title")
 		}
+		info := agentSessionInfo("codex", parent.Info, parentID, entryID, title)
+		info["codexAgentThread"], info["mode"], info["effort"] = source, parent.Info["mode"], parent.Info["effort"]
+		rec = p.store.codexAgentSession(parentID, entryID, source, info)
+	} else if S(rec.Info, "codexAgentThread") == analyticsSessionID(parent.Info) {
+		return nil, &HTTPError{404, "Codex subagent conversation was not found"}
 	}
-	if title == "" {
-		title = "Subagent"
-	}
-	rec := p.store.codexAgentSession(parentID, entryID, source, M{
-		"provider": "codex", "cwd": parent.Info["cwd"], "title": providerTruncate(title, 160), "titlePinned": true,
-		"agentParentId": parentID, "agentEntryId": entryID, "codexAgentThread": source,
-		"thinking": parent.Info["thinking"], "mode": parent.Info["mode"], "effort": parent.Info["effort"],
-	})
 	p.followCodexAgentDesktop(parent.Info, rec.Info)
 	p.refreshCodexAgentSession(ctx, rec, !B(rec.Info, "codexAgentHydrated"))
 	if current := p.store.infoRecord(S(rec.Info, "id")); current != nil {
@@ -78,27 +72,42 @@ func (p *nativeProvider) followCodexAgentDesktop(parent, child M) {
 	if !B(parent, "desktop") || !followsCodexAgent(child) {
 		return
 	}
-	p.mu.Lock()
-	desktop := p.desktop
-	p.mu.Unlock()
-	if desktop != nil {
+	if desktop := p.existingDesktop(); desktop != nil {
 		go desktop.followChild(S(child, "codexAgentThread"), S(parent, "id"), S(child, "agentEntryId"))
 	}
 }
 
 func (s *Store) codexAgentSession(parentID, entryID, source string, info M) *Record {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, rec := range s.records {
-		if S(rec.Info, "provider") == "codex" && S(rec.Info, "agentParentId") == parentID &&
-			(S(rec.Info, "agentEntryId") == entryID || source != "" && S(rec.Info, "codexAgentThread") == source) {
-			return &Record{Info: snapshotMap(rec.Info)}
+	return s.agentSession("codex", parentID, entryID, "codexAgentThread", source, info)
+}
+
+type codexAgentScope struct{ thread, parent, path string }
+
+func (scope codexAgentScope) includes(entry M) bool {
+	if !isCodexAgentCard(entry) {
+		return true
+	}
+	for _, thread := range codexAgentCardThreads(entry) {
+		if thread != "" && (thread == scope.thread || thread == scope.parent) {
+			return false
 		}
 	}
-	if info == nil {
-		return nil
+	childPath := codexAgentPath(S(entry, "codexAgentPath"))
+	return scope.path == "" || childPath == "" || path.Dir(childPath) == scope.path
+}
+
+func (p *nativeProvider) codexMirrorScope(info M, rollout codexAgentRollout, livePath string) codexAgentScope {
+	scope := codexAgentScope{thread: S(info, "codexAgentThread"), parent: rollout.parent, path: cmp.Or(livePath, codexAgentPath(rollout.agentPath))}
+	parentID, entryID := S(info, "agentParentId"), S(info, "agentEntryId")
+	if scope.parent == "" {
+		if parent := p.store.infoRecord(parentID); parent != nil {
+			scope.parent = analyticsSessionID(parent.Info)
+		}
 	}
-	return s.createLocked(info)
+	if scope.path == "" {
+		scope.path = codexAgentPath(p.codexAgentOwnerPath(parentID, entryID))
+	}
+	return scope
 }
 
 func (p *nativeProvider) refreshCodexAgentSession(ctx context.Context, rec *Record, loadHistory bool) {
@@ -108,47 +117,53 @@ func (p *nativeProvider) refreshCodexAgentSession(ctx context.Context, rec *Reco
 	sid, thread := S(rec.Info, "id"), S(rec.Info, "codexAgentThread")
 	patch := M{}
 	var snapshot []M
-	var hydrated bool
-	var childStatus string
-	p.mu.Lock()
-	desktop := p.desktop
-	p.mu.Unlock()
-	if desktop != nil {
+	var runtime, cwd, livePath string
+	var liveTurns []M
+	if desktop := p.existingDesktop(); desktop != nil {
 		if state, err := desktop.currentState(thread); err == nil {
-			if cwd := S(state, "cwd"); cwd != "" {
-				patch["cwd"] = cwd
-			}
-			turns := desktopTurns(state)
-			if len(turns) != 0 {
-				snapshot, hydrated = p.projectCodexAgentTurns(sid, turns, true), true
-			}
-			childStatus = codexAgentConversationStatus(S(providerMap(state["threadRuntimeStatus"]), "type"), turns)
+			livePath = codexAgentPath(S(state, "agentPath"))
+			cwd = S(state, "cwd")
+			liveTurns = desktopTurns(state)
+			snapshot = p.projectCodexAgentHistory(sid, liveTurns, true, nil)
+			runtime = S(providerMap(state["threadRuntimeStatus"]), "type")
 		}
 	}
-	if !hydrated && loadHistory {
+	rollout := p.codexAgentRollout(thread, len(snapshot) == 0)
+	parentID, entryID := S(rec.Info, "agentParentId"), S(rec.Info, "agentEntryId")
+	source := p.codexMirrorScope(rec.Info, rollout, livePath)
+	var rolloutRows []M
+	if len(snapshot) == 0 {
+		rolloutRows = p.projectCodexAgentHistory(sid, nil, false, &rollout)
+	}
+	if len(snapshot) == 0 && len(rolloutRows) == 0 && loadHistory {
 		check, cancel := context.WithTimeout(ctx, 7*time.Second)
-		if wire, err := p.ensureRPC(check); err == nil {
-			if meta, turns, err := p.readCodexHistory(check, wire, thread); err == nil {
-				snapshot, hydrated = p.projectCodexAgentTurns(sid, turns, false), len(turns) != 0
-				if cwd := S(meta, "cwd"); cwd != "" {
-					patch["cwd"] = cwd
-				}
-				if state := codexAgentConversationStatus(S(providerMap(meta["status"]), "type"), turns); state != "" {
-					childStatus = state
-				}
+		if meta, turns, err := p.readCodexHistory(check, thread); err == nil {
+			snapshot = p.projectCodexAgentHistory(sid, turns, false, nil)
+			cwd = cmp.Or(S(meta, "cwd"), cwd)
+			if liveRuntime := S(providerMap(meta["status"]), "type"); liveRuntime != "" || len(turns) != 0 {
+				runtime, liveTurns = liveRuntime, turns
 			}
 		}
 		cancel()
 	}
-	if hydrated {
+	if cwd != "" {
+		patch["cwd"] = cwd
+	}
+	hydrated := len(snapshot) != 0
+	if hydrated || len(rolloutRows) != 0 {
 		patch["codexAgentHydrated"] = true
 	}
+	if rollout.nickname != "" && (S(rec.Info, "title") == "" || S(rec.Info, "title") == "Subagent") {
+		patch["title"] = rollout.nickname
+	}
+	p.reconcileCodexAgentCard(parentID, entryID, thread, runtime, liveTurns)
 	rows, status, prompt := p.store.codexAgentSourceRows(rec.Info)
-	if childStatus != "" {
+	if childStatus := codexAgentConversationStatus(runtime, liveTurns); childStatus != "" && rollout.status == "" {
 		status = childStatus
 	}
+	rows = append(rows, rolloutRows...)
 	patch["status"], patch["agentSourceActive"] = status, status == "running"
-	p.store.syncCodexAgentSession(rec.Info, rows, snapshot, hydrated, prompt, patch)
+	p.store.syncCodexAgentSession(rec.Info, rows, snapshot, hydrated, prompt, patch, source)
 }
 
 func codexAgentConversationStatus(runtime string, turns []M) string {
@@ -158,7 +173,7 @@ func codexAgentConversationStatus(runtime string, turns []M) string {
 	case "idle":
 		return "idle"
 	}
-	switch codexAgentTurnStatus(turns) {
+	switch codexAgentTurnStatus(lastCodexTurn(turns)) {
 	case "running":
 		return "running"
 	case "done", "error", "declined":
@@ -167,11 +182,8 @@ func codexAgentConversationStatus(runtime string, turns []M) string {
 	return ""
 }
 
-func codexAgentTurnStatus(turns []M) string {
-	if len(turns) == 0 {
-		return ""
-	}
-	switch S(turns[len(turns)-1], "status") {
+func codexAgentTurnStatus(turn M) string {
+	switch S(turn, "status") {
 	case "inProgress", "running":
 		return "running"
 	case "completed", "done":
@@ -184,25 +196,59 @@ func codexAgentTurnStatus(turns []M) string {
 	return ""
 }
 
-func (p *nativeProvider) projectCodexAgentTurns(sid string, turns []M, desktop bool) []M {
-	if len(turns) > 60 {
-		turns = turns[len(turns)-60:]
+func lastCodexTurn(turns []M) M {
+	if len(turns) == 0 {
+		return nil
 	}
+	return turns[len(turns)-1]
+}
+
+func codexTurnItems(turn M, desktop bool) []M {
+	items := providerRows(turn["items"])
+	if desktop {
+		return desktopMessages(items)
+	}
+	return items
+}
+
+func codexTurnCompletion(turn M, itemCompletion bool) func(M) bool {
+	done := S(turn, "status") != "inProgress"
+	if done || !itemCompletion {
+		return func(M) bool { return done }
+	}
+	completed := map[string]bool{}
+	for _, id := range providerAnswerList(turn["completedItemIds"]) {
+		completed[id] = true
+	}
+	return func(item M) bool {
+		return S(item, "type") == "userMessage" || item["completedAtMs"] != nil || completed[S(item, "id")]
+	}
+}
+
+func (p *nativeProvider) projectCodexAgentHistory(sid string, turns []M, desktop bool, rollout *codexAgentRollout) []M {
 	var rows []M
+	var positions map[string]int
 	add := func(_ string, entry M) M {
+		if positions != nil {
+			id := S(entry, "id")
+			if index, exists := positions[id]; exists {
+				rows[index] = entry
+				return entry
+			}
+			positions[id] = len(rows)
+		}
 		rows = append(rows, entry)
 		return entry
 	}
-	for _, turn := range turns {
-		items := providerRows(turn["items"])
-		if desktop {
-			items = desktopMessages(items)
-		}
-		completedIDs := providerAnswerList(turn["completedItemIds"])
-		for _, item := range items {
-			completed := S(turn, "status") != "inProgress" || S(item, "type") == "userMessage" ||
-				item["completedAtMs"] != nil || slices.Contains(completedIDs, S(item, "id"))
-			p.projectCodexItem(sid, item, completed, "", add, false)
+	apply := func(item M, completed bool) {
+		p.projectCodexItem(sid, item, completed, "", add, false)
+	}
+	if rollout == nil {
+		replayCodexTurns(recentCodexTurns(turns), desktop, true, apply)
+	} else {
+		positions = make(map[string]int, len(rollout.items))
+		for _, observed := range rollout.items {
+			apply(observed.item, observed.completed || rollout.status != "running" && rollout.turn == observed.turn)
 		}
 	}
 	return rows
@@ -217,7 +263,7 @@ func (s *Store) codexAgentSourceRows(info M) (rows []M, status, prompt string) {
 		return
 	}
 	card := S(info, "agentEntryId")
-	if !slices.ContainsFunc(parent.Entries, func(entry M) bool { return S(entry, "id") == card }) {
+	if parent.entryIndex(card) < 0 {
 		thread := S(info, "codexAgentThread")
 		for _, entry := range parent.Entries {
 			if S(entry, "tool") == "Agent" && slices.Contains(providerAnswerList(entry["codexAgentThreadIds"]), thread) {
@@ -244,77 +290,65 @@ func (s *Store) codexAgentSourceRows(info M) (rows []M, status, prompt string) {
 	return
 }
 
-func (s *Store) syncCodexAgentSession(info M, rows, snapshot []M, hydrated bool, prompt string, patch M) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+func (s *Store) syncCodexAgentSession(info M, rows, snapshot []M, hydrated bool, prompt string, patch M, scope codexAgentScope) {
 	id := S(info, "id")
-	rec := s.records[id]
-	if rec == nil || S(rec.Info, "codexAgentThread") != S(info, "codexAgentThread") || !followsCodexAgent(rec.Info) {
-		return
-	}
-	base := rec.Entries
-	if hydrated {
-		base = snapshot
-	}
-	entries := make([]M, 0, len(base)+len(rows))
-	positions := make(map[string]int, cap(entries))
-	promptID := "codex-agent-prompt:" + S(info, "agentEntryId")
-	for sourceIndex, source := range [][]M{base, rows} {
-		for _, entry := range source {
-			entryID := S(entry, "id")
-			if entryID == "" || entryID == promptID {
-				continue
-			}
-			if index, exists := positions[entryID]; exists {
-				first, latest := entries[index], entry
-				if hydrated && sourceIndex == 1 {
-					first, latest = latest, first
+	s.editRecord(id, func(rec *Record) {
+		if S(rec.Info, "codexAgentThread") != S(info, "codexAgentThread") || !followsCodexAgent(rec.Info) {
+			return
+		}
+		base := rec.Entries
+		if hydrated {
+			base = snapshot
+		}
+		entries := make([]M, 0, len(base)+len(rows))
+		positions := make(map[string]int, cap(entries))
+		promptID := "codex-agent-prompt:" + S(info, "agentEntryId")
+		for sourceIndex, source := range [][]M{base, rows} {
+			for _, entry := range source {
+				entryID := S(entry, "id")
+				if entryID == "" || entryID == promptID || !scope.includes(entry) {
+					continue
 				}
-				combined := clone(first)
-				providerMerge(combined, latest)
-				entries[index] = combined
-				continue
+				if index, exists := positions[entryID]; exists {
+					first, latest := entries[index], entry
+					if hydrated && sourceIndex == 1 {
+						first, latest = latest, first
+					}
+					combined := clone(first)
+					providerMerge(combined, latest)
+					entries[index] = combined
+					continue
+				}
+				positions[entryID] = len(entries)
+				entries = append(entries, entry)
 			}
-			positions[entryID] = len(entries)
-			entries = append(entries, entry)
 		}
-	}
-	if strings.TrimSpace(prompt) != "" && !slices.ContainsFunc(entries, func(entry M) bool { return S(entry, "kind") == "user" }) {
-		entries = append([]M{{"id": promptID, "kind": "user", "text": prompt, "ts": info["createdAt"]}}, entries...)
-	}
-	for key, value := range patch {
-		if reflect.DeepEqual(rec.Info[key], snapshotValue(value)) {
-			delete(patch, key)
+		// Older rows can arrive from the parent mirror after a newer desktop snapshot.
+		slices.SortStableFunc(entries, func(left, right M) int { return cmp.Compare(N(left, "ts"), N(right, "ts")) })
+		if strings.TrimSpace(prompt) != "" && !slices.ContainsFunc(entries, func(entry M) bool { return S(entry, "kind") == "user" }) {
+			entries = append([]M{{"id": promptID, "kind": "user", "text": prompt, "ts": info["createdAt"]}}, entries...)
 		}
-	}
-	if len(patch) != 0 {
-		s.updateLocked(id, patch, false)
-	}
-	if entries = trimTimeline(entries, storeMaxEntries); !reflect.DeepEqual(rec.Entries, snapshotValue(entries)) {
-		s.replaceEntriesLocked(id, entries)
-	}
+		s.patchAgentSessionLocked(id, rec, patch)
+		s.replaceAgentTimelineLocked(id, rec, entries)
+	})
 }
 
 func (s *Store) finishCodexAgentMirror(id, fork string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	rec := s.records[id]
-	if rec == nil {
-		return
-	}
-	for _, entry := range rec.Entries {
-		patch := M{}
-		if B(entry, "streaming") {
-			patch["streaming"] = false
+	s.editRecord(id, func(rec *Record) {
+		for _, entry := range rec.Entries {
+			patch := M{}
+			if B(entry, "streaming") {
+				patch["streaming"] = false
+			}
+			if S(entry, "kind") == "tool" && S(entry, "status") == "running" {
+				patch["status"] = "unknown"
+			}
+			if len(patch) != 0 {
+				s.patchEntryLocked(id, rec, S(entry, "id"), patch, "")
+			}
 		}
-		if S(entry, "kind") == "tool" && S(entry, "status") == "running" {
-			patch["status"] = "unknown"
-		}
-		if len(patch) != 0 {
-			s.patchEntryLocked(id, S(entry, "id"), patch, "")
-		}
-	}
-	s.updateLocked(id, M{"status": "idle", "agentSourceActive": false, "externalId": fork, "live": true, "context": nil, "stats": nil}, false)
+		s.applyInfoPatchLocked(id, rec, M{"status": "idle", "agentSourceActive": false, "externalId": fork, "live": true, "context": nil, "stats": nil}, false)
+	})
 }
 
 func (a *App) refreshFollowingCodexAgents(ctx context.Context) {
@@ -322,12 +356,8 @@ func (a *App) refreshFollowingCodexAgents(ctx context.Context) {
 	if p == nil {
 		return
 	}
-	for _, info := range a.Store.List() {
-		if ctx.Err() != nil {
-			return
-		}
-		if followsCodexAgent(info) {
-			p.refreshCodexAgentSession(ctx, &Record{Info: info}, false)
-		}
-	}
+	p.refreshCodexAgentCards(ctx)
+	a.refreshMatchingSessions(ctx, true, func(rec *Record) bool { return followsCodexAgent(rec.Info) }, func(rec *Record) {
+		p.refreshCodexAgentSession(ctx, rec, false)
+	})
 }

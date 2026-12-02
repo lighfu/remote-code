@@ -4,109 +4,105 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.update
 
 /** 全件の更新・削除が配信されるため、同じ接続では再取得しない。 */
 internal class BtwSnapshots(scope: CoroutineScope) {
     private data class LoadKey(val server: ConnectionIdentity?, val sessionId: String, val generation: Long)
-    private data class Stamp(val generation: Long, val lifetime: Long, val revision: Long, val reset: Long)
-    private data class Loaded(val server: ConnectionIdentity?, val generation: Long)
-    private data class Change(val revision: Long, val item: BtwItem?)
+    private data class Stamp(val key: LoadKey, val revision: Long, val session: Session)
+    private class Session {
+        var loaded: LoadKey? = null
+        var clearedAt = 0L
+        val items = linkedMapOf<String, BtwItem>()
+        val changes = linkedMapOf<String, SnapshotChange<BtwItem>>()
+        val deleted = mutableSetOf<String>()
+    }
+
+    private val forgotten = Session()
+    private val sessions = mutableMapOf<String, Session>()
     private val requests = SharedRequests<LoadKey>(scope)
     private val _values = MutableStateFlow<Map<String, List<BtwItem>>>(emptyMap())
     val values: StateFlow<Map<String, List<BtwItem>>> = _values.asStateFlow()
     private var generation = 0L
     private var revision = 0L
-    private var reset = 0L
-    private val lifetimes = mutableMapOf<String, Long>()
-    private val loaded = mutableMapOf<String, Loaded>()
-    private val changes = mutableMapOf<String, MutableMap<String, Change>>()
-    private val cleared = mutableMapOf<String, Long>()
-    private val forgotten = mutableSetOf<String>()
-    private val deletedItems = mutableMapOf<String, MutableSet<String>>()
 
-    @Synchronized fun reconnected() { generation++ }
-
-    @Synchronized private fun stamp(id: String) = Stamp(generation, lifetimes[id] ?: 0, revision, reset)
-    @Synchronized private fun current(id: String, server: ConnectionIdentity?) = loaded[id] == Loaded(server, generation)
+    private fun session(id: String) = sessions.getOrPut(id, ::Session)
+    @Synchronized private fun stamp(id: String, server: ConnectionIdentity?) = Stamp(loadKey(id, server), revision, session(id))
+    @Synchronized private fun current(id: String, server: ConnectionIdentity?) = sessions[id]?.loaded == loadKey(id, server)
+    private fun loadKey(id: String, server: ConnectionIdentity?) = LoadKey(server, id, generation)
 
     suspend fun load(id: String, server: ConnectionIdentity?, connected: () -> Boolean, force: Boolean = false, fetch: suspend () -> List<BtwItem>) {
-        repeat(2) {
-            if (!force && connected() && current(id, server)) return
-            val before = stamp(id)
-            requests.run(LoadKey(server, id, before.generation)) {
-                if (!force && connected() && current(id, server)) return@run
-                val request = stamp(id)
-                val snapshot = fetch()
-                apply(id, server, request, snapshot, connected())
+        fun canReuse() = !force && connected() && current(id, server)
+        retrySnapshotRead {
+            if (canReuse()) return
+            val before = stamp(id, server)
+            requests.run(before.key) {
+                if (canReuse()) return@run
+                apply(stamp(id, server), fetch(), connected())
             }
             // 再接続と競合した取得だけ補う。
-            val after = stamp(id)
-            if (after.generation == before.generation || after.lifetime != before.lifetime || after.reset != before.reset) return
+            synchronized(this) { generation != before.key.generation && session(id) === before.session }
         }
     }
 
-    @Synchronized private fun apply(id: String, server: ConnectionIdentity?, stamp: Stamp, snapshot: List<BtwItem>, connected: Boolean) {
-        if (id in forgotten || stamp.reset != reset || stamp.generation != generation || stamp.lifetime != (lifetimes[id] ?: 0)) return
-        val result = linkedMapOf<String, BtwItem>()
-        if ((cleared[id] ?: 0) <= stamp.revision) for (item in snapshot) if (item.id !in deletedItems[id].orEmpty()) result[item.id] = item
-        for ((itemId, change) in changes[id].orEmpty()) if (change.revision > stamp.revision) {
-            if (change.item == null) result.remove(itemId)
-            else result[itemId] = newerBtw(result[itemId], change.item)
+    @Synchronized private fun apply(stamp: Stamp, snapshot: List<BtwItem>, connected: Boolean) {
+        val (key, started, session) = stamp
+        if (session === forgotten || session !== sessions[key.sessionId] || key.generation != generation) return
+        session.items.clear()
+        if (session.clearedAt <= started) {
+            for (item in snapshot) if (item.id !in session.deleted) session.items[item.id] = item
         }
-        _values.update { it + (id to result.values.toList()) }
-        if (connected) loaded[id] = Loaded(server, generation) else loaded.remove(id)
-        changes.remove(id)
-        cleared.remove(id)
+        for ((_, change) in session.changes) if (change.revision > started) session.merge(change.value)
+        publish(key.sessionId, session)
+        session.loaded = if (connected) loadKey(key.sessionId, key.server) else null
+        session.changes.clear()
+        session.clearedAt = 0
     }
 
     @Synchronized fun receive(id: String, item: BtwItem) {
-        if (id in forgotten || item.id in deletedItems[id].orEmpty()) return
-        val before = _values.value[id].orEmpty().firstOrNull { it.id == item.id }
-        val latest = newerBtw(before, item)
-        changes.getOrPut(id) { linkedMapOf() }[item.id] = Change(++revision, latest)
-        _values.update { all ->
-            val list = all[id].orEmpty()
-            val index = list.indexOfFirst { it.id == item.id }
-            all + (id to if (index < 0) list + latest else list.toMutableList().also { it[index] = latest })
-        }
+        val session = session(id)
+        if (session === forgotten || item.id in session.deleted) return
+        session.changes[item.id] = SnapshotChange(++revision, session.merge(item))
+        publish(id, session)
     }
 
     @Synchronized fun remove(id: String, itemId: String?) {
-        if (id in forgotten) return
-        revision++
+        val session = session(id)
+        if (session === forgotten) return
         if (itemId == null) {
-            deletedItems.getOrPut(id) { mutableSetOf() }.addAll(_values.value[id].orEmpty().map { it.id })
-            cleared[id] = revision
-            changes.remove(id)
+            session.deleted.addAll(session.items.keys)
+            session.items.clear()
+            session.clearedAt = ++revision
+            session.changes.clear()
         } else {
-            deletedItems.getOrPut(id) { mutableSetOf() }.add(itemId)
-            changes.getOrPut(id) { linkedMapOf() }[itemId] = Change(revision, null)
+            session.deleted.add(itemId)
+            session.changes.remove(itemId)
+            session.items.remove(itemId)
         }
-        _values.update { all -> all + (id to if (itemId == null) emptyList() else all[id].orEmpty().filter { it.id != itemId }) }
+        publish(id, session)
     }
 
     @Synchronized fun forget(id: String) {
-        forgotten.add(id)
-        lifetimes[id] = (lifetimes[id] ?: 0) + 1
-        loaded.remove(id)
-        changes.remove(id)
-        cleared.remove(id)
-        deletedItems.remove(id)
-        _values.update { it - id }
+        sessions[id] = forgotten
+        _values.value -= id
     }
 
-    @Synchronized fun clear() {
-        generation++; reset++
-        loaded.clear(); changes.clear(); cleared.clear(); lifetimes.clear(); forgotten.clear(); deletedItems.clear()
+    @Synchronized fun reset(dropValues: Boolean = false) {
+        generation++
+        if (!dropValues) return
+        sessions.clear()
         _values.value = emptyMap()
+    }
+
+    private fun Session.merge(item: BtwItem): BtwItem = newerBtw(items[item.id], item).also { items[item.id] = it }
+
+    private fun publish(id: String, session: Session) {
+        _values.value += id to session.items.values.toList()
     }
 }
 
 /** 遅れた pending で回答済みの状態を戻さない。 */
 internal fun newerBtw(previous: BtwItem?, incoming: BtwItem): BtwItem {
     if (previous == null) return incoming
-    if (previous.status != "pending" && incoming.status == "pending") return previous
-    if (previous.status == "pending" && incoming.status == "pending" && previous.responseRevision > incoming.responseRevision) return previous
+    if (incoming.status == "pending" && (previous.status != "pending" || previous.responseRevision > incoming.responseRevision)) return previous
     return if ((previous.doneAt ?: previous.at) > (incoming.doneAt ?: incoming.at)) previous else incoming
 }

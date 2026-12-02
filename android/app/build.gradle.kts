@@ -1,4 +1,6 @@
 import java.util.Properties
+import javax.xml.parsers.DocumentBuilderFactory
+import org.w3c.dom.Element
 
 plugins {
     alias(libs.plugins.android.application)
@@ -30,8 +32,8 @@ android {
         minSdk = 29
         targetSdk = 36
         // 更新時はバージョン番号とビルド番号を両方上げる。
-        versionCode = 98
-        versionName = "0.18.39"
+        versionCode = 169
+        versionName = "0.18.110"
     }
 
     signingConfigs {
@@ -63,7 +65,97 @@ android {
     }
 }
 
+@CacheableTask
+abstract class GenerateServerLabels : DefaultTask() {
+    @get:InputFiles
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val defaultStrings: ConfigurableFileCollection
+
+    @get:InputFile
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val englishStrings: RegularFileProperty
+
+    @get:OutputDirectory
+    abstract val outputDirectory: DirectoryProperty
+
+    @TaskAction
+    fun generate() {
+        val factory = DocumentBuilderFactory.newInstance()
+        factory.isNamespaceAware = true
+        factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true)
+        val parser = factory.newDocumentBuilder()
+        fun labels(file: File): List<Element> {
+            val strings = parser.parse(file).getElementsByTagName("string")
+            return List(strings.length) { strings.item(it) as Element }
+        }
+        val english = labels(englishStrings.get().asFile).associateBy { it.getAttribute("name") }
+        val paths = linkedMapOf<String, String>()
+        val messages = linkedMapOf<String, String>()
+        val aliases = linkedMapOf<String, String>()
+        val legacyAliases = linkedMapOf<String, String>()
+        val catalogName = Regex("control_path_catalog_[0-9]+")
+        val toolsNamespace = "http://schemas.android.com/tools"
+        for (file in defaultStrings.files.sortedBy(File::getName)) {
+            for (element in labels(file)) {
+                val name = element.getAttribute("name")
+                val value = element.textContent.removeSurrounding("\"")
+                // Opted-in translations also serve as exact lookup keys for legacy server messages.
+                val use = element.getAttributeNS(toolsNamespace, "serverMessage")
+                check(use.isEmpty() || use == "label" || use == "alias" || use == "both") { "Invalid serverMessage for $name: $use" }
+                if (catalogName.matches(name)) paths.addLabel(value, "R.string.$name")
+                if (use == "label" || use == "both") messages.addLabel(value, "R.string.$name")
+                if (use == "alias" || use == "both") {
+                    val key = english.getValue(name).textContent.removeSurrounding("\"")
+                    aliases.addLabel(key, javaString(value))
+                }
+                // Older servers can send different English text than the current UI translation.
+                val legacyEnglish = element.getAttributeNS(toolsNamespace, "serverEnglishAlias")
+                if (legacyEnglish.isNotEmpty()) legacyAliases.addLabel(legacyEnglish, javaString(value))
+            }
+        }
+        val source = buildString {
+            appendLine("package dev.remotecode.i18n;")
+            appendLine("import dev.remotecode.R;")
+            appendLine("import java.util.LinkedHashMap;")
+            appendLine("import java.util.Map;")
+            appendLine("final class GeneratedServerLabels {")
+            fun writeMap(name: String, type: String, entries: Map<String, String>) {
+                appendLine("    static Map<String, $type> $name() {")
+                appendLine("        var entries = new LinkedHashMap<String, $type>();")
+                for ((key, value) in entries) appendLine("        entries.put(${javaString(key)}, $value);")
+                appendLine("        return entries;")
+                appendLine("    }")
+            }
+            writeMap("controlPaths", "Integer", paths)
+            writeMap("messages", "Integer", messages)
+            writeMap("englishAliases", "String", aliases + legacyAliases)
+            appendLine("}")
+        }
+        val output = outputDirectory.file("dev/remotecode/i18n/GeneratedServerLabels.java").get().asFile
+        output.parentFile.mkdirs()
+        output.writeText(source)
+    }
+
+    private fun MutableMap<String, String>.addLabel(key: String, value: String) {
+        check(putIfAbsent(key, value) == null) { "Duplicate server label: $key" }
+    }
+
+    private fun javaString(value: String): String = "\"" + value.replace("\\", "\\\\").replace("\"", "\\\"")
+        .replace("\r", "\\r").replace("\n", "\\n").replace("\t", "\\t") + "\""
+}
+
 androidComponents {
+    onVariants { variant ->
+        val buildType = variant.name
+        val generate = tasks.register<GenerateServerLabels>(
+            "generate${buildType.replaceFirstChar(Char::uppercaseChar)}ServerLabels",
+        ) {
+            defaultStrings.from(fileTree("src/main/res/values") { include("strings*.xml") })
+            englishStrings.set(layout.projectDirectory.file("src/main/res/values-en/strings.xml"))
+            outputDirectory.set(layout.buildDirectory.dir("generated/serverLabels/$buildType"))
+        }
+        variant.sources.java?.addGeneratedSourceDirectory(generate, GenerateServerLabels::outputDirectory)
+    }
     onVariants(selector().withBuildType("release")) { variant ->
         // Keep the locales declared in res/xml/locales_config.xml.
         variant.androidResources.localeFilters.addAll("ja", "en", "zh-rCN", "b+zh+Hant", "ko")

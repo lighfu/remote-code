@@ -1,6 +1,7 @@
 package dev.remotecode.data
 
 import android.content.Context
+import androidx.annotation.StringRes
 import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
@@ -9,21 +10,51 @@ import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import dev.remotecode.R
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
 private val Context.dataStore by preferencesDataStore(name = "settings")
+
+private fun <T> MutablePreferences.setOrRemove(key: Preferences.Key<T>, value: T?) {
+    if (value == null) remove(key) else this[key] = value
+}
+
+/** Keep the storage key with its writer and, for direct fields, its reader. */
+private class PreferenceFields<S : Any> {
+    private val writers = mutableListOf<(MutablePreferences, S?) -> Unit>()
+    private val readers = mutableListOf<(Preferences, S) -> S>()
+
+    fun <T> bind(key: Preferences.Key<T>, value: (S) -> T?): Preferences.Key<T> {
+        writers += { prefs, settings -> prefs.setOrRemove(key, settings?.let(value)) }
+        return key
+    }
+
+    fun write(prefs: MutablePreferences, settings: S?) = writers.forEach { it(prefs, settings) }
+
+    fun <T> field(key: Preferences.Key<T>, value: (S) -> T?, allowed: (T) -> Boolean = { true }, replace: S.(T) -> S) =
+        readField(bind(key, value)) { if (allowed(it)) replace(it) else this }
+
+    fun <T> readField(key: Preferences.Key<T>, replace: S.(T) -> S): Preferences.Key<T> {
+        addReader { prefs, settings -> prefs[key]?.let { settings.replace(it) } ?: settings }
+        return key
+    }
+
+    fun addReader(read: (Preferences, S) -> S) { readers += read }
+
+    fun read(prefs: Preferences, defaults: S): S = readers.fold(defaults) { settings, read -> read(prefs, settings) }
+}
 
 const val DEFAULT_BODY_FONT = "Noto Serif JP"
 const val DEFAULT_CODE_FONT = "JetBrains Mono"
 
 data class AppSettings(
     val server: ServerConfig?,
-    val backgroundNotify: Boolean,
-    val lastProvider: String,
-    val lastCwd: String,
+    val backgroundNotify: Boolean = true,
+    val lastProvider: String = Providers.CLAUDE,
+    val lastCwd: String = "",
     /** full / summary / off */
-    val thinking: String = "full",
+    val thinking: String = ThinkingModes.FULL,
     val toolDetail: Boolean = true,
     val appearance: Appearance = Appearance(),
     val footerDisplay: ChatFooterDisplay = ChatFooterDisplay(),
@@ -37,8 +68,29 @@ data class AppSettings(
 
 data class ToolWrapPreferences(val input: Boolean = true, val output: Boolean = false)
 
-enum class DesktopResolution(val wire: String) {
-    Standard("normal"), High("high"), Native("native");
+internal enum class AppSwitchSetting(
+    @StringRes val label: Int, name: String, private val read: (AppSettings) -> Boolean, val replace: AppSettings.(Boolean) -> AppSettings,
+) {
+    Input(R.string.settings_wrap_tool_input, "tool_input_wrap", { it.toolWrap.input }, { copy(toolWrap = toolWrap.copy(input = it)) }),
+    Output(R.string.settings_wrap_tool_output, "tool_output_wrap", { it.toolWrap.output }, { copy(toolWrap = toolWrap.copy(output = it)) }),
+    Files(R.string.settings_wrap_files_and_diffs, "code_wrap", AppSettings::codeWrap, { copy(codeWrap = it) }),
+    ToolDetail(R.string.screen_settings_029, "tool_detail", AppSettings::toolDetail, { copy(toolDetail = it) }),
+    BackgroundCommands(R.string.settings_background_commands, "show_background_commands", AppSettings::showBackgroundCommands, { copy(showBackgroundCommands = it) }),
+    BackgroundNotify(R.string.screen_settings_021, "background_notify", AppSettings::backgroundNotify, { copy(backgroundNotify = it) });
+
+    val key = booleanPreferencesKey(name)
+    fun checked(settings: AppSettings?) = read(settings ?: defaults)
+
+    companion object {
+        val wraps = listOf(Input, Output, Files)
+        private val defaults = AppSettings(null)
+    }
+}
+
+enum class DesktopResolution(val wire: String, @StringRes val title: Int, @StringRes val detail: Int) {
+    Standard("normal", R.string.desktop_quality_standard, R.string.desktop_dpi_standard),
+    High("high", R.string.desktop_quality_high, R.string.desktop_dpi_high),
+    Native("native", R.string.desktop_quality_native, R.string.desktop_dpi_native);
 
     companion object {
         fun restore(value: String?, highDetail: Boolean?) =
@@ -49,8 +101,11 @@ enum class DesktopResolution(val wire: String) {
 sealed interface DesktopCompression {
     data class Jpeg(val quality: Int) : DesktopCompression
 
-    enum class Png(val wire: String) : DesktopCompression {
-        None("none"), Speed("speed"), Balanced("balanced"), Best("best"),
+    enum class Png(val wire: String, @StringRes val title: Int) : DesktopCompression {
+        None("none", R.string.desktop_png_compression_none),
+        Speed("speed", R.string.desktop_png_compression_speed),
+        Balanced("balanced", R.string.desktop_png_compression_balanced),
+        Best("best", R.string.desktop_png_compression_best),
     }
 }
 
@@ -109,205 +164,130 @@ data class Appearance(
 
 class SettingsStore(private val context: Context) {
     private object Keys {
-        val url = stringPreferencesKey("server_url")
-        val token = stringPreferencesKey("server_token")
-        val name = stringPreferencesKey("server_name")
-        val accessId = stringPreferencesKey("cf_access_id")
-        val accessSecret = stringPreferencesKey("cf_access_secret")
-        val publicUrl = stringPreferencesKey("public_url")
-        val composerKey = stringPreferencesKey("server_composer_key")
-        val composerUrl = stringPreferencesKey("server_composer_url")
+        val activeServer = PreferenceFields<ServerConfig>()
+        val url = activeServer.bind(stringPreferencesKey("server_url"), ServerConfig::url)
+        val token = activeServer.bind(stringPreferencesKey("server_token"), ServerConfig::token)
+        val name = activeServer.bind(stringPreferencesKey("server_name"), ServerConfig::name)
+        val accessId = activeServer.bind(stringPreferencesKey("cf_access_id"), ServerConfig::accessId)
+        val accessSecret = activeServer.bind(stringPreferencesKey("cf_access_secret"), ServerConfig::accessSecret)
+        val publicUrl = activeServer.bind(stringPreferencesKey("public_url"), ServerConfig::publicUrl)
+        val composerKey = activeServer.bind(stringPreferencesKey("server_composer_key")) { it.composerCredential?.key }
+        val composerUrl = activeServer.bind(stringPreferencesKey("server_composer_url")) { it.composerCredential?.url }
         val inactiveServers = stringPreferencesKey("inactive_servers")
-        val backgroundNotify = booleanPreferencesKey("background_notify")
-        val lastProvider = stringPreferencesKey("last_provider")
-        val lastCwd = stringPreferencesKey("last_cwd")
-        val thinking = stringPreferencesKey("thinking_mode")
-        val toolDetail = booleanPreferencesKey("tool_detail")
-        val showBackgroundCommands = booleanPreferencesKey("show_background_commands")
-        val codeWrap = booleanPreferencesKey("code_wrap")
-        val toolInputWrap = booleanPreferencesKey("tool_input_wrap")
-        val toolOutputWrap = booleanPreferencesKey("tool_output_wrap")
-        val footerContext = booleanPreferencesKey("chat_footer_context")
-        val footerCache = booleanPreferencesKey("chat_footer_cache")
-        val footerUsage = booleanPreferencesKey("chat_footer_usage")
-        val footerStats = booleanPreferencesKey("chat_footer_stats")
-        val footerGit = booleanPreferencesKey("chat_footer_git")
-        val footerOrder = stringPreferencesKey("chat_footer_order")
-        val footerInputTokens = booleanPreferencesKey("chat_footer_input_tokens")
-        val footerOutputTokens = booleanPreferencesKey("chat_footer_output_tokens")
-        val footerCachedTokens = booleanPreferencesKey("chat_footer_cached_tokens")
-        val footerCacheRate = booleanPreferencesKey("chat_footer_cache_rate")
-        val footerCostUsd = booleanPreferencesKey("chat_footer_cost_usd")
-        val footerCostLocal = booleanPreferencesKey("chat_footer_cost_local")
-        val localCurrency = stringPreferencesKey("local_currency")
-        val themeMode = stringPreferencesKey("theme_mode")
-        val dynamicColor = booleanPreferencesKey("dynamic_color")
-        val accent = stringPreferencesKey("accent")
-        val amoled = booleanPreferencesKey("amoled")
-        val uiFont = stringPreferencesKey("ui_font")
-        val bodyFont = stringPreferencesKey("body_font")
-        val codeFont = stringPreferencesKey("code_font")
-        val textScale = floatPreferencesKey("text_scale")
-        val codeScale = floatPreferencesKey("code_scale")
-        val desktopFps = intPreferencesKey("desktop_fps")
-        val desktopHighDetail = booleanPreferencesKey("desktop_high_detail")
-        val desktopResolution = stringPreferencesKey("desktop_resolution")
-        val desktopDebugOverlay = booleanPreferencesKey("desktop_debug_overlay")
-        val desktopBitrateMbps = intPreferencesKey("desktop_bitrate_mbps")
-        val desktopManualBitrateMbps = intPreferencesKey("desktop_manual_bitrate_mbps")
-        val desktopDecodeColor = stringPreferencesKey("desktop_decode_color")
-        val desktopDecodeLatest = booleanPreferencesKey("desktop_decode_latest")
-        val desktopPixelated = booleanPreferencesKey("desktop_pixelated")
-        val desktopGraphMask = intPreferencesKey("desktop_graph_mask")
-        val desktopCapture = stringPreferencesKey("desktop_capture")
-        val desktopCodec = stringPreferencesKey("desktop_codec")
-        val desktopFixedJpegQuality = booleanPreferencesKey("desktop_fixed_jpeg_quality")
-        val desktopJpegQuality = intPreferencesKey("desktop_jpeg_quality")
-        val desktopPngCompression = stringPreferencesKey("desktop_png_compression")
-        val desktopTouchpad = booleanPreferencesKey("desktop_touchpad")
-        val desktopPointerSpeed = floatPreferencesKey("desktop_pointer_speed")
-        val desktopControl = booleanPreferencesKey("desktop_control")
-        val desktopClipboard = booleanPreferencesKey("desktop_clipboard")
-        val desktopAudio = booleanPreferencesKey("desktop_audio")
+        val app = PreferenceFields<AppSettings>().apply {
+            for (setting in AppSwitchSetting.entries) readField(setting.key, setting.replace)
+        }
+        val lastProvider = app.readField(stringPreferencesKey("last_provider")) { copy(lastProvider = it) }
+        val lastCwd = app.readField(stringPreferencesKey("last_cwd")) { copy(lastCwd = it) }
+        val thinking = app.readField(stringPreferencesKey("thinking_mode")) { copy(thinking = it) }
+        val footer = PreferenceFields<ChatFooterDisplay>().apply {
+            for (item in ChatFooterItem.entries) field(booleanPreferencesKey("chat_footer_${item.id}"), item.visible, replace = item.withVisibility)
+            field(stringPreferencesKey("chat_footer_order"), { it.orderedItems.joinToString(",") { item -> item.id } }) { copy(order = it.split(',')) }
+            field(booleanPreferencesKey("chat_footer_input_tokens"), ChatFooterDisplay::inputTokens) { copy(inputTokens = it) }
+            field(booleanPreferencesKey("chat_footer_output_tokens"), ChatFooterDisplay::outputTokens) { copy(outputTokens = it) }
+            field(booleanPreferencesKey("chat_footer_cached_tokens"), ChatFooterDisplay::cachedTokens) { copy(cachedTokens = it) }
+            field(booleanPreferencesKey("chat_footer_cache_rate"), ChatFooterDisplay::cacheRate) { copy(cacheRate = it) }
+            field(booleanPreferencesKey("chat_footer_cost_usd"), ChatFooterDisplay::costUsd) { copy(costUsd = it) }
+            field(booleanPreferencesKey("chat_footer_cost_local"), ChatFooterDisplay::costLocal) { copy(costLocal = it) }
+        }
+        val localCurrency = app.readField(stringPreferencesKey("local_currency")) {
+            copy(localCurrency = it.takeIf(::isMonetaryCurrency))
+        }
+        val appearance = PreferenceFields<Appearance>().apply {
+            field(stringPreferencesKey("theme_mode"), Appearance::themeMode) { copy(themeMode = it) }
+            field(booleanPreferencesKey("dynamic_color"), Appearance::dynamicColor) { copy(dynamicColor = it) }
+            field(stringPreferencesKey("accent"), Appearance::accent) { copy(accent = it) }
+            field(booleanPreferencesKey("amoled"), Appearance::amoled) { copy(amoled = it) }
+            field(stringPreferencesKey("ui_font"), Appearance::uiFont) { copy(uiFont = it) }
+            field(stringPreferencesKey("body_font"), Appearance::bodyFont) { copy(bodyFont = it) }
+            field(stringPreferencesKey("code_font"), Appearance::codeFont) { copy(codeFont = it) }
+            field(floatPreferencesKey("text_scale"), Appearance::textScale) { copy(textScale = it) }
+            field(floatPreferencesKey("code_scale"), Appearance::codeScale) { copy(codeScale = it) }
+        }
+        val desktop = PreferenceFields<DesktopPreferences>().apply {
+            field(intPreferencesKey("desktop_fps"), DesktopPreferences::fps, DesktopPreferences.frameRates::contains) { copy(fps = it) }
+            field(booleanPreferencesKey("desktop_debug_overlay"), DesktopPreferences::debugOverlay) { copy(debugOverlay = it) }
+            field(stringPreferencesKey("desktop_decode_color"), { it.decodeColor.name.lowercase() }) { value ->
+                DesktopDecodeColor.entries.find { it.name.equals(value, ignoreCase = true) }?.let { copy(decodeColor = it) } ?: this
+            }
+            field(booleanPreferencesKey("desktop_decode_latest"), DesktopPreferences::decodeLatest) { copy(decodeLatest = it) }
+            field(booleanPreferencesKey("desktop_pixelated"), DesktopPreferences::pixelated) { copy(pixelated = it) }
+            field(intPreferencesKey("desktop_graph_mask"), DesktopPreferences::graphMask) { copy(graphMask = it and 7) }
+            field(stringPreferencesKey("desktop_capture"), DesktopPreferences::capture) { copy(capture = it) }
+            field(stringPreferencesKey("desktop_codec"), DesktopPreferences::codec) { copy(codec = it) }
+            field(booleanPreferencesKey("desktop_fixed_jpeg_quality"), DesktopPreferences::fixedJpegQuality) { copy(fixedJpegQuality = it) }
+            field(intPreferencesKey("desktop_jpeg_quality"), DesktopPreferences::jpegQuality, DesktopPreferences.jpegQualities::contains) { copy(jpegQuality = it) }
+            field(stringPreferencesKey("desktop_png_compression"), { it.pngCompression?.wire }) { value ->
+                copy(pngCompression = DesktopCompression.Png.entries.find { it.wire == value })
+            }
+            field(booleanPreferencesKey("desktop_touchpad"), DesktopPreferences::touchpad) { copy(touchpad = it) }
+            field(floatPreferencesKey("desktop_pointer_speed"), DesktopPreferences::pointerSpeed, DesktopPreferences.pointerSpeeds::contains) { copy(pointerSpeed = it) }
+            field(booleanPreferencesKey("desktop_control"), DesktopPreferences::control) { copy(control = it) }
+            val resolution = bind(stringPreferencesKey("desktop_resolution")) { it.resolution.wire }
+            val highDetail = booleanPreferencesKey("desktop_high_detail")
+            val bitrate = field(intPreferencesKey("desktop_bitrate_mbps"), DesktopPreferences::bitrateMbps, (-1..DesktopPreferences.manualBitrates.last)::contains) { copy(bitrateMbps = it) }
+            val manual = bind(intPreferencesKey("desktop_manual_bitrate_mbps"), DesktopPreferences::manualBitrateMbps)
+            addReader { prefs, current -> current.copy(
+                resolution = DesktopResolution.restore(prefs[resolution], prefs[highDetail]) ?: current.resolution,
+                manualBitrateMbps = (prefs[manual] ?: prefs[bitrate])?.takeIf(DesktopPreferences.manualBitrates::contains) ?: current.manualBitrateMbps,
+            ) }
+        }
+        val pairedDesktop = PreferenceFields<DesktopPreferences>().apply {
+            field(booleanPreferencesKey("desktop_clipboard"), DesktopPreferences::clipboard) { copy(clipboard = it) }
+            field(booleanPreferencesKey("desktop_audio"), DesktopPreferences::audio) { copy(audio = it) }
+        }
     }
 
     internal companion object {
         private val defaults = DesktopPreferences()
 
         fun readPairedServers(p: Preferences): PairedServers {
-            val url = p[Keys.url]
-            val token = p[Keys.token]
-            val active = if (!url.isNullOrBlank() && !token.isNullOrBlank()) {
-                ServerConfig(url, token, p[Keys.name].orEmpty(), p[Keys.accessId].orEmpty(), p[Keys.accessSecret].orEmpty(), p[Keys.publicUrl].orEmpty(),
-                    composerCredential(p[Keys.composerUrl].orEmpty(), p[Keys.composerKey].orEmpty()))
-            } else null
+            val active = pairedServer(p[Keys.url], p[Keys.token], p[Keys.name], p[Keys.accessId], p[Keys.accessSecret], p[Keys.publicUrl]) {
+                composerCredential(p[Keys.composerUrl], p[Keys.composerKey])
+            }
             return PairedServers.restore(active, p[Keys.inactiveServers])
         }
 
         fun writePairedServers(p: MutablePreferences, servers: PairedServers) {
             val active = servers.active
             if (active?.token != p[Keys.token]) {
-                p.remove(Keys.desktopClipboard)
-                p.remove(Keys.desktopAudio)
+                Keys.pairedDesktop.write(p, null)
                 p.remove(Keys.lastCwd)
             }
-            if (active != null) {
-                p[Keys.url] = active.url
-                p[Keys.token] = active.token
-                p[Keys.name] = active.name
-                p[Keys.accessId] = active.accessId
-                p[Keys.accessSecret] = active.accessSecret
-                p[Keys.publicUrl] = active.publicUrl
-            } else {
-                p.remove(Keys.url)
-                p.remove(Keys.token)
-                p.remove(Keys.name)
-                p.remove(Keys.accessId)
-                p.remove(Keys.accessSecret)
-                p.remove(Keys.publicUrl)
-            }
-            val composer = active?.composerCredential
-            if (composer != null) {
-                p[Keys.composerKey] = composer.key
-                p[Keys.composerUrl] = composer.url
-            } else {
-                p.remove(Keys.composerKey)
-                p.remove(Keys.composerUrl)
-            }
-            if (servers.inactive.isEmpty()) p.remove(Keys.inactiveServers)
-            else p[Keys.inactiveServers] = servers.encodeInactive()
+            Keys.activeServer.write(p, active)
+            p.setOrRemove(Keys.inactiveServers, servers.encodeInactive())
         }
 
-        fun readDesktopPreferences(p: Preferences) = DesktopPreferences(
-            fps = p[Keys.desktopFps]?.takeIf { it in DesktopPreferences.frameRates } ?: defaults.fps,
-            resolution = DesktopResolution.restore(p[Keys.desktopResolution], p[Keys.desktopHighDetail]) ?: defaults.resolution,
-            debugOverlay = p[Keys.desktopDebugOverlay] ?: defaults.debugOverlay,
-            bitrateMbps = p[Keys.desktopBitrateMbps]?.takeIf { it in -1..DesktopPreferences.manualBitrates.last } ?: defaults.bitrateMbps,
-            manualBitrateMbps = (p[Keys.desktopManualBitrateMbps] ?: p[Keys.desktopBitrateMbps])
-                ?.takeIf { it in DesktopPreferences.manualBitrates } ?: defaults.manualBitrateMbps,
-            decodeColor = DesktopDecodeColor.entries.find { it.name.equals(p[Keys.desktopDecodeColor], ignoreCase = true) } ?: defaults.decodeColor,
-            decodeLatest = p[Keys.desktopDecodeLatest] ?: defaults.decodeLatest,
-            pixelated = p[Keys.desktopPixelated] ?: defaults.pixelated,
-            graphMask = p[Keys.desktopGraphMask]?.and(7) ?: defaults.graphMask,
-            capture = p[Keys.desktopCapture] ?: defaults.capture,
-            codec = p[Keys.desktopCodec] ?: defaults.codec,
-            fixedJpegQuality = p[Keys.desktopFixedJpegQuality] ?: defaults.fixedJpegQuality,
-            jpegQuality = p[Keys.desktopJpegQuality]?.takeIf { it in DesktopPreferences.jpegQualities }
-                ?: defaults.jpegQuality,
-            pngCompression = DesktopCompression.Png.entries.find { it.wire == p[Keys.desktopPngCompression] },
-            touchpad = p[Keys.desktopTouchpad] ?: defaults.touchpad,
-            pointerSpeed = p[Keys.desktopPointerSpeed]?.takeIf { it in DesktopPreferences.pointerSpeeds } ?: defaults.pointerSpeed,
-            control = p[Keys.desktopControl] ?: defaults.control,
-            clipboard = p[Keys.desktopClipboard] ?: defaults.clipboard,
-            audio = p[Keys.desktopAudio] ?: defaults.audio,
-        )
+        fun readDesktopPreferences(p: Preferences) = Keys.pairedDesktop.read(p, Keys.desktop.read(p, defaults))
+
+        fun writeDesktopPreferences(p: MutablePreferences, prefs: DesktopPreferences, pairedToken: String?) {
+            Keys.desktop.write(p, prefs)
+            if (pairedToken != null && p[Keys.token] == pairedToken) Keys.pairedDesktop.write(p, prefs)
+        }
     }
 
     val settings: Flow<AppSettings> = context.dataStore.data.map { p ->
         val servers = readPairedServers(p)
-        AppSettings(
+        val settings = AppSettings(
             server = servers.active,
             savedServers = servers.all,
-            backgroundNotify = p[Keys.backgroundNotify] ?: true,
-            lastProvider = p[Keys.lastProvider] ?: Providers.CLAUDE,
-            lastCwd = p[Keys.lastCwd] ?: "",
-            thinking = p[Keys.thinking] ?: "full",
-            toolDetail = p[Keys.toolDetail] ?: true,
-            showBackgroundCommands = p[Keys.showBackgroundCommands] ?: false,
-            codeWrap = p[Keys.codeWrap] ?: true,
-            localCurrency = p[Keys.localCurrency]?.takeIf(::isMonetaryCurrency),
-            toolWrap = ToolWrapPreferences(
-                input = p[Keys.toolInputWrap] ?: true,
-                output = p[Keys.toolOutputWrap] ?: false,
-            ),
             desktop = readDesktopPreferences(p),
-            footerDisplay = ChatFooterDisplay(
-                context = p[Keys.footerContext] ?: true,
-                cache = p[Keys.footerCache] ?: true,
-                usage = p[Keys.footerUsage] ?: true,
-                stats = p[Keys.footerStats] ?: true,
-                git = p[Keys.footerGit] ?: true,
-                order = p[Keys.footerOrder]?.split(',') ?: ChatFooterItem.entries.map { it.id },
-                inputTokens = p[Keys.footerInputTokens] ?: true,
-                outputTokens = p[Keys.footerOutputTokens] ?: true,
-                cachedTokens = p[Keys.footerCachedTokens] ?: true,
-                cacheRate = p[Keys.footerCacheRate] ?: true,
-                costUsd = p[Keys.footerCostUsd] ?: true,
-                costLocal = p[Keys.footerCostLocal] ?: true,
-            ),
-            appearance = Appearance(
-                themeMode = p[Keys.themeMode] ?: "system",
-                dynamicColor = p[Keys.dynamicColor] ?: true,
-                accent = p[Keys.accent] ?: "violet",
-                amoled = p[Keys.amoled] ?: false,
-                uiFont = p[Keys.uiFont] ?: "",
-                // 空文字は利用者によるシステム標準の選択。
-                bodyFont = p[Keys.bodyFont] ?: DEFAULT_BODY_FONT,
-                codeFont = p[Keys.codeFont] ?: DEFAULT_CODE_FONT,
-                textScale = p[Keys.textScale] ?: 1f,
-                codeScale = p[Keys.codeScale] ?: 1f,
-            ),
+            footerDisplay = Keys.footer.read(p, ChatFooterDisplay()),
+            appearance = Keys.appearance.read(p, Appearance()),
         )
+        Keys.app.read(p, settings)
     }
 
-    private suspend fun <T> set(key: Preferences.Key<T>, value: T?) {
-        context.dataStore.edit { prefs ->
-            if (value == null) prefs.remove(key) else prefs[key] = value
-        }
+    private suspend fun edit(write: MutablePreferences.() -> Unit) { context.dataStore.edit { it.write() } }
+
+    private suspend fun <T> set(key: Preferences.Key<T>, value: T?) = edit { setOrRemove(key, value) }
+
+    suspend fun savePublicUrl(expectedToken: String, url: String) = edit {
+        if (this[Keys.token] == expectedToken) this[Keys.publicUrl] = url
     }
 
-    suspend fun savePublicUrl(expectedToken: String, url: String) {
-        context.dataStore.edit { prefs ->
-            if (prefs[Keys.token] == expectedToken) prefs[Keys.publicUrl] = url
-        }
-    }
-
-    suspend fun mergePair(incoming: ServerConfig) {
-        updatePairedServers { it.pair(incoming) }
-    }
-
-    suspend fun refreshActivePair(incoming: ServerConfig): Boolean = updatePairedServers { paired ->
-        paired.takeIf { it.active?.token == incoming.token }?.pair(incoming)
+    suspend fun mergePair(incoming: ServerConfig, activeOnly: Boolean = false): Boolean = updatePairedServers { paired ->
+        paired.takeIf { !activeOnly || it.active?.token == incoming.token }?.pair(incoming)
     }
 
     suspend fun selectServer(token: String): Boolean = updatePairedServers { it.select(token) }
@@ -316,9 +296,9 @@ class SettingsStore(private val context: Context) {
 
     private suspend fun updatePairedServers(transform: (PairedServers) -> PairedServers?): Boolean {
         var found = false
-        context.dataStore.edit { prefs ->
-            val updated = transform(readPairedServers(prefs)) ?: return@edit
-            writePairedServers(prefs, updated)
+        edit {
+            val updated = transform(readPairedServers(this)) ?: return@edit
+            writePairedServers(this, updated)
             found = true
         }
         return found
@@ -331,80 +311,18 @@ class SettingsStore(private val context: Context) {
         set(Keys.localCurrency, code)
     }
 
-    suspend fun setAppearance(a: Appearance) {
-        context.dataStore.edit {
-            it[Keys.themeMode] = a.themeMode
-            it[Keys.dynamicColor] = a.dynamicColor
-            it[Keys.accent] = a.accent
-            it[Keys.amoled] = a.amoled
-            it[Keys.uiFont] = a.uiFont
-            it[Keys.bodyFont] = a.bodyFont
-            it[Keys.codeFont] = a.codeFont
-            it[Keys.textScale] = a.textScale
-            it[Keys.codeScale] = a.codeScale
-        }
-    }
+    suspend fun setAppearance(a: Appearance) = edit { Keys.appearance.write(this, a) }
 
-    suspend fun setToolDetail(on: Boolean) = set(Keys.toolDetail, on)
+    suspend fun setCodeWrap(on: Boolean) = setSwitch(AppSwitchSetting.Files, on)
 
-    suspend fun setShowBackgroundCommands(on: Boolean) = set(Keys.showBackgroundCommands, on)
+    internal suspend fun setSwitch(setting: AppSwitchSetting, on: Boolean) = set(setting.key, on)
 
-    suspend fun setCodeWrap(on: Boolean) = set(Keys.codeWrap, on)
+    suspend fun setDesktop(prefs: DesktopPreferences, pairedToken: String?) = edit { writeDesktopPreferences(this, prefs, pairedToken) }
 
-    suspend fun setToolInputWrap(on: Boolean) = set(Keys.toolInputWrap, on)
+    suspend fun setFooterDisplay(display: ChatFooterDisplay) = edit { Keys.footer.write(this, display) }
 
-    suspend fun setToolOutputWrap(on: Boolean) = set(Keys.toolOutputWrap, on)
-
-    suspend fun setDesktop(prefs: DesktopPreferences, pairedToken: String?) {
-        context.dataStore.edit {
-            it[Keys.desktopFps] = prefs.fps
-            it[Keys.desktopResolution] = prefs.resolution.wire
-            it[Keys.desktopDebugOverlay] = prefs.debugOverlay
-            it[Keys.desktopBitrateMbps] = prefs.bitrateMbps
-            it[Keys.desktopManualBitrateMbps] = prefs.manualBitrateMbps
-            it[Keys.desktopDecodeColor] = prefs.decodeColor.name.lowercase()
-            it[Keys.desktopDecodeLatest] = prefs.decodeLatest
-            it[Keys.desktopPixelated] = prefs.pixelated
-            it[Keys.desktopGraphMask] = prefs.graphMask
-            it[Keys.desktopCapture] = prefs.capture
-            it[Keys.desktopCodec] = prefs.codec
-            it[Keys.desktopFixedJpegQuality] = prefs.fixedJpegQuality
-            it[Keys.desktopJpegQuality] = prefs.jpegQuality
-            if (prefs.pngCompression == null) it.remove(Keys.desktopPngCompression)
-            else it[Keys.desktopPngCompression] = prefs.pngCompression.wire
-            it[Keys.desktopTouchpad] = prefs.touchpad
-            it[Keys.desktopPointerSpeed] = prefs.pointerSpeed
-            it[Keys.desktopControl] = prefs.control
-            if (pairedToken != null && it[Keys.token] == pairedToken) {
-                it[Keys.desktopClipboard] = prefs.clipboard
-                it[Keys.desktopAudio] = prefs.audio
-            }
-        }
-    }
-
-    suspend fun setFooterDisplay(display: ChatFooterDisplay) {
-        context.dataStore.edit {
-            it[Keys.footerContext] = display.context
-            it[Keys.footerCache] = display.cache
-            it[Keys.footerUsage] = display.usage
-            it[Keys.footerStats] = display.stats
-            it[Keys.footerGit] = display.git
-            it[Keys.footerOrder] = display.orderedItems.joinToString(",") { item -> item.id }
-            it[Keys.footerInputTokens] = display.inputTokens
-            it[Keys.footerOutputTokens] = display.outputTokens
-            it[Keys.footerCachedTokens] = display.cachedTokens
-            it[Keys.footerCacheRate] = display.cacheRate
-            it[Keys.footerCostUsd] = display.costUsd
-            it[Keys.footerCostLocal] = display.costLocal
-        }
-    }
-
-    suspend fun setBackgroundNotify(on: Boolean) = set(Keys.backgroundNotify, on)
-
-    suspend fun rememberNewSession(provider: String, cwd: String) {
-        context.dataStore.edit {
-            it[Keys.lastProvider] = provider
-            it[Keys.lastCwd] = cwd
-        }
+    suspend fun rememberNewSession(provider: String, cwd: String) = edit {
+        this[Keys.lastProvider] = provider
+        this[Keys.lastCwd] = cwd
     }
 }

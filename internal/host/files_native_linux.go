@@ -5,7 +5,6 @@ package host
 import (
 	"fmt"
 	"golang.org/x/sys/unix"
-	"os/exec"
 )
 
 func fileIdentity(path string) (string, error) {
@@ -19,4 +18,3 @@ func fileIdentity(path string) (string, error) {
 func fileRenameExclusive(from, to string) error {
 	return unix.Renameat2(unix.AT_FDCWD, from, unix.AT_FDCWD, to, unix.RENAME_NOREPLACE)
 }
-func fileHideCommand(cmd *exec.Cmd) {}

@@ -1,5 +1,6 @@
 package dev.remotecode.data
 
+import dev.remotecode.R
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -12,6 +13,52 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class PairedSessionRoutingTest {
+    @Test fun fixedReadsRecheckTheConnectionWithTheirOwnErrorAfterReceivingData() = runBlocking {
+        lateinit var api: Api
+        val pc = ServerConfig("https://pc.example", "old-token", "PC", "access", "old-secret")
+        val calls = mutableListOf<String>()
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            calls += request.url.toString()
+            assertEquals("Bearer old-token", request.header("Authorization"))
+            assertEquals("old-secret", request.header("CF-Access-Client-Secret"))
+            api.server = pc.copy(accessSecret = "new-secret")
+            Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                .body("{}".toResponseBody()).build()
+        }.build()
+        api = Api(client, testAppStrings)
+
+        suspend fun assertChanged(message: Int, code: Int, call: suspend () -> Unit) {
+            api.server = pc
+            val failure = runCatching { call() }.exceptionOrNull() as? ApiException
+            assertEquals(code, failure?.code)
+            assertEquals(testAppStrings(message, emptyArray()), failure?.message)
+        }
+        assertChanged(R.string.core_project_server_changed, 409) { api.projectFiles("chat", "a b+?", pc) }
+        assertChanged(R.string.server_dependencies_changed, 409) { api.dependencies(pc) }
+        assertChanged(R.string.core_update_server_changed, 0) { api.appUpdate(pc) }
+        assertEquals(listOf(
+            "https://pc.example/api/sessions/chat/project/files?path=a+b%2B%3F&query=",
+            "https://pc.example/api/dependencies", "https://pc.example/api/app",
+        ), calls)
+    }
+
+    @Test fun forceTakesPriorityOverLiveUsageWithoutChangingTheRoute() = runBlocking {
+        val requested = mutableListOf<String>()
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            requested += request.url.encodedPath + request.url.encodedQuery?.let { "?$it" }.orEmpty()
+            Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                .body("{}".toResponseBody()).build()
+        }.build()
+        val api = Api(client, testAppStrings).apply { server = ServerConfig("https://pc.example", "token", "PC") }
+        api.usage(force = false)
+        api.usage(force = false, live = true)
+        api.usage(force = true)
+        api.usage(force = true, live = true)
+        assertEquals(listOf("/api/usage", "/api/usage?live=1", "/api/usage?force=1", "/api/usage?force=1"), requested)
+    }
+
     @Test fun requestsFromAnOldHostDoNotReachTheNewHost() = runBlocking {
         val oldHost = ServerConfig("https://old.example", "old-token", "Old PC")
         val newHost = ServerConfig("https://new.example", "new-token", "New PC")

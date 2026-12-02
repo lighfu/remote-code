@@ -6,7 +6,6 @@ import dev.remotecode.i18n.appString
 import androidx.compose.ui.res.stringResource
 
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -47,7 +46,6 @@ import androidx.compose.ui.unit.dp
 import com.mikepenz.markdown.compose.MarkdownElement
 import com.mikepenz.markdown.compose.components.markdownComponents
 import com.mikepenz.markdown.m3.Markdown
-import com.mikepenz.markdown.m3.markdownTypography
 import com.mikepenz.markdown.model.ImageData
 import com.mikepenz.markdown.model.ImageTransformer
 import com.mikepenz.markdown.model.rememberMarkdownState
@@ -55,14 +53,16 @@ import dev.remotecode.RemoteCodeApp
 import dev.remotecode.data.ConnectionIdentity
 import dev.remotecode.data.ServerConfig
 import dev.remotecode.data.connectionIdentity
+import dev.remotecode.data.copyTransferTo
 import dev.remotecode.data.projectLineStarts
 import dev.remotecode.data.projectMarkdownAnchor
 import dev.remotecode.data.projectMarkdownLocalImagePath
+import dev.remotecode.data.readOrNull
 import dev.remotecode.data.resolveProjectMarkdownLink
 import dev.remotecode.ui.chat.LinkSheet
 import dev.remotecode.ui.chat.WrappingMarkdownTable
-import dev.remotecode.ui.theme.Mono
-import kotlinx.coroutines.CancellationException
+import dev.remotecode.ui.chat.documentMarkdownTypography
+import dev.remotecode.ui.common.decodePreviewBitmap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -87,10 +87,7 @@ internal fun ProjectMarkdownPreview(
     expectedServer: ServerConfig? = null,
 ) {
     val repo = RemoteCodeApp.instance.repository
-    val settings by repo.settings.collectAsState()
-    val route by repo.route.collectAsState()
-    val connection by repo.connection.collectAsState()
-    val current = remember(settings?.server, route, connection) { repo.api.server?.connectionIdentity() }
+    val current by repo.activeServerIdentity.collectAsState()
     val source = expectedServer ?: remember(path, sessionId) { repo.api.server }
     val sourceIdentity = source?.connectionIdentity()
     val list = rememberLazyListState()
@@ -128,11 +125,7 @@ internal fun ProjectMarkdownPreview(
                 markdownState = state,
                 modifier = Modifier.weight(1f).fillMaxWidth(),
                 imageTransformer = images,
-                typography = markdownTypography(
-                    h1 = t.headlineSmall, h2 = t.titleLarge, h3 = t.titleMedium,
-                    h4 = t.titleSmall, h5 = t.titleSmall, h6 = t.titleSmall,
-                    text = t.bodyMedium, paragraph = t.bodyMedium, code = t.bodySmall.copy(fontFamily = Mono),
-                ),
+                typography = documentMarkdownTypography(chat = false),
                 components = markdownComponents(table = { model -> WrappingMarkdownTable(model.content, model.node, t.bodyMedium) }),
                 success = { parsed, components, contentModifier ->
                     val blocks = remember(parsed) {
@@ -199,9 +192,7 @@ private class ProjectMarkdownImages(
     override fun transform(link: String): ImageData? {
         val resolved = remember(path, link) { resolveProjectMarkdownLink(path, link) } ?: return null
         val bitmap by produceState<Bitmap?>(null, resolved, server?.connectionIdentity()) {
-            try { value = imageReads.withPermit { loadProjectMarkdownImage(resolved, sessionId, server) } }
-            catch (cancelled: CancellationException) { throw cancelled }
-            catch (_: Exception) { value = null }
+            value = readOrNull { imageReads.withPermit { loadProjectMarkdownImage(resolved, sessionId, server) } }
         }
         val image = bitmap
         val painter = if (image != null) remember(image) { BitmapPainter(image.asImageBitmap()) } else rememberVectorPainter(Icons.Rounded.Image)
@@ -226,14 +217,9 @@ private suspend fun loadProjectMarkdownImage(link: String, sessionId: String, se
                 if (connection.contentLengthLong > MAX_REMOTE_IMAGE_BYTES) return@withContext null
                 connection.inputStream.use { input ->
                     val output = java.io.ByteArrayOutputStream()
-                    val buffer = ByteArray(16 * 1024)
-                    while (true) {
-                        currentCoroutineContext().ensureActive()
-                        val read = input.read(buffer)
-                        if (read < 0) break
-                        if (output.size() + read > MAX_REMOTE_IMAGE_BYTES) return@withContext null
-                        output.write(buffer, 0, read)
-                    }
+                    input.copyTransferTo(output, bufferSize = 16 * 1024,
+                        canRead = { currentCoroutineContext().ensureActive(); true },
+                        checkSize = { if (it > MAX_REMOTE_IMAGE_BYTES) return@withContext null })
                     output.toByteArray()
                 }
             } finally { connection.disconnect() }
@@ -247,12 +233,5 @@ private suspend fun loadProjectMarkdownImage(link: String, sessionId: String, se
         api.media(info.mediaId, expectedServer = server)
     } ?: return null
     if (api.server?.connectionIdentity() != identity) return null
-    return withContext(Dispatchers.Default) {
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@withContext null
-        var sample = 1
-        while (maxOf(bounds.outWidth, bounds.outHeight) / sample > 720) sample *= 2
-        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = sample })
-    }
+    return withContext(Dispatchers.Default) { decodePreviewBitmap(bytes, 720, capSize = true) }
 }

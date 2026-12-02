@@ -1,12 +1,14 @@
 package host
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"io"
 	"mime/multipart"
 	"net/http"
 	"net/textproto"
+	"slices"
 	"strconv"
 	"time"
 )
@@ -35,11 +37,7 @@ func writeDesktopStreamPart(ctx context.Context, shutdown <-chan struct{}, contr
 		if !now.Before(limit) {
 			return context.DeadlineExceeded
 		}
-		deadline := now.Add(desktopStreamWriteIdle)
-		if limit.Before(deadline) {
-			deadline = limit
-		}
-		return controller.SetWriteDeadline(deadline)
+		return controller.SetWriteDeadline(now.Add(min(desktopStreamWriteIdle, limit.Sub(now))))
 	}
 	if err := refresh(); err != nil {
 		return err
@@ -48,19 +46,14 @@ func writeDesktopStreamPart(ctx context.Context, shutdown <-chan struct{}, contr
 	if err != nil {
 		return err
 	}
-	for len(body) > 0 {
+	for chunk := range slices.Chunk(body, desktopStreamChunkSize) {
 		if err := refresh(); err != nil {
 			return err
 		}
-		size := min(len(body), desktopStreamChunkSize)
-		n, err := part.Write(body[:size])
-		if err != nil {
-			return err
+		n, err := part.Write(chunk)
+		if err != nil || n != len(chunk) {
+			return cmp.Or(err, io.ErrShortWrite)
 		}
-		if n != size {
-			return io.ErrShortWrite
-		}
-		body = body[size:]
 	}
 	if err := refresh(); err != nil {
 		return err
@@ -73,20 +66,42 @@ func writeDesktopStreamPart(ctx context.Context, shutdown <-chan struct{}, contr
 	return controller.SetWriteDeadline(time.Time{})
 }
 
+// Prepare validates the request before admission. Audio and video answer HEAD
+// without acquiring a slot, whereas motion follows WebSocket upgrade rules.
+func registerDesktopStreamRoute(mux *http.ServeMux, pattern, feature string, supported bool, shutdown <-chan struct{}, mediaType, busy string, prepare func(http.ResponseWriter, *http.Request) func()) {
+	slots := make(desktopGate, 2)
+	registerDesktopRoute(mux, pattern, feature, supported, func(w http.ResponseWriter, r *http.Request) {
+		run := prepare(w, r)
+		if run == nil {
+			return
+		}
+		if r.Method == http.MethodHead && mediaType != "" {
+			w.Header().Set("Content-Type", mediaType)
+		} else if err := slots.acquire(r.Context(), shutdown, busy); err != nil {
+			desktopError(w, r, err)
+		} else {
+			defer slots.release()
+			run()
+		}
+	})
+}
+
+func writeDesktopHTTPStreamHeaders(h http.Header, mediaType string) {
+	h.Set("Content-Type", mediaType)
+	h.Set("Cache-Control", "no-store, no-transform")
+	h.Set("X-Accel-Buffering", "no")
+}
+
 // Capture and write sequentially. A slow connection retains at most the current
 // frame and samples the latest desktop when it can write again.
 func registerDesktopStream(mux *http.ServeMux, backend desktopBackend, captureGate desktopGate, shutdown <-chan struct{}) {
-	slots := make(desktopGate, 2)
-	mux.HandleFunc("GET /api/desktop/stream", func(w http.ResponseWriter, r *http.Request) {
-		if !backend.supported {
-			apiError(w, &HTTPError{http.StatusNotImplemented, "Remote desktop requires Windows"})
-			return
-		}
+	const mediaType = "multipart/x-mixed-replace; boundary=" + desktopStreamBoundary
+	registerDesktopStreamRoute(mux, "GET /api/desktop/stream", "Remote desktop", backend.supported, shutdown, mediaType, "Desktop streams are busy", func(w http.ResponseWriter, r *http.Request) func() {
 		query := r.URL.Query()
 		target, options, err := parseDesktopFrameQuery(query)
 		if err != nil {
 			apiError(w, err)
-			return
+			return nil
 		}
 		if query.Get("regions") == "1" {
 			options.regions = &desktopRegionState{id: NewID()}
@@ -96,7 +111,7 @@ func registerDesktopStream(mux *http.ServeMux, backend desktopBackend, captureGa
 			fps, err = strconv.Atoi(query.Get("fps"))
 			if err != nil || fps < 1 || fps > 60 {
 				apiError(w, &HTTPError{http.StatusBadRequest, "Desktop frame rate must be between 1 and 60"})
-				return
+				return nil
 			}
 		}
 		interval := time.Second / time.Duration(fps)
@@ -104,121 +119,99 @@ func registerDesktopStream(mux *http.ServeMux, backend desktopBackend, captureGa
 			kbps, err := strconv.Atoi(query.Get("bitrateKbps"))
 			if err != nil || kbps < 500 || kbps > 150000 {
 				apiError(w, &HTTPError{http.StatusBadRequest, "Desktop bitrate must be between 500 and 150000 kbps"})
-				return
+				return nil
 			}
 			options.rate = &desktopStreamRate{bytesPerSecond: float64(kbps * 125), targetPeriod: interval}
 		}
-		const mediaType = "multipart/x-mixed-replace; boundary=" + desktopStreamBoundary
-		if r.Method == http.MethodHead {
-			w.Header().Set("Content-Type", mediaType)
-			return
-		}
-		if err := slots.acquire(r.Context(), shutdown, "Desktop streams are busy"); err != nil {
-			desktopError(w, r, err)
-			return
-		}
-		defer slots.release()
-		controller := http.NewResponseController(w)
-		writer := multipart.NewWriter(w)
-		_ = writer.SetBoundary(desktopStreamBoundary)
-		var lastSent time.Time
-		var lastCursor, lastPosition, layout string
-		var lastRevision uint64
-		var lastHeaders http.Header
-		var paused bool
-		supportsPause := query.Get("pause") == "1"
-		firstFrameDeadline := time.Now().Add(time.Second)
-		timer := time.NewTimer(0)
-		defer timer.Stop()
-		for {
-			select {
-			case <-r.Context().Done():
-				return
-			case <-shutdown:
-				return
-			case <-timer.C:
-			}
-			started := time.Now()
-			frame, err := captureDesktopHTTPFrame(r.Context(), shutdown, backend, captureGate, target, options)
-			if err != nil {
-				if supportsPause && lastHeaders != nil && errors.Is(err, errDesktopPaused) {
-					if !paused || time.Since(lastSent) >= time.Second {
-						headers := lastHeaders.Clone()
-						headers.Set("Content-Type", "application/octet-stream")
-						headers.Set("Content-Length", "0")
-						headers.Set("X-Remote-Code-Desktop-Paused", "1")
-						headers.Del("X-Remote-Code-Desktop-Base-ETag")
-						headers.Del("X-Remote-Code-Desktop-Region")
-						headers.Del("X-Remote-Code-Desktop-Regions")
-						if err := writeDesktopStreamPart(r.Context(), shutdown, controller, writer, textproto.MIMEHeader(headers), nil); err != nil {
-							return
-						}
-						lastSent = time.Now()
-					}
-					if !paused {
-						paused = true
-						options.previousETag = ""
-						if options.regions != nil {
-							options.regions = &desktopRegionState{id: NewID()}
-						}
-					}
-					timer.Reset(250 * time.Millisecond)
-					continue
-				}
-				if lastSent.IsZero() {
-					if errors.Is(err, errDesktopFramePending) && time.Now().Before(firstFrameDeadline) {
-						timer.Reset(min(interval, 50*time.Millisecond))
-						continue
-					}
-					desktopError(w, r, err)
-					return
-				}
-				var busy *HTTPError
-				if !errors.Is(err, errDesktopFramePending) && !(errors.As(err, &busy) && busy.Status == http.StatusTooManyRequests) {
-					return
-				}
-				timer.Reset(interval)
-				continue
-			}
-			if paused && len(frame.data) == 0 {
-				timer.Reset(interval)
-				continue
-			}
-			first := lastSent.IsZero()
-			if first {
-				if len(frame.data) == 0 {
-					desktopError(w, r, errDesktopFramePending)
-					return
-				}
-				w.Header().Set("Content-Type", mediaType)
-				w.Header().Set("Cache-Control", "no-store, no-transform")
-				w.Header().Set("X-Accel-Buffering", "no")
-				layout = frame.layout
-			} else if frame.layout != layout {
-				return
-			}
-			cursorChanged := frame.cursor != lastCursor || frame.cursorPosition != lastPosition || frame.revision != lastRevision
-			if len(frame.data) > 0 || cursorChanged || time.Since(lastSent) >= time.Second {
+		return func() {
+			ctx := r.Context()
+			controller := http.NewResponseController(w)
+			writer := multipart.NewWriter(w)
+			_ = writer.SetBoundary(desktopStreamBoundary)
+			var lastSent time.Time
+			var lastFrame desktopFrame
+			send := func(frame desktopFrame, paused bool) bool {
 				header := make(http.Header)
 				writeDesktopFrameHeaders(header, frame, options.codec)
 				if len(frame.data) == 0 {
 					header.Set("Content-Type", "application/octet-stream")
 				}
+				if paused {
+					header.Set("X-Remote-Code-Desktop-Paused", "1")
+				}
 				header.Set("Content-Length", strconv.Itoa(len(frame.data)))
-				if err := writeDesktopStreamPart(r.Context(), shutdown, controller, writer, textproto.MIMEHeader(header), frame.data); err != nil {
-					return
+				if err := writeDesktopStreamPart(ctx, shutdown, controller, writer, textproto.MIMEHeader(header), frame.data); err != nil {
+					return false
 				}
 				lastSent = time.Now()
-				lastCursor, lastPosition, lastRevision = frame.cursor, frame.cursorPosition, frame.revision
-				lastHeaders = header
-				paused = false
+				return true
 			}
-			options.previousETag = frame.etag
-			period := interval
-			if options.rate != nil {
-				period = options.rate.nextPeriod(started, frame.elapsed, len(frame.data))
+			var paused bool
+			supportsPause := query.Get("pause") == "1"
+			firstFrameDeadline := time.Now().Add(time.Second)
+			timer := time.NewTimer(0)
+			defer timer.Stop()
+			for delay := interval; ; timer.Reset(delay) {
+				select {
+				case <-ctx.Done():
+					return
+				case <-shutdown:
+					return
+				case <-timer.C:
+				}
+				started := time.Now()
+				delay = interval
+				frame, err := captureDesktopHTTPFrame(ctx, shutdown, backend, captureGate, target, options)
+				sent := !lastSent.IsZero()
+				hasFrame := len(frame.data) > 0
+				pending := errors.Is(err, errDesktopFramePending)
+				var busy *HTTPError
+				switch {
+				case supportsPause && sent && errors.Is(err, errDesktopPaused):
+					if (!paused || time.Since(lastSent) >= time.Second) && !send(lastFrame, true) {
+						return
+					}
+					if !paused {
+						paused, options.previousETag = true, ""
+						if options.regions != nil {
+							options.regions = &desktopRegionState{id: NewID()}
+						}
+					}
+					delay = 250 * time.Millisecond
+					continue
+				case !sent && pending && time.Now().Before(firstFrameDeadline):
+					delay = min(interval, 50*time.Millisecond)
+					continue
+				case !sent && (err != nil || !hasFrame):
+					desktopError(w, r, cmp.Or(err, errDesktopFramePending))
+					return
+				case pending, errors.As(err, &busy) && busy.Status == http.StatusTooManyRequests:
+					continue
+				case err != nil:
+					return
+				case paused && !hasFrame:
+					continue
+				case !sent:
+					writeDesktopHTTPStreamHeaders(w.Header(), mediaType)
+				case frame.layout != lastFrame.layout:
+					return
+				}
+				cursorChanged := frame.cursor != lastFrame.cursor || frame.cursorPosition != lastFrame.cursorPosition || frame.revision != lastFrame.revision
+				if hasFrame || cursorChanged || time.Since(lastSent) >= time.Second {
+					if !send(frame, false) {
+						return
+					}
+					lastFrame = frame
+					lastFrame.data, lastFrame.regions = nil, nil
+					paused = false
+				}
+				options.previousETag = frame.etag
+				period := interval
+				if options.rate != nil {
+					period = options.rate.nextPeriod(started, frame.elapsed, len(frame.data))
+				}
+				delay = max(0, period-time.Since(started))
 			}
-			timer.Reset(max(0, period-time.Since(started)))
 		}
 	})
 }

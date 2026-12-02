@@ -17,15 +17,12 @@ var (
 	consoleSetBuffer    = consoleKernel.NewProc("SetConsoleScreenBufferSize")
 	consoleSetWindow    = consoleKernel.NewProc("SetConsoleWindowInfo")
 
-	consoleUser32       = windows.NewLazySystemDLL("user32.dll")
-	consoleAncestor     = consoleUser32.NewProc("GetAncestor")
-	consoleWindowPID    = consoleUser32.NewProc("GetWindowThreadProcessId")
-	consoleWindowRect   = consoleUser32.NewProc("GetWindowRect")
-	consoleMonitor      = consoleUser32.NewProc("MonitorFromWindow")
-	consoleMonitorInfo  = consoleUser32.NewProc("GetMonitorInfoW")
-	consoleSetPosition  = consoleUser32.NewProc("SetWindowPos")
-	consoleWindowZoomed = consoleUser32.NewProc("IsZoomed")
-	consoleWindowIconic = consoleUser32.NewProc("IsIconic")
+	consoleAncestor     = desktopUser32.NewProc("GetAncestor")
+	consoleWindowRect   = desktopUser32.NewProc("GetWindowRect")
+	consoleMonitor      = desktopUser32.NewProc("MonitorFromWindow")
+	consoleSetPosition  = desktopUser32.NewProc("SetWindowPos")
+	consoleWindowZoomed = desktopUser32.NewProc("IsZoomed")
+	consoleWindowIconic = desktopUser32.NewProc("IsIconic")
 )
 
 func resizeConsoleWindow(columns, rows, neededColumns, neededRows int) bool {
@@ -69,7 +66,7 @@ func resizeClassicConsole(output windows.Handle, info windows.ConsoleScreenBuffe
 		return false
 	}
 	width, height := int16(neededColumns), int16(neededRows)
-	buffer := consoleCoord{X: max(info.Size.X, width), Y: max(info.Size.Y, height)}
+	buffer := windows.Coord{X: max(info.Size.X, width), Y: max(info.Size.Y, height)}
 	if info.Size.X != buffer.X || info.Size.Y != buffer.Y {
 		if ok, _, _ := consoleSetBuffer.Call(uintptr(output), consolePack(buffer)); ok == 0 {
 			return false
@@ -102,17 +99,13 @@ func windowsTerminalOwner(hwnd uintptr) uintptr {
 		return 0
 	}
 	var pid uint32
-	consoleWindowPID.Call(host, uintptr(unsafe.Pointer(&pid)))
+	if _, err := windows.GetWindowThreadProcessId(windows.HWND(host), &pid); err != nil {
+		return 0
+	}
 	if !platformIsProcess(int(pid), "WindowsTerminal.exe") {
 		return 0
 	}
 	return host
-}
-
-type consoleMonitorBounds struct {
-	size          uint32
-	monitor, work windows.Rect
-	flags         uint32
 }
 
 func resizeTerminalOwner(hwnd uintptr, columns, rows, neededColumns, neededRows int) bool {
@@ -127,8 +120,8 @@ func resizeTerminalOwner(hwnd uintptr, columns, rows, neededColumns, neededRows 
 	}
 	const monitorDefaultToNearest = 2
 	monitor, _, _ := consoleMonitor.Call(hwnd, monitorDefaultToNearest)
-	info := consoleMonitorBounds{size: uint32(unsafe.Sizeof(consoleMonitorBounds{}))}
-	if ok, _, _ := consoleMonitorInfo.Call(monitor, uintptr(unsafe.Pointer(&info))); ok == 0 {
+	info, found := readDesktopMonitor(monitor)
+	if !found {
 		return false
 	}
 	target := growConsoleWindow(window, info.work, columns, rows, neededColumns, neededRows)

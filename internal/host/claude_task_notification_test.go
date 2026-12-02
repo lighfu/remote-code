@@ -16,7 +16,7 @@ func TestClaudeTaskNotificationRepairsStoredAndLiveAgentStatus(t *testing.T) {
 	t.Setenv("CLAUDE_CONFIG_DIR", home)
 	external := NewID()
 	sid := S(store.Create(M{"provider": "claude", "externalId": external}).Info, "id")
-	for _, id := range []string{"stored", "queued", "live", "untouched"} {
+	for _, id := range []string{"stored", "queued", "attachment", "live", "untouched"} {
 		store.Add(sid, M{"id": id, "kind": "tool", "tool": "Agent", "status": "running"})
 	}
 	envelope := func(id, status string) string {
@@ -27,19 +27,39 @@ func TestClaudeTaskNotificationRepairsStoredAndLiveAgentStatus(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	writeClaudeWorkflowFixture(t, filepath.Join(home, "projects", "project"), external+".jsonl", string(queued)+"\n")
+	attachment := func(id, origin string, sidechain bool) string {
+		t.Helper()
+		row, err := json.Marshal(M{"type": "attachment", "isSidechain": sidechain, "timestamp": "2026-11-30T12:00:02Z",
+			"attachment": M{"type": "queued_command", "prompt": envelope(id, "completed"), "timestamp": "2026-11-30T12:00:01Z",
+				"origin": M{"kind": origin}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(row) + "\n"
+	}
+	path := writeClaudeWorkflowFixture(t, filepath.Join(home, "projects", "project"), external+".jsonl",
+		string(queued)+"\n"+attachment("attachment", "task-notification", false)+
+			attachment("untouched", "human", false)+attachment("untouched", "task-notification", true))
 	p := NewProvider("claude", store, t.TempDir()).(*nativeProvider)
+	if got := N(store.Get(sid).Entries[2], "claudeTaskStatusAt"); int64(got) != time.Date(2026, 11, 30, 12, 0, 1, 0, time.UTC).UnixMilli() {
+		t.Fatalf("attachment status used the wrong timestamp: %v", got)
+	}
+	store.Add(sid, M{"id": "watched", "kind": "tool", "tool": "Agent", "status": "running"})
+	writeClaudeWorkflowFixture(t, filepath.Dir(path), filepath.Base(path), string(queued)+"\n"+attachment("watched", "task-notification", false))
+	if err := p.readTranscript(store.Get(sid), path); err != nil {
+		t.Fatal(err)
+	}
 	p.claudeUserMessage(sid, false, M{"uuid": "live-notification", "origin": M{"kind": "task-notification"}, "message": M{"content": envelope("live", "stopped")}})
 	p.claudeUserMessage(sid, false, M{"uuid": "human", "origin": M{"kind": "human"}, "message": M{"content": envelope("untouched", "completed")}})
 	entries := store.Get(sid).Entries
-	if len(entries) != 5 || S(entries[4], "id") != "human" || S(entries[4], "text") != envelope("untouched", "completed") {
+	if len(entries) != 7 || S(entries[6], "id") != "human" || S(entries[6], "text") != envelope("untouched", "completed") {
 		t.Fatalf("expected only the genuine user message to remain: %v", entries)
 	}
-	for i, want := range []string{"done", "error", "cancelled", "running"} {
+	for i, want := range []string{"done", "error", "done", "cancelled", "running", "done"} {
 		if S(entries[i], "status") != want {
 			t.Fatalf("task %s has status %q, want %q", S(entries[i], "id"), S(entries[i], "status"), want)
 		}
-		if i < 3 && S(entries[i], "claudeTaskId") != "agent-"+S(entries[i], "id") {
+		if want != "running" && S(entries[i], "claudeTaskId") != "agent-"+S(entries[i], "id") {
 			t.Fatalf("notification did not link the tool to its agent: %v", entries[i])
 		}
 	}

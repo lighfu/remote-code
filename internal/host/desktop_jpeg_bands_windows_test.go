@@ -71,6 +71,8 @@ func TestDesktopJPEGBandFallback(t *testing.T) {
 		{"progressive", func(b []byte) []byte { b[header.heightOffset-4] = 0xc2; return b }},
 		{"restart interval", func(b []byte) []byte { return slices.Insert(b, header.scanOffset, 0xff, 0xdd, 0, 4, 0, 8) }},
 		{"truncated", func(b []byte) []byte { return b[:header.scanStart-1] }},
+		{"empty scan", func(b []byte) []byte { return append(b[:header.scanStart], 0xff, 0xd9) }},
+		{"missing end marker", func(b []byte) []byte { return b[:len(b)-1] }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			second := tc.modify(bytes.Clone(first))

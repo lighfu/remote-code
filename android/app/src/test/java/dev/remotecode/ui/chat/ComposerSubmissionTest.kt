@@ -5,6 +5,13 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ComposerSubmissionTest {
+    @Test fun attachmentsAndQuotesCanBeSentWithEmptyText() {
+        assertFalse(hasComposerInput(" \t\n", hasAttachments = false, hasQuotes = false))
+        assertTrue(hasComposerInput("text", hasAttachments = false, hasQuotes = false))
+        assertTrue(hasComposerInput("", hasAttachments = true, hasQuotes = false))
+        assertTrue(hasComposerInput("", hasAttachments = false, hasQuotes = true))
+    }
+
     @Test fun aRestoredAttemptKeepsTheOriginalReceiptId() {
         val send = ComposerSubmission("hello", 4, emptyList<Any>())
         val retry = ComposerSubmission("hello", 5, emptyList<Any>(), send.clientMessageId)

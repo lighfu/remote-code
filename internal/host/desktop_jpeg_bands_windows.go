@@ -113,22 +113,19 @@ func joinDesktopJPEGBands(bands [][]byte, size image.Point, rows int) []byte {
 	if interval < 1 || interval > 65535 {
 		return nil
 	}
-	total := h.scanStart + 6
-	for i, band := range bands {
-		p, ok := parseDesktopJPEGHeader(band)
-		if !ok || p.height != min(rows, size.Y-i*rows) || h.heightOffset != p.heightOffset || h.scanStart != p.scanStart || h.densityOffset != p.densityOffset {
-			return nil
-		}
-		start := 0
-		if h.densityOffset != 0 {
-			if !bytes.Equal(first[:h.densityOffset], band[:h.densityOffset]) {
-				return nil
-			}
-			start = h.densityOffset + 4
-		}
-		if !bytes.Equal(first[start:h.heightOffset], band[start:h.heightOffset]) ||
-			!bytes.Equal(first[h.heightOffset+2:h.scanStart], band[p.heightOffset+2:p.scanStart]) {
-			// The scan must use exactly the same sampling and coding tables.
+	total := len(first) + 6
+	afterDensity := 0
+	if h.densityOffset != 0 {
+		afterDensity = h.densityOffset + 4
+	}
+	for i, band := range bands[1:] {
+		// Matching the validated header through SOS preserves the sampling
+		// and coding tables. Only JFIF density and the band height may vary.
+		if len(band) <= h.scanStart+2 || !bytes.HasSuffix(band, []byte{0xff, 0xd9}) ||
+			int(binary.BigEndian.Uint16(band[h.heightOffset:])) != min(rows, size.Y-(i+1)*rows) ||
+			!bytes.Equal(first[:h.densityOffset], band[:h.densityOffset]) ||
+			!bytes.Equal(first[afterDensity:h.heightOffset], band[afterDensity:h.heightOffset]) ||
+			!bytes.Equal(first[h.heightOffset+2:h.scanStart], band[h.heightOffset+2:h.scanStart]) {
 			return nil
 		}
 		total += len(band) - h.scanStart

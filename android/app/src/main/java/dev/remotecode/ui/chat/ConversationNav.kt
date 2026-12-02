@@ -1,12 +1,14 @@
 package dev.remotecode.ui.chat
 
+import androidx.annotation.StringRes
+
 import dev.remotecode.R
 import androidx.compose.ui.res.stringResource
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.foundation.background
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.gestures.scrollBy
@@ -16,7 +18,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyListState
@@ -27,6 +28,7 @@ import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SmallFloatingActionButton
+import androidx.compose.material.icons.rounded.KeyboardDoubleArrowDown
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -41,10 +43,12 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
-import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
@@ -54,40 +58,44 @@ import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
 /** entries は古い順、LazyColumn は逆順。 */
-private class ConvIndex(private val list: LazyListState, private val entries: List<Entry>, private val offset: Int) {
+internal class ConversationIndex(val list: LazyListState, private val entries: List<Entry>, private val offset: Int) {
     val size get() = entries.size
-    fun listIndexOf(conv: Int) = offset + (entries.size - 1 - conv)
-    fun convOf(listIndex: Int) = (entries.size - 1 - (listIndex - offset)).coerceIn(0, (entries.size - 1).coerceAtLeast(0))
+    val userMarks = entries.mapIndexedNotNull { i, entry -> i.takeIf { entry.kind == "user" } }
+    private fun reverseIndex(index: Int) = offset + size - 1 - index
 
-    fun topConv(): Int {
-        val top = list.layoutInfo.visibleItemsInfo.maxOfOrNull { it.index } ?: return entries.size - 1
-        return convOf(top)
+    fun listIndex(entryId: String): Int? = entries.indexOfFirst { it.id == entryId }.takeIf { it >= 0 }?.let(::reverseIndex)
+
+    val top by derivedStateOf {
+        val visibleTop = list.layoutInfo.visibleItemsInfo.maxOfOrNull { it.index } ?: return@derivedStateOf size - 1
+        reverseIndex(visibleTop).coerceIn(0, (size - 1).coerceAtLeast(0))
+    }
+
+    fun fromFraction(fraction: Float) = (fraction * (size - 1)).roundToInt()
+
+    fun turnAt(conv: Int) = userMarks.binarySearch(conv).let { if (it >= 0) it + 1 else -it - 1 }
+
+    fun promptAt(conv: Int): Entry? = userMarks.getOrNull((turnAt(conv) - 1).coerceAtLeast(0))?.let(entries::get)
+
+    suspend fun jumpTo(conv: Int) {
+        val index = reverseIndex(conv)
+        list.scrollToItem(index)
+        val layout = list.layoutInfo
+        val row = layout.visibleItemsInfo.firstOrNull { it.index == index } ?: return
+        val shift = layout.viewportEndOffset - layout.viewportStartOffset - row.size - 24
+        if (shift > 0) list.scrollBy(-shift.toFloat())
     }
 }
 
-private fun Entry.isUserMessage() = kind == "user"
-
-private suspend fun LazyListState.bringToTop(index: Int) {
-    scrollToItem(index)
-    val info = layoutInfo.visibleItemsInfo.firstOrNull { it.index == index } ?: return
-    val viewport = layoutInfo.viewportEndOffset - layoutInfo.viewportStartOffset
-    val shift = viewport - info.size - 24
-    if (shift > 0) scrollBy(-shift.toFloat())
-}
-
 @Composable
-fun ScrollHaptics(list: LazyListState, entries: List<Entry>, offset: Int) {
+internal fun ScrollHaptics(index: ConversationIndex) {
     val haptics = dev.remotecode.ui.common.rememberHaptics()
-    val idx = remember(entries, offset) { ConvIndex(list, entries, offset) }
-    val userMarks = remember(entries) { entries.mapIndexedNotNull { i, e -> if (e.isUserMessage()) i else null } }
-    LaunchedEffect(idx, userMarks) {
+    val list = index.list
+    LaunchedEffect(index) {
         var lastTurn: Int? = null
         var lastEdge: Boolean? = null
         androidx.compose.runtime.snapshotFlow {
-            val top = idx.topConv()
-            Triple(userMarks.count { it <= top }, list.canScrollForward, list.canScrollBackward)
-        }.collect { (turn, fwd, back) ->
-            val edge = !fwd || !back
+            index.turnAt(index.top) to (!list.canScrollForward || !list.canScrollBackward)
+        }.collect { (turn, edge) ->
             if (list.isScrollInProgress) {
                 if (lastTurn != null && turn != lastTurn) haptics.tick()
                 if (lastEdge == false && edge) haptics.edge()
@@ -99,14 +107,13 @@ fun ScrollHaptics(list: LazyListState, entries: List<Entry>, offset: Int) {
 }
 
 @Composable
-fun ConversationRail(list: LazyListState, entries: List<Entry>, offset: Int, modifier: Modifier = Modifier) {
+internal fun ConversationRail(index: ConversationIndex, modifier: Modifier = Modifier) {
     val scope = rememberCoroutineScope()
-    val idx = remember(entries, offset) { ConvIndex(list, entries, offset) }
     var height by remember { mutableIntStateOf(1) }
     var dragging by remember { mutableStateOf(false) }
     var dragFrac by remember { mutableFloatStateOf(0f) }
     var visible by remember { mutableStateOf(false) }
-    val scrolling by remember { derivedStateOf { list.isScrollInProgress } }
+    val scrolling by remember(index.list) { derivedStateOf { index.list.isScrollInProgress } }
     LaunchedEffect(scrolling, dragging) {
         if (scrolling || dragging) visible = true
         else {
@@ -114,33 +121,28 @@ fun ConversationRail(list: LazyListState, entries: List<Entry>, offset: Int, mod
             visible = false
         }
     }
-    if (entries.size < 8) return
+    if (index.size < 8) return
 
     // 0 は最古、1 は最新。
-    val frac by remember(idx) {
-        derivedStateOf { if (idx.size <= 1) 1f else idx.topConv().toFloat() / (idx.size - 1) }
-    }
-    val shown = if (dragging) dragFrac else frac
-    val userMarks = remember(entries) { entries.mapIndexedNotNull { i, e -> if (e.isUserMessage()) i else null } }
+    val shown = if (dragging) dragFrac else index.top.toFloat() / (index.size - 1)
     val haptics = dev.remotecode.ui.common.rememberHaptics()
     var lastTurn by remember { mutableIntStateOf(-1) }
 
     fun jump(f: Float) {
         dragFrac = f.coerceIn(0f, 1f)
-        val conv = (dragFrac * (idx.size - 1)).roundToInt()
-        val turn = userMarks.count { it <= conv }
+        val conv = index.fromFraction(dragFrac)
+        val turn = index.turnAt(conv)
         if (turn != lastTurn) {
             if (lastTurn >= 0) haptics.fineTick()
             lastTurn = turn
         }
-        scope.launch { list.bringToTop(idx.listIndexOf(conv)) }
+        scope.launch { index.jumpTo(conv) }
     }
 
     AnimatedVisibility(visible = visible, enter = fadeIn(), exit = fadeOut(), modifier = modifier) {
         Box(Modifier.fillMaxHeight().padding(vertical = 12.dp)) {
             if (dragging) {
-                val conv = (dragFrac * (idx.size - 1)).roundToInt()
-                val near = userMarks.lastOrNull { it <= conv }?.let { entries[it] } ?: userMarks.firstOrNull()?.let { entries[it] }
+                val near = index.promptAt(index.fromFraction(dragFrac))
                 val y = (dragFrac * height).roundToInt()
                 Surface(
                     color = MaterialTheme.colorScheme.inverseSurface,
@@ -160,16 +162,18 @@ fun ConversationRail(list: LazyListState, entries: List<Entry>, offset: Int, mod
                     )
                 }
             }
-            Box(
+            val track = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
+            val thumb = MaterialTheme.colorScheme.primary
+            Canvas(
                 Modifier
                     .align(Alignment.TopEnd)
                     .width(28.dp)
                     .fillMaxHeight()
                     .onSizeChanged { height = it.height.coerceAtLeast(1) }
-                    .pointerInput(idx) {
+                    .pointerInput(index) {
                         detectTapGestures { p -> jump(p.y / height) }
                     }
-                    .pointerInput(idx) {
+                    .pointerInput(index) {
                         detectVerticalDragGestures(
                             onDragStart = { p -> dragging = true; lastTurn = -1; haptics.context(); jump(p.y / height) },
                             onDragEnd = { dragging = false; haptics.edge() },
@@ -177,41 +181,39 @@ fun ConversationRail(list: LazyListState, entries: List<Entry>, offset: Int, mod
                         ) { change, _ -> change.consume(); jump(change.position.y / height) }
                     },
             ) {
-                val density = LocalDensity.current
-                Box(
-                    Modifier.align(Alignment.TopCenter).width(4.dp).fillMaxHeight().clip(RoundedCornerShape(2.dp))
-                        .background(MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
-                )
-                userMarks.forEach { i ->
-                    val y = if (idx.size <= 1) 0 else (i.toFloat() / (idx.size - 1) * height).roundToInt()
-                    Box(
-                        Modifier.align(Alignment.TopCenter).offset { IntOffset(0, y - with(density) { 1.dp.roundToPx() }) }
-                            .size(width = 12.dp, height = 3.dp).clip(RoundedCornerShape(2.dp))
-                            .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.7f)),
-                    )
+                fun marker(color: Color, width: Int, length: Float, radius: Float, top: Float = 0f) {
+                    val w = width.dp.roundToPx().toFloat().coerceAtMost(size.width)
+                    drawRoundRect(color, Offset(((size.width - w) / 2).roundToInt().toFloat(), top),
+                        Size(w, length.coerceAtMost(size.height)), CornerRadius(radius.dp.toPx()))
                 }
-                val thumb = 40.dp
-                val thumbPx = with(density) { thumb.roundToPx() }
-                Box(
-                    Modifier.align(Alignment.TopCenter)
-                        .offset { IntOffset(0, (shown * (height - thumbPx)).roundToInt()) }
-                        .size(width = 8.dp, height = thumb).clip(RoundedCornerShape(4.dp))
-                        .background(MaterialTheme.colorScheme.primary),
-                )
+                marker(track, 4, size.height, 2f)
+                val turnColor = thumb.copy(alpha = 0.7f)
+                val markerHeight = 3.dp.roundToPx().toFloat()
+                index.userMarks.forEach { i ->
+                    val y = if (index.size <= 1) 0 else (i.toFloat() / (index.size - 1) * height).roundToInt()
+                    marker(turnColor, 12, markerHeight, 2f, (y - 1.dp.roundToPx()).toFloat())
+                }
+                val thumbPx = 40.dp.roundToPx().toFloat()
+                marker(thumb, 8, thumbPx, 4f, (shown * (height - thumbPx)).roundToInt().toFloat())
             }
         }
     }
 }
 
 @Composable
-fun MessageJumpButtons(list: LazyListState, entries: List<Entry>, offset: Int, modifier: Modifier = Modifier) {
+internal fun JumpToNewestButton(@StringRes description: Int, modifier: Modifier = Modifier, onClick: () -> Unit) {
+    SmallFloatingActionButton(onClick = onClick, modifier = modifier) {
+        Icon(Icons.Rounded.KeyboardDoubleArrowDown, stringResource(description))
+    }
+}
+
+@Composable
+internal fun MessageJumpButtons(index: ConversationIndex, modifier: Modifier = Modifier) {
     val scope = rememberCoroutineScope()
-    val idx = remember(entries, offset) { ConvIndex(list, entries, offset) }
-    val userMarks = remember(entries) { entries.mapIndexedNotNull { i, e -> if (e.isUserMessage()) i else null } }
-    if (userMarks.size < 2) return
-    val top by remember(idx) { derivedStateOf { idx.topConv() } }
-    val prev = userMarks.lastOrNull { it < top }
-    val next = userMarks.firstOrNull { it > top }
+    if (index.userMarks.size < 2) return
+    val top = index.top
+    val prev = index.userMarks.getOrNull(index.turnAt(top - 1) - 1)
+    val next = index.userMarks.getOrNull(index.turnAt(top))
     Surface(
         shape = RoundedCornerShape(20.dp),
         color = MaterialTheme.colorScheme.secondaryContainer,
@@ -220,11 +222,11 @@ fun MessageJumpButtons(list: LazyListState, entries: List<Entry>, offset: Int, m
         modifier = modifier,
     ) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            androidx.compose.material3.IconButton(onClick = { prev?.let { p -> scope.launch { list.bringToTop(idx.listIndexOf(p)) } } }, enabled = prev != null) {
+            androidx.compose.material3.IconButton(onClick = { prev?.let { p -> scope.launch { index.jumpTo(p) } } }, enabled = prev != null) {
                 Icon(Icons.Rounded.KeyboardArrowUp, stringResource(R.string.chat_conversation_nav_003))
             }
             Text(stringResource(R.string.chat_conversation_nav_002), style = MaterialTheme.typography.labelSmall)
-            androidx.compose.material3.IconButton(onClick = { next?.let { n -> scope.launch { list.bringToTop(idx.listIndexOf(n)) } } }, enabled = next != null) {
+            androidx.compose.material3.IconButton(onClick = { next?.let { n -> scope.launch { index.jumpTo(n) } } }, enabled = next != null) {
                 Icon(Icons.Rounded.KeyboardArrowDown, stringResource(R.string.chat_conversation_nav_001))
             }
         }

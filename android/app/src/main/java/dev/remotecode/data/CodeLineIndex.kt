@@ -9,11 +9,7 @@ internal class CodeLineIndex(text: CharSequence = "") {
     init { reset(text) }
 
     fun reset(text: CharSequence) {
-        var count = 1
-        for (index in text.indices) if (text[index] == '\n') count++
-        starts = IntArray(count)
-        var line = 1
-        for (index in text.indices) if (text[index] == '\n') starts[line++] = index + 1
+        starts = projectLineStarts(text)
         length = text.length
     }
 
@@ -22,12 +18,11 @@ internal class CodeLineIndex(text: CharSequence = "") {
     fun startOfLine(line: Int): Int = starts[line]
 
     fun replace(start: Int, end: Int, inserted: CharSequence, insertedStart: Int = 0, insertedEnd: Int = inserted.length) {
-        require(start in 0..end && end <= length && insertedStart in 0..insertedEnd && insertedEnd <= inserted.length)
+        require(validTextRange(start, end, length) && validTextRange(insertedStart, insertedEnd, inserted.length))
         if (start == end && insertedStart == insertedEnd) return
         val prefix = upperBound(start)
         val suffix = upperBound(end)
-        var added = 0
-        for (index in insertedStart until insertedEnd) if (inserted[index] == '\n') added++
+        val added = inserted.newlineCount(insertedStart, insertedEnd)
         val updated = if (prefix + added == suffix) starts else IntArray(prefix + added + starts.size - suffix)
         if (updated !== starts) starts.copyInto(updated, endIndex = prefix)
         var next = prefix

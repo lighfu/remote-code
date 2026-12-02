@@ -80,6 +80,18 @@ func TestCodexQuickQuestionFallsBackOnlyBeforeSampling(t *testing.T) {
 	}
 }
 
+func TestCodexQuickQuestionSkipsLegacyHistoryOnMissingTurnList(t *testing.T) {
+	w := codexParityWire(func(method string, _ M) (M, error) {
+		if method != "thread/turns/list" {
+			t.Fatalf("metadata probe unexpectedly loaded history: %s", method)
+		}
+		return nil, errors.New("Method not found")
+	})
+	if answer, err := codexSampleSideQuestion(context.Background(), w, "thread", "", "question"); answer != nil || err != nil {
+		t.Fatalf("expected the fork fallback, got %v, %v", answer, err)
+	}
+}
+
 func TestCancelCodexQuickQuestionOnlyCancelsItsSample(t *testing.T) {
 	w := &providerWire{waiting: map[string]chan providerReply{}, done: make(chan struct{})}
 	requested := make(chan string, 1)
