@@ -22,6 +22,10 @@ type claudeBridgeWatch struct {
 
 var claudeBridgeName = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 
+// The bridge ignores records that don't fit in one buffered read, including
+// the newline. Keep the same bound when sharing a larger startup buffer.
+const claudeBridgeLineLimit = 4096
+
 func parseClaudeBridgeRow(line []byte) (string, bool) {
 	if !bytes.Contains(line, []byte(`"bridgeSessionId"`)) {
 		return "", false
@@ -47,16 +51,18 @@ func (w *claudeBridgeWatch) read(path string, info os.FileInfo) error {
 		*w = claudeBridgeWatch{}
 	}
 	w.file = info
-	reader := bufio.NewReader(io.NewSectionReader(file, w.offset, info.Size()-w.offset))
-	return readCompleteLogLines(reader, &w.offset, 0, func(line []byte) {
-		if id, ok := parseClaudeBridgeRow(line); ok {
-			if id != "" {
-				w.id, w.detached = id, time.Time{}
-			} else if w.id != "" {
-				w.detached = info.ModTime()
-			}
+	reader := bufio.NewReaderSize(io.NewSectionReader(file, w.offset, info.Size()-w.offset), claudeBridgeLineLimit)
+	return readCompleteLogLines(reader, &w.offset, 0, w.observe)
+}
+
+func (w *claudeBridgeWatch) observe(line []byte) {
+	if id, ok := parseClaudeBridgeRow(line); ok {
+		if id != "" {
+			w.id, w.detached = id, time.Time{}
+		} else if w.id != "" {
+			w.detached = w.file.ModTime()
 		}
-	})
+	}
 }
 
 func (w *claudeBridgeWatch) successor(path string, now time.Time) string {

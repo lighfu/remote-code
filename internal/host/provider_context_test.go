@@ -110,3 +110,82 @@ func TestCodexContextBreakdownUsesRolloutRecordsAndMeasuredUsage(t *testing.T) {
 		t.Fatalf("Reading the same file changed weights: %+v", repeated)
 	}
 }
+
+func TestCodexContextLineMatchesFullRolloutDecode(t *testing.T) {
+	lines := []string{
+		`{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_image","image_url":"data:img/\u3042\n"},{"type":"input_text","text":"question"}]}}`,
+		`{"type":"response_item","payload":{"type":"message","role":"developer","content":"legacy text"}}`,
+		`{"type":"response_item","payload":{"type":"function_call_output","output":"large output"}}`,
+		`{"type":"event_msg","payload":{"type":"item_completed","item":{"output":"large output"}}}`,
+		`{"type":"compacted","payload":{"message":"Summary","replacement_history":[42,null,{"type":"message","role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,QkJC"},{"type":"input_image","image_url":"escaped\u2028\u0001&<>"},{"type":"input_image","image_url":null},{"type":"input_text","text":"Question & answer"}],"extra":1e-3},{"type":"message","role":"system","content":"Updated <system> prompt"},{"type":"additional_tools","tools":[{"name":"example"}]}]}}`,
+		`{"type":"compacted","payload":{"message":["legacy shape"],"replacement_history":[{"type":"compaction","encrypted_content":"summary block"}]}}`,
+	}
+	var fast, full analyticsState
+	for _, line := range lines {
+		var row M
+		if err := json.Unmarshal([]byte(line), &row); err != nil {
+			t.Fatal(err)
+		}
+		fast.line("codex", []byte(line), nil)
+		full.lineRecord("codex", row, int64(len(line)), nil)
+		if fast.codexContext.weights != full.codexContext.weights {
+			t.Fatalf("weight mismatch: %v != %v", fast.codexContext.weights, full.codexContext.weights)
+		}
+	}
+}
+
+func BenchmarkCodexCompactionAnalytics(b *testing.B) {
+	image := `{"type":"message","role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,` +
+		strings.Repeat("A", 5<<19) + `"}]}`
+	line := []byte(`{"type":"compacted","payload":{"message":"Summary","replacement_history":[` +
+		strings.Join([]string{image, image, image}, ",") + `]}}`)
+	b.Run("full-decode", func(b *testing.B) {
+		var state analyticsState
+		b.ReportAllocs()
+		for b.Loop() {
+			// The original fast decoder inspected the envelope before choosing
+			// the general decoder for a compaction record.
+			var envelope struct {
+				Type    string
+				Payload struct{ Type string }
+			}
+			if err := json.Unmarshal(line, &envelope); err != nil {
+				b.Fatal(err)
+			}
+			var row M
+			if err := json.Unmarshal(line, &row); err != nil {
+				b.Fatal(err)
+			}
+			state.lineRecord("codex", row, int64(len(line)), nil)
+		}
+	})
+	b.Run("replacement-items", func(b *testing.B) {
+		var state analyticsState
+		b.ReportAllocs()
+		for b.Loop() {
+			state.line("codex", line, nil)
+		}
+	})
+}
+
+func BenchmarkCodexLargeToolOutputAnalytics(b *testing.B) {
+	line := []byte(`{"type":"response_item","payload":{"type":"function_call_output","output":"` + strings.Repeat("x", 4<<20) + `"}}`)
+	b.Run("full-decode", func(b *testing.B) {
+		var state analyticsState
+		b.ReportAllocs()
+		for b.Loop() {
+			var row M
+			if err := json.Unmarshal(line, &row); err != nil {
+				b.Fatal(err)
+			}
+			state.lineRecord("codex", row, int64(len(line)), nil)
+		}
+	})
+	b.Run("context-fields", func(b *testing.B) {
+		var state analyticsState
+		b.ReportAllocs()
+		for b.Loop() {
+			state.line("codex", line, nil)
+		}
+	})
+}

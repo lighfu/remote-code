@@ -59,6 +59,12 @@ func (s *Store) repairClaudeWrapUpCards(sessionID string) {
 		if sessionID != "" && sid != sessionID || S(rec.Info, "provider") != "claude" {
 			continue
 		}
+		if pending := s.deferred[sid]; sessionID == "" && pending != nil && pending.reviewed {
+			continue
+		}
+		if s.loadTimelineLocked(sid) != nil {
+			continue
+		}
 		known := make(map[string]bool, len(rec.Entries))
 		for _, entry := range rec.Entries {
 			known[S(entry, "id")] = true

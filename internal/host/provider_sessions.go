@@ -12,6 +12,8 @@ import (
 	"time"
 )
 
+var errCodexWriterBusy = &HTTPError{409, "Codex already has this conversation open for writing. Send from the PC, or close the conversation there and retry."}
+
 func (p *nativeProvider) ensure(ctx context.Context, rec *Record) (*nativeSession, error) {
 	return p.ensureWithCodexSettings(ctx, rec, false)
 }
@@ -185,6 +187,9 @@ func (p *nativeProvider) openCodexThread(ctx context.Context, w *providerWire, i
 	}
 	response, err := w.request(ctx, method, params)
 	if err != nil {
+		if method == "thread/resume" && strings.Contains(err.Error(), "thread "+external+" already has an active writer") {
+			return errCodexWriterBusy
+		}
 		return err
 	}
 	thread := providerMap(response["thread"])

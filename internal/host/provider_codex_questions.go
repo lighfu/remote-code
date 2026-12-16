@@ -59,37 +59,124 @@ func (p *nativeProvider) respondCodexInlineQuestion(ctx context.Context, rec *Re
 }
 
 func (s *Store) claimCodexInlineQuestion(sid, requestID string, answers M) bool {
-	return s.resolveCodexInlineQuestions(sid,
-		func(entry M) bool { return S(entry, "requestId") == requestID },
-		func(entry M) { entry["answers"] = clone(answers) }, true)
+	return s.updatePendingCodexInlineQuestions(sid,
+		func(_ int, entry M) bool { return S(entry, "requestId") == requestID },
+		func(entry M) {
+			entry["status"] = "resolved"
+			entry["answers"] = clone(answers)
+		}, true)
 }
 
-func (s *Store) resolveCodexInlineQuestionsBefore(sid string, at float64) {
-	s.resolveCodexInlineQuestions(sid, func(entry M) bool {
-		return S(entry, "parent") == "" && strings.HasPrefix(S(entry, "requestId"), "async:") && N(entry, "ts") < at
-	}, func(entry M) { entry["choice"] = "Answered on PC" }, false)
+func codexInlineQuestionSource(entry M, parent string) string {
+	if S(entry, "parent") != parent {
+		return ""
+	}
+	source, ok := strings.CutPrefix(S(entry, "requestId"), "async:")
+	if !ok {
+		return ""
+	}
+	return source
 }
 
-func (s *Store) resolveCodexInlineQuestions(sid string, matches func(M) bool, update func(M), firstOnly bool) bool {
-	return editStoredRecord(s, sid, false, func(record *Record) bool {
-		if s.closed {
+// An async question may be the last item of a completed turn and remain actionable.
+func codexInlineQuestionContinuation(item M) bool {
+	if S(item, "id") == "" {
+		return false
+	}
+	switch S(item, "type") {
+	case "userMessage", "steeringUserMessage":
+		return true
+	case "agentMessage":
+		phase := S(item, "phase")
+		return (phase == "final_answer" || phase == "") && (strings.TrimSpace(S(item, "text")) != "" ||
+			strings.TrimSpace(providerText(item["content"])) != "" || len(providerRows(item["questions"])) != 0)
+	}
+	return false
+}
+
+func (s *Store) retireCodexInlineQuestionsFromHistory(sid, parent string, completedItems []M) {
+	boundary := len(completedItems) - 1
+	for boundary >= 0 && !codexInlineQuestionContinuation(completedItems[boundary]) {
+		boundary--
+	}
+	if boundary <= 0 {
+		return
+	}
+	// History order is authoritative even when several items share a turn timestamp.
+	older := make(map[string]bool, boundary)
+	for _, item := range completedItems[:boundary] {
+		if id := S(item, "id"); id != "" {
+			older[id] = true
+		}
+	}
+	for _, item := range completedItems[boundary:] {
+		delete(older, S(item, "id"))
+	}
+	s.updatePendingCodexInlineQuestions(sid, func(_ int, entry M) bool {
+		return older[codexInlineQuestionSource(entry, parent)]
+	}, cancelCodexInlineQuestion, false)
+}
+
+func (s *Store) retireCodexInlineQuestionsBeforeItem(sid, parent string, item M) {
+	id := S(item, "id")
+	if !codexInlineQuestionContinuation(item) {
+		return
+	}
+	at := N(item, "startedAtMs")
+	editStoredRecord(s, sid, false, func(record *Record) bool {
+		// For grouped agents, only per-thread history establishes the order of a question and reply.
+		if parent != "" && len(providerAnswerList(record.entry(parent)["codexAgentThreadIds"])) > 1 {
 			return false
 		}
-		resolved := false
-		for _, entry := range record.Entries {
-			if S(entry, "kind") == "question" && S(entry, "status") == "pending" && matches(entry) {
-				entry["status"] = "resolved"
-				update(entry)
-				s.dirty[sid] = true
-				s.emitLocked(M{"type": "entry", "sessionId": sid, "entry": entry})
-				resolved = true
-				if firstOnly {
-					break
-				}
+		boundary := record.entryIndex(id)
+		if boundary < 0 && parent == "" && (S(item, "type") == "userMessage" || S(item, "type") == "steeringUserMessage") {
+			if client := codexClientMessageID(item); client != "" {
+				boundary = record.entryIndex(client)
 			}
 		}
-		return resolved
+		return s.updatePendingCodexInlineQuestionsLocked(sid, record, func(position int, entry M) bool {
+			source := codexInlineQuestionSource(entry, parent)
+			if source == "" || source == id {
+				return false
+			}
+			if boundary < 0 {
+				return at > 0 && N(entry, "ts") < at
+			}
+			if sourcePosition := record.entryIndex(source); sourcePosition >= 0 {
+				position = sourcePosition
+			}
+			return position < boundary
+		}, cancelCodexInlineQuestion, false)
 	})
+}
+
+func cancelCodexInlineQuestion(entry M) {
+	entry["status"] = "cancelled"
+}
+
+func (s *Store) updatePendingCodexInlineQuestions(sid string, matches func(int, M) bool, update func(M), firstOnly bool) bool {
+	return editStoredRecord(s, sid, false, func(record *Record) bool {
+		return s.updatePendingCodexInlineQuestionsLocked(sid, record, matches, update, firstOnly)
+	})
+}
+
+func (s *Store) updatePendingCodexInlineQuestionsLocked(sid string, record *Record, matches func(int, M) bool, update func(M), firstOnly bool) bool {
+	if s.closed {
+		return false
+	}
+	updated := false
+	for position, entry := range record.Entries {
+		if S(entry, "kind") == "question" && S(entry, "status") == "pending" && matches(position, entry) {
+			update(entry)
+			s.dirty[sid] = true
+			s.emitLocked(M{"type": "entry", "sessionId": sid, "entry": entry})
+			updated = true
+			if firstOnly {
+				break
+			}
+		}
+	}
+	return updated
 }
 
 func (s *Store) codexPending(sid string) float64 {

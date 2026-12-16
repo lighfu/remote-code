@@ -217,9 +217,7 @@
     <string name="chat_context_sheet_039">"內建工具（需要時載入）"</string>
     <string name="chat_context_sheet_040">"內建工具"</string>
     <string name="chat_context_sheet_041">"系統提示詞"</string>
-    <string name="chat_conversation_nav_001">"前往自己的下一則發言"</string>
-    <string name="chat_conversation_nav_002">"發言"</string>
-    <string name="chat_conversation_nav_003">"前往自己的上一則發言"</string>
+    <string name="chat_conversation_minimap">"對話迷你地圖"</string>
     <string name="chat_conversation_nav_004">"（無發言）"</string>
     <string name="chat_copy">"複製"</string>
     <string name="chat_entry_extras_001">"尚未變更任何檔案"</string>
@@ -369,6 +367,8 @@
     <string name="chat_link_sheet_021">"網頁"</string>
     <string name="chat_loading">"載入中…"</string>
     <string name="chat_more">"其他"</string>
+    <string name="chat_fullscreen">"全螢幕顯示"</string>
+    <string name="chat_exit_fullscreen">"離開全螢幕"</string>
     <string name="chat_open">"開啟"</string>
     <string name="chat_open_file">"開啟檔案"</string>
     <string name="chat_plan_panel_001">"未開始"</string>
@@ -1313,6 +1313,9 @@
     <string name="screen_settings_027">"顯示思考過程"</string>
     <string name="screen_settings_028">"開啟後將在卡片中顯示檔案差異與指令輸出"</string>
     <string name="screen_settings_029">"顯示工具詳細資訊"</string>
+    <string name="settings_chat_scroll_style">聊天室右側顯示</string>
+    <string name="settings_chat_scroll_minimap">迷你地圖</string>
+    <string name="settings_chat_scroll_classic">傳統捲軸</string>
     <string name="screen_settings_030">"應用程式"</string>
     <string name="screen_settings_031">"\n伺服器 %1$s · %2$s"</string>
     <string name="screen_settings_032">"\n啟動 "</string>

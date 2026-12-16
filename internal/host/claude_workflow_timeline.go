@@ -262,9 +262,8 @@ func claudeAgentTimelineToolOutput(content json.RawMessage) string {
 }
 
 func (s *Store) claudeStoredAgentTimelinePage(sid, entryID, prompt string, before claudeAgentTimelinePosition) ([]M, claudeAgentTimelinePosition) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	rec := s.records[sid]
+	rec, unlock := s.lockTimelineRead(sid)
+	defer unlock()
 	if rec == nil {
 		return nil, claudeAgentTimelinePosition{}
 	}

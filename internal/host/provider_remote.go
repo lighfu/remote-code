@@ -62,11 +62,11 @@ func parseClaudePCAgents(raw []byte) (map[string]claudePCAgent, error) {
 			continue
 		}
 		state := cmp.Or(S(row, "status"), S(row, "state"))
-		state = strings.ToLower(state)
-		status := "running"
+		state = strings.ToLower(strings.TrimSpace(state))
+		status := "idle"
 		switch {
-		case state == "idle" || state == "done" || state == "completed":
-			status = "idle"
+		case state == "busy" || state == "working" || state == "running":
+			status = "running"
 		case state == "blocked" || strings.Contains(state, "wait") || strings.Contains(state, "input"):
 			status = "waiting"
 		}

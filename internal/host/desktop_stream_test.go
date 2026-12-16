@@ -26,6 +26,71 @@ type slowDesktopWriter struct {
 	bytesPerSecond int
 }
 
+func TestAdaptiveDesktopStreamResizesWithoutReconnecting(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		mux := http.NewServeMux()
+		var captures []desktopFrameOptions
+		registerDesktop(mux, desktopBackend{supported: true, frame: func(_ string, options desktopFrameOptions) (desktopFrame, error) {
+			captures = append(captures, options)
+			if len(captures) > 3 {
+				return desktopFrame{}, errDesktopDisplayChanged
+			}
+			time.Sleep(550 * time.Millisecond)
+			return desktopFrame{layout: "same-monitors", etag: "frame-" + strconv.Itoa(len(captures)), data: []byte("image")}, nil
+		}})
+		w := &slowDesktopWriter{ResponseRecorder: httptest.NewRecorder(), bytesPerSecond: 1 << 20}
+		mux.ServeHTTP(w, httptest.NewRequest("GET", "/api/desktop/stream?fps=25&detail=native&regions=1&bitrateKbps=8000&adaptive=1", nil))
+		if len(captures) != 4 || captures[0].maxEdge != 0 || captures[2].maxEdge != 0 || captures[3].maxEdge != 3200 {
+			t.Fatalf("unexpected adaptive capture sequence: %+v", captures)
+		}
+		if captures[2].previousETag == "" || captures[3].previousETag != "" || captures[3].regions == captures[2].regions {
+			t.Fatal("a resize reused the previous patch base")
+		}
+	})
+}
+
+func TestAdaptiveDesktopResolutionNeedsSustainedHeadroom(t *testing.T) {
+	rate := &desktopStreamRate{bytesPerSecond: 1_000_000, targetPeriod: 40 * time.Millisecond}
+	resolution := newDesktopAdaptiveResolution(desktopFrameOptions{native: true, rate: rate})
+	start := time.Unix(1, 0)
+	for i := range 3 {
+		resolution.observe(start.Add(time.Duration(i)*time.Second), time.Millisecond, time.Millisecond, 200_000, rate)
+	}
+	if resolution.edge() != 3200 {
+		t.Fatal("did not reduce resolution under a sustained payload bottleneck")
+	}
+	for i := range 12 {
+		resolution.observe(start.Add(time.Duration(i+3)*time.Second), time.Millisecond, time.Millisecond, 0, rate)
+	}
+	if resolution.edge() != 3200 {
+		t.Fatal("an idle desktop increased resolution")
+	}
+	for i := range 9 {
+		resolution.observe(start.Add(time.Duration(i+15)*time.Second), time.Millisecond, time.Millisecond, 4_000, rate)
+	}
+	if resolution.edge() != 0 {
+		t.Fatal("did not recover resolution after sustained headroom")
+	}
+}
+
+func TestAdaptiveDesktopJPEGKeepsLargeFramesWithinAQualityBudget(t *testing.T) {
+	rate := &desktopStreamRate{bytesPerSecond: 1_000_000, targetPeriod: 40 * time.Millisecond, adaptive: true}
+	const maximum = 86
+	if first := rate.jpegQuality(5760*2160, maximum); first >= maximum {
+		t.Fatalf("native keyframe was encoded at maximum quality: %d", first)
+	}
+	if small := rate.jpegQuality(256*256, maximum); small != maximum {
+		t.Fatalf("small update unnecessarily lost quality: %d", small)
+	}
+	rate.jpegDensity = .035
+	rate.capturePeriod = 80 * time.Millisecond
+	want := rate.jpegQuality(2240*840, maximum)
+	rate.capturePeriod = 350 * time.Millisecond
+	if slow := rate.jpegQuality(2240*840, maximum); slow != want {
+		t.Fatalf("slow capture increased the payload budget: %d -> %d", want, slow)
+	}
+}
+
 func TestDesktopPausedStatusPreservesLegacyRetries(t *testing.T) {
 	for _, opts := range []struct {
 		query, header string

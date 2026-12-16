@@ -1,7 +1,6 @@
 package dev.remotecode.ui.desktop
 
 import android.os.SystemClock
-import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
@@ -17,15 +16,10 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.core.view.ViewCompat
-import androidx.core.view.WindowCompat
-import androidx.core.view.WindowInsetsCompat
-import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import dev.remotecode.R
@@ -35,6 +29,7 @@ import dev.remotecode.i18n.appString
 import dev.remotecode.ui.settings.ChoiceChips
 import dev.remotecode.ui.common.runUiRequest
 import dev.remotecode.ui.common.BackTopBar
+import dev.remotecode.ui.common.ImmersiveSystemBars
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.FlowPreview
@@ -154,12 +149,13 @@ internal fun DesktopScreen(onBack: () -> Unit) {
     val telemetry = remember(frameRate) { DesktopStreamTelemetry(SystemClock.elapsedRealtime()) }
     val history = remember(frameRate) { mutableStateListOf<DesktopOverlaySample>() }
     val supportsBitrate = capabilities?.streamBitrate == true && capabilities?.frameStream == true
-    val autoBitrate = remember(frameRate, prefs.bitrateMbps, target?.url, prefs.fps) {
-        if (target != null && isPublicUrl(target.url)) DesktopAutoBitrate(32_000, 64_000)
-        else DesktopAutoBitrate(64_000, 120_000)
+    val adaptiveVideo = prefs.bitrateMbps == 0
+    val adaptiveResolution = capabilities?.adaptiveResolution == true && supportsBitrate && adaptiveVideo && codec == "jpeg"
+    val autoBitrate = remember(frameRate, prefs.bitrateMbps, target?.url, prefs.fps, adaptiveResolution) {
+        if (target != null && isPublicUrl(target.url)) DesktopAutoBitrate(if (adaptiveResolution) 8_000 else 32_000, 64_000)
+        else DesktopAutoBitrate(if (adaptiveResolution) 16_000 else 64_000, 120_000)
     }
     var autoKbps by remember(autoBitrate) { mutableIntStateOf(autoBitrate.initialKbps) }
-    val adaptiveVideo = prefs.bitrateMbps == 0
     var reducedVideo by remember(frameRate, adaptiveVideo, prefs.fps) { mutableStateOf(false) }
     val autoEnabled = supportsBitrate && adaptiveVideo
     val bitrateKbps = when {
@@ -271,7 +267,7 @@ internal fun DesktopScreen(onBack: () -> Unit) {
     val ready = capabilities != null || displayError != null
     val video = DesktopCapture(display, resolution, capture, codec, separateCursor, prefs.decodeColor, compression)
     LaunchedEffect(target, active, video, refresh, streaming, conditional, regions, ready,
-        prefs.fps, bitrateKbps, adaptiveVideo, autoBitrate, prefs.decodeLatest) {
+        prefs.fps, bitrateKbps, adaptiveVideo, autoBitrate, prefs.decodeLatest, adaptiveResolution) {
         if (target == null || !active || !ready) return@LaunchedEffect
         val reducedCapture = video.copy(resolution = DesktopResolution.Standard)
         fun captureOptions(reduced: Boolean) = if (reduced) reducedCapture else video
@@ -334,6 +330,7 @@ internal fun DesktopScreen(onBack: () -> Unit) {
                     try {
                         autoBitrate.newStream()
                         val frames = desktop.stream(target, captureOptions(reducedVideo), captureFps(), regions, bitrateKbps, prefs.decodeLatest,
+                            adaptiveResolution = adaptiveResolution,
                             onPayloadBytes = { telemetry.addBytes(it.toLong()) })
                         // A trickling packet can avoid the read-idle timeout without ever producing a usable image.
                         (if (autoEnabled) frames.timeout(20.seconds) else frames).collect { image ->
@@ -387,7 +384,7 @@ internal fun DesktopScreen(onBack: () -> Unit) {
                     continue
                 }) {
                     val wasReduced = reducedVideo
-                    suspend fun pull() = desktop.frame(target, captureOptions(wasReduced), started, previousPoll.takeIf { conditional })
+                    suspend fun pull() = desktop.frame(target, captureOptions(wasReduced || adaptiveResolution), started, previousPoll.takeIf { conditional })
                     val budget = retry.pollBudgetMs(started)
                     val image = if (budget == null) pull() else withTimeoutOrNull(budget) { pull() }
                     if (image == null) {
@@ -520,6 +517,7 @@ internal fun DesktopScreen(onBack: () -> Unit) {
 
     fun send(input: DesktopInput, glide: Boolean = false, glideOrigin: DesktopPoint? = null, accepted: () -> Unit = {}): Boolean {
         if (!control || pausedAt != null || !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return false
+        if (!glide) surface?.stopCursorGlide() ?: commands.cancelPendingGlide()
         if (input.type == "cursorDragEnd") {
             val layout = inputLayout ?: return false
             return commands.offer(DesktopCommand(input, layout, SystemClock.elapsedRealtime(), accepted = accepted))
@@ -532,7 +530,7 @@ internal fun DesktopScreen(onBack: () -> Unit) {
         }
         val queued = commands.offer(DesktopCommand(input, shown.layout, shown.headers.validatedAtMs, shown.headers.frameAt,
             glide, glideOrigin, accepted))
-        if (!queued) inputNotice = DesktopInputNotice(appString(R.string.desktop_input_failed))
+        if (!queued && !glide) inputNotice = DesktopInputNotice(appString(R.string.desktop_input_failed))
         return queued
     }
 
@@ -545,7 +543,7 @@ internal fun DesktopScreen(onBack: () -> Unit) {
         send(input)
     }
 
-    DesktopSystemBars(full && active)
+    ImmersiveSystemBars(full && active)
     val audioEnabled = prefs.audio && supportsAudio && active
     val audioError = rememberDesktopNotice(desktopAudioPlayback(desktop, target, audioEnabled), audioEnabled, target)
     DesktopClipboardSync(api = desktop, target = target, enabled = prefs.clipboard && supportsClipboard,
@@ -583,11 +581,13 @@ internal fun DesktopScreen(onBack: () -> Unit) {
                         }
                         AndroidView(factory = { context -> DesktopSurface(context).also { surface = it } }, modifier = Modifier.fillMaxSize(), update = {
                             it.contentDescription = description
-                            it.configure(prefs.pixelated, touchpad, liveDrag, prefs.pointerSpeed)
+                            val speed = if (prefs.doublePointerSpeed) prefs.pointerSpeed * 2f else prefs.pointerSpeed
+                            it.configure(prefs.pixelated, touchpad, liveDrag, speed, prefs.pointerGlide)
                             it.onZoomChanged = { factor -> zoom = factor }
                             it.onFrameDrawn = { drawnRate.record(SystemClock.elapsedRealtime()) }
                             it.send = { input, glide, origin -> latestSend(input, glide, origin) }
                             it.discardPendingGlide = commands::cancelPendingGlide
+                            it.canGlide = { commands.canGlide }
                             it.showFrame(shown, display, displays)
                         }, onReset = null, onRelease = {
                             it.stopCursorGlide()
@@ -694,6 +694,12 @@ internal fun DesktopScreen(onBack: () -> Unit) {
             if (touchpad) {
                 Choices(R.string.desktop_pointer_speed, DesktopPreferences.pointerSpeeds, renderedPreferences.pointerSpeed,
                     { "${NumberFormat.getNumberInstance().format(it)}×" }) { updatePreferences(renderedPreferences.copy(pointerSpeed = it)) }
+                OptionSwitch(R.string.desktop_double_pointer_speed, Icons.Rounded.Mouse, renderedPreferences.doublePointerSpeed) {
+                    updatePreferences(renderedPreferences.copy(doublePointerSpeed = it))
+                }
+                OptionSwitch(R.string.desktop_pointer_glide, Icons.Rounded.Mouse, renderedPreferences.pointerGlide) {
+                    updatePreferences(renderedPreferences.copy(pointerGlide = it))
+                }
             }
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OptionAction(R.string.desktop_keyboard, Icons.Rounded.Keyboard, canControl) { showKeyboard(); options = false }
@@ -837,29 +843,4 @@ private fun DesktopNotice(message: String, isError: Boolean = true) {
         maxLines = 2,
         overflow = TextOverflow.Ellipsis,
     )
-}
-
-
-@Composable
-private fun DesktopSystemBars(hidden: Boolean) {
-    val window = LocalActivity.current?.window ?: return
-    val view = LocalView.current
-    DisposableEffect(window, view, hidden) {
-        val bars = WindowInsetsCompat.Type.systemBars()
-        val controller = WindowCompat.getInsetsController(window, view)
-        val oldBehavior = controller.systemBarsBehavior
-        val visible = ViewCompat.getRootWindowInsets(view)
-        if (hidden) {
-            controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-            controller.hide(bars)
-        }
-        onDispose {
-            if (hidden) {
-                controller.systemBarsBehavior = oldBehavior
-                for (type in listOf(WindowInsetsCompat.Type.statusBars(), WindowInsetsCompat.Type.navigationBars())) {
-                    if (visible?.isVisible(type) != false) controller.show(type)
-                }
-            }
-        }
-    }
 }

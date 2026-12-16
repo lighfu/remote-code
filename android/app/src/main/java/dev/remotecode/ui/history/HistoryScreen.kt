@@ -6,6 +6,7 @@ import dev.remotecode.ui.common.ConfirmationDialog
 import dev.remotecode.ui.common.UiSubmission
 import dev.remotecode.ui.common.runUiRequest
 import dev.remotecode.ui.common.UiRead
+import dev.remotecode.ui.common.pollWhileStarted
 import dev.remotecode.R
 import dev.remotecode.ui.common.ConnectedToggleGroup
 
@@ -63,6 +64,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import dev.remotecode.RemoteCodeApp
 import dev.remotecode.data.HistoryItem
 import dev.remotecode.data.Providers
@@ -92,7 +94,7 @@ internal fun Set<String>.withProjectExpansion(projects: Set<String>, expanded: B
 internal suspend fun loadHistorySources(
     providers: List<String>,
     fetch: suspend (String) -> List<HistoryItem>,
-    onItems: (List<HistoryItem>) -> Unit,
+    onItems: (String, List<HistoryItem>) -> Unit,
     onError: (String, Exception) -> Unit,
 ) = coroutineScope {
     for (source in providers) launch {
@@ -100,7 +102,7 @@ internal suspend fun loadHistorySources(
             onError(source, error)
             return@launch
         }) { fetch(source) }
-        onItems(rows.distinctBy { it.externalId }.map { it.copy(provider = source) })
+        onItems(source, rows.distinctBy { it.externalId }.map { it.copy(provider = source) })
     }
 }
 
@@ -129,13 +131,14 @@ fun HistoryContent(
     val expectedServer = repo.serverAt(identity)?.takeIf { it.token == server?.token }
     val openServerPicker = LocalOpenServerPicker.current
     val scope = rememberCoroutineScope()
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
     val context = androidx.compose.ui.platform.LocalContext.current
     val prefs = remember { context.getSharedPreferences("history_view", android.content.Context.MODE_PRIVATE) }
     val haptics = dev.remotecode.ui.common.rememberHaptics()
     var provider by rememberSaveable { mutableStateOf(prefs.getString("provider", null)?.takeIf { it in historyFilters } ?: Providers.CLAUDE) }
     var items by remember(provider, reloadKey, identity) { mutableStateOf<List<HistoryItem>>(emptyList()) }
     val historyRead = remember(provider, reloadKey, identity) { UiRead(initiallyLoading = true) { throw it } }
-    var terminalError by remember(identity) { mutableStateOf<String?>(null) }
+    var actionError by remember(provider, reloadKey, identity) { mutableStateOf<String?>(null) }
     val openTerminal = remember(identity) { UiSubmission(scope) }
     var query by rememberSaveable { mutableStateOf("") }
     var confirm by remember { mutableStateOf<HistoryItem?>(null) }
@@ -157,8 +160,8 @@ fun HistoryContent(
         val target = expectedServer?.takeIf { !busy() && isActiveHost() } ?: return
         haptics.tick()
         openTerminal.launch(
-            onStart = { terminalError = null },
-            onError = { terminalError = it.localizedMessage ?: it.javaClass.simpleName },
+            onStart = { actionError = null },
+            onError = { actionError = it.localizedMessage ?: it.javaClass.simpleName },
         ) {
             val terminal = repo.api.openClaudeSessionList(target)
             if (isActiveHost() && repo.serverAt(target.connectionIdentity()) != null) {
@@ -177,8 +180,9 @@ fun HistoryContent(
             else -> {
                 val target = expectedServer ?: return
                 importSession.launch(
+                    onStart = { actionError = null },
                     onError = { error ->
-                        if (existing == null) historyRead.error = error.message
+                        if (existing == null) actionError = error.message
                         existing
                     },
                     onResult = { id -> if (id != null && isActiveHost()) onOpen(id) },
@@ -187,18 +191,24 @@ fun HistoryContent(
         }
     }
 
-    LaunchedEffect(provider, reloadKey, identity) {
+    LaunchedEffect(provider, reloadKey, expectedServer, lifecycle) {
         val target = expectedServer ?: return@LaunchedEffect
-        historyRead.load(clearError = false) {
+        suspend fun refresh() {
+            val errors = mutableListOf<String>()
             loadHistorySources(
                 if (provider == AllHistory) Providers.all else listOf(provider),
                 fetch = { source -> repo.api.history(source, expectedServer = target) },
-                onItems = { items = items + it },
+                onItems = { source, rows -> items = items.filterNot { it.provider == source } + rows },
                 onError = { source, e ->
                     val message = e.localizedMessage ?: e.javaClass.simpleName
-                    historyRead.error = listOfNotNull(historyRead.error, "${Providers.label(source)}: $message").joinToString("\n")
+                    errors += "${Providers.label(source)}: $message"
                 },
             )
+            historyRead.error = errors.joinToString("\n").ifEmpty { null }
+        }
+        lifecycle.pollWhileStarted(15_000) {
+            if (historyRead.loading) historyRead.load(clearError = false) { refresh() }
+            else refresh()
         }
     }
 
@@ -307,7 +317,7 @@ fun HistoryContent(
                 verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap),
             ) {
                 header?.invoke(this)
-                listOfNotNull(terminalError, historyRead.error).forEach { message ->
+                listOfNotNull(actionError, historyRead.error).forEach { message ->
                     item { Text(message, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(16.dp)) }
                 }
                 sections.forEach { (project, list) ->

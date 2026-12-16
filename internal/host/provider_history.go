@@ -2,8 +2,12 @@ package host
 
 import (
 	"bufio"
+	"bytes"
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,6 +22,8 @@ import (
 	"strings"
 	"time"
 )
+
+const transcriptEventBatchThreshold = 64
 
 func providerHome(name string) string {
 	home, _ := os.UserHomeDir()
@@ -167,19 +173,22 @@ func (p *nativeProvider) updateClaudeHistoryActivity(ctx context.Context, rows [
 		return
 	}
 	p.claudePC.mu.RLock()
-	agents := p.claudePC.agents
+	agents, lastErr := p.claudePC.agents, p.claudePC.err
 	p.claudePC.mu.RUnlock()
 	if agents == nil {
-		agents, _ = p.loadClaudePCAgents(ctx, false)
+		agents, lastErr = p.loadClaudePCAgents(ctx, false)
 	} else {
 		p.claudePC.refresh(context.WithoutCancel(ctx))
 	}
 	p.store.annotateHistory(p.name, rows, true)
+	if lastErr != nil {
+		return
+	}
 	for _, row := range rows {
 		external := S(row, "externalId")
 		if agent, ok := agents[external]; ok {
 			row["live"] = true
-			row["running"] = B(row, "running") || agent.status != "idle"
+			row["running"] = B(row, "running") || agent.status == "running"
 		}
 	}
 }
@@ -287,16 +296,18 @@ func (p *nativeProvider) importHistory(ctx context.Context, rec *Record) (bool, 
 	}
 	sid := S(rec.Info, "id")
 	if p.name == "codex" {
-		thread, turns, err := p.readCodexHistory(ctx, external)
+		thread, err := p.replayCodexHistory(ctx, sid, external, "")
 		if err != nil {
 			return false, err
 		}
 		patch := M{}
 		applyCodexHistoryMetadata(patch, rec.Info, thread, "name")
 		p.store.Update(sid, patch, false)
-		p.replayCodexManagedTurns(sid, external, "", turns)
-		_, err = p.ensure(ctx, rec)
-		return err == nil, err
+		if _, err := p.ensure(ctx, rec); err != nil {
+			consoleLogf("[codex] History imported. Conversation attachment deferred: %v", err)
+			return false, nil
+		}
+		return true, nil
 	}
 	path := p.transcriptPath(external)
 	if path == "" {
@@ -324,13 +335,16 @@ func (p *nativeProvider) importHistory(ctx context.Context, rec *Record) (bool, 
 	return true, nil
 }
 
-const codexHistoryTurnLimit = 60
+const (
+	codexHistoryTurnLimit     = 60
+	codexHistoryItemsPageSize = 80
+)
 
 func recentCodexTurns(turns []M) []M {
 	return turns[max(0, len(turns)-codexHistoryTurnLimit):]
 }
 
-func (p *nativeProvider) readCodexHistory(ctx context.Context, id string) (M, []M, error) {
+func (p *nativeProvider) codexHistoryThread(ctx context.Context, id string) (*providerWire, M, error) {
 	w, err := p.ensureRPC(ctx)
 	if err != nil {
 		return nil, nil, err
@@ -341,6 +355,133 @@ func (p *nativeProvider) readCodexHistory(ctx context.Context, id string) (M, []
 	}
 	if len(thread) == 0 {
 		return nil, nil, &HTTPError{http.StatusNotFound, "Codex conversation history not found"}
+	}
+	return w, thread, nil
+}
+
+func (p *nativeProvider) replayCodexHistory(ctx context.Context, sid, id, parent string) (M, error) {
+	w, thread, err := p.codexHistoryThread(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if turns := providerRows(thread["turns"]); len(turns) > 0 && S(thread, "historyMode") != "paginated" {
+		p.replayCodexManagedTurns(sid, id, parent, recentCodexTurns(turns))
+		return thread, nil
+	}
+	turns, paged, err := w.readCodexTurnPage(ctx, id, "notLoaded", codexHistoryTurnLimit, true)
+	if err != nil {
+		return nil, err
+	}
+	if !paged {
+		p.replayCodexManagedTurns(sid, id, parent, recentCodexTurns(turns))
+		return thread, nil
+	}
+
+	defer p.store.batchHistoryEvents(sid)()
+	var order codexHistoryOrder
+	defer order.reconcile(p.store, sid)
+	var completedIDs []string
+	var continuation int
+	apply := func(item M, completed bool) {
+		p.codexManagedItem(sid, id, parent, item, completed)
+		if parent == "" {
+			order.add(item)
+		}
+		if itemID := S(item, "id"); completed && itemID != "" {
+			if codexInlineQuestionContinuation(item) {
+				continuation = len(completedIDs)
+			}
+			completedIDs = append(completedIDs, itemID)
+		}
+	}
+	for _, turn := range slices.Backward(turns) {
+		itemView := S(turn, "itemsView")
+		if turn["items"] != nil && itemView != "notLoaded" && itemView != "summary" {
+			replayCodexTurns([]M{turn}, false, false, apply)
+			continue
+		}
+		completed := codexTurnCompletion(turn, false)
+		params := M{"threadId": id, "turnId": S(turn, "id"), "limit": codexHistoryItemsPageSize, "sortDirection": "asc"}
+		err = w.readCodexPages(ctx, "thread/items/list", "history", params, func(rows []any) bool {
+			for _, row := range rows {
+				if item := providerMap(providerMap(row)["item"]); len(item) > 0 {
+					apply(item, completed(item))
+				}
+			}
+			return false
+		})
+		if providerUnsupported(err) {
+			// Older Codex servers support turn pages with inline items only.
+			legacyThread, legacyTurns, legacyErr := p.readCodexHistory(ctx, id)
+			if legacyErr != nil {
+				return nil, legacyErr
+			}
+			order = codexHistoryOrder{}
+			p.replayCodexManagedTurns(sid, id, parent, legacyTurns)
+			return legacyThread, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	if continuation > 0 {
+		older := make(map[string]bool, continuation)
+		for _, itemID := range completedIDs[:continuation] {
+			older[itemID] = true
+		}
+		for _, itemID := range completedIDs[continuation:] {
+			delete(older, itemID)
+		}
+		p.store.updatePendingCodexInlineQuestions(sid, func(_ int, entry M) bool {
+			return older[codexInlineQuestionSource(entry, parent)]
+		}, cancelCodexInlineQuestion, false)
+	}
+	return thread, nil
+}
+
+// The local preview may have supplied the newest replies before the oldest
+// page arrived. Keep the replay order without retaining the item bodies.
+type codexHistoryOrder struct {
+	ids    []string
+	latest float64
+}
+
+func (order *codexHistoryOrder) add(item M) {
+	id := S(item, "id")
+	switch S(item, "type") {
+	case "userMessage", "steeringUserMessage":
+		if client := codexClientMessageID(item); client != "" {
+			order.ids = append(order.ids, client)
+		}
+	case "subAgentActivity":
+		if ids := codexAgentItemThreads(item); len(ids) != 0 {
+			id = "agent:" + ids[0]
+		}
+	}
+	if id != "" {
+		order.latest = max(order.latest, N(item, "startedAtMs"))
+		order.ids = append(order.ids, id)
+		if item["questions"] != nil {
+			order.ids = append(order.ids, "ask-"+id)
+		}
+	}
+}
+
+func (order *codexHistoryOrder) reconcile(store *Store, sid string) {
+	if len(order.ids) == 0 {
+		return
+	}
+	tracked := make(map[string]M, len(order.ids))
+	for _, id := range order.ids {
+		tracked[id] = nil
+	}
+	store.reconcileCodexEntries(sid, order.ids, tracked, nil, order.latest)
+}
+
+func (p *nativeProvider) readCodexHistory(ctx context.Context, id string) (M, []M, error) {
+	w, thread, err := p.codexHistoryThread(ctx, id)
+	if err != nil {
+		return nil, nil, err
 	}
 	turns := providerRows(thread["turns"])
 	if len(turns) > 0 && S(thread, "historyMode") != "paginated" {
@@ -385,11 +526,103 @@ func providerUnsupported(err error) bool {
 }
 
 type transcriptReadState struct {
-	size int64
-	seen map[string]bool
+	file   os.FileInfo
+	seen   transcriptSeen
+	claude claudeTranscriptCursor
+	bridge claudeBridgeWatch
+	resume *claudeWatchHint
 }
 
-const transcriptWindow = 32 << 20
+type transcriptDigest = [sha256.Size]byte
+type transcriptHashes map[transcriptDigest]bool
+
+// Pack large windows without retaining the map's spare slots. Buffer appends
+// so a new line doesn't require copying and sorting the whole window.
+type transcriptSeen struct {
+	base    []transcriptDigest
+	pending transcriptHashes
+}
+
+func compareTranscriptDigest(a, b transcriptDigest) int {
+	return bytes.Compare(a[:], b[:])
+}
+
+func (seen *transcriptSeen) size() int {
+	if seen == nil {
+		return 0
+	}
+	return len(seen.base) + len(seen.pending)
+}
+
+func (seen *transcriptSeen) has(hash transcriptDigest) bool {
+	if seen.pending[hash] {
+		return true
+	}
+	_, ok := slices.BinarySearchFunc(seen.base, hash, compareTranscriptDigest)
+	return ok
+}
+
+func (seen *transcriptSeen) merge(recent transcriptHashes) {
+	if n := seen.size(); n == 0 || n > transcriptSeenLimit || len(recent) > transcriptSeenLimit {
+		*seen = transcriptSeen{pending: recent}
+	} else {
+		for hash := range recent {
+			if seen.has(hash) {
+				continue
+			}
+			if seen.pending == nil {
+				seen.pending = transcriptHashes{}
+			}
+			seen.pending[hash] = true
+			if seen.size() > transcriptSeenLimit {
+				*seen = transcriptSeen{pending: recent}
+				break
+			}
+		}
+	}
+	if len(seen.pending) >= max(512, len(seen.base)/4) {
+		base := make([]transcriptDigest, len(seen.base), seen.size())
+		copy(base, seen.base)
+		for hash := range seen.pending {
+			base = append(base, hash)
+		}
+		slices.SortFunc(base, compareTranscriptDigest)
+		*seen = transcriptSeen{base: base}
+	}
+}
+
+// Message markers remain hex strings because the transcript projection can
+// clone rows through JSON.
+func (seen *transcriptSeen) contains(row M) bool {
+	var hash transcriptDigest
+	text := S(row, "_transcript_hash")
+	if seen.size() == 0 || len(text) != hex.EncodedLen(len(hash)) {
+		return false
+	}
+	_, err := hex.Decode(hash[:], []byte(text))
+	return err == nil && seen.has(hash)
+}
+
+const (
+	transcriptWindow    = 32 << 20
+	transcriptSeenLimit = 15000
+)
+
+type claudeTranscriptCursor struct {
+	tail                 []byte
+	head                 string
+	rowIDs, assistantIDs transcriptIDs
+}
+
+// A match here only forces a window replay. The replay still follows exact
+// IDs, so a fingerprint collision cannot suppress a message.
+type transcriptIDs map[uint64]bool
+
+func transcriptIDKey(id string) uint64 {
+	// Persisted cursors must use the same fingerprint across restarts.
+	sum := sha256.Sum256([]byte(id))
+	return binary.LittleEndian.Uint64(sum[:])
+}
 
 func transcriptRows(reader io.Reader, skipFirst bool, accept func([]byte) bool) (iter.Seq2[[]byte, M], func() error) {
 	scanner := bufio.NewScanner(reader)
@@ -442,57 +675,112 @@ func (p *nativeProvider) readTranscript(rec *Record, path string) error {
 		p.transcripts = map[string]*transcriptReadState{}
 	}
 	state := p.transcripts[key]
-	if state == nil || info.Size() < state.size {
-		state = &transcriptReadState{seen: map[string]bool{}}
+	startup := state == nil && p.name == "claude" && B(rec.Info, "watching") && p.data != "" && !historyImportPending(rec)
+	if state == nil || state.file != nil && (!os.SameFile(state.file, info) || info.Size() < state.file.Size()) {
+		state = &transcriptReadState{}
 		p.transcripts[key] = state
 	}
-	state.size = info.Size()
-	seen := state.seen
-	partial := info.Size() > transcriptWindow
-	if partial {
-		_, err = file.Seek(info.Size()-transcriptWindow, io.SeekStart)
+	if previous := state.file; previous != nil && info.Size() == previous.Size() && info.ModTime().Equal(previous.ModTime()) {
+		return nil
+	}
+	var resume *claudeWatchHint
+	if startup {
+		resume = p.restoreClaudeWatch(rec, path, info)
+		if resume != nil && resume.Log.Size == info.Size() {
+			state.file, state.resume, state.bridge = info, resume, resume.watch(info)
+			return nil
+		}
+	} else if state.resume != nil && matchStartupPrefix(path, info, state.resume.Log) {
+		resume = state.resume
+	}
+	// Never advance the transcript cursor past a change we cannot merge.
+	// Unchanged watches return above without restoring any saved rows.
+	if p.name == "claude" {
+		p.store.mu.Lock()
+		err = p.store.loadTimelineLocked(S(rec.Info, "id"))
+		p.store.mu.Unlock()
 		if err != nil {
 			return err
 		}
 	}
-	messages := []M{}
-	recent := map[string]bool{}
-	rows, scanErr := transcriptRows(file, partial, nil)
-	for line, m := range rows {
-		hash := fileDigest(line)
-		m["_transcript_hash"] = hash
-		recent[hash] = true
-		messages = append(messages, m)
-		if len(messages) > 6000 {
-			messages = messages[1000:]
-		}
-	}
-	if err := scanErr(); err != nil {
-		return err
-	}
-	defer func() {
-		stdmaps.Copy(seen, recent)
-		if len(seen) > 15000 {
-			state.seen = recent
-		}
-	}()
-	sid := S(rec.Info, "id")
+	seen := &state.seen
+	start := max(0, info.Size()-transcriptWindow)
+	var tail []byte
+	var messages []M
+	var recent transcriptHashes
+	var chain map[string]bool
+	var cursor claudeTranscriptCursor
 	if p.name == "claude" {
-		byID := map[string]M{}
-		last := ""
-		for _, m := range messages {
-			if id := S(m, "uuid"); id != "" {
-				byID[id] = m
-				kind := S(m, "type")
-				if !B(m, "isSidechain") && (kind == "user" || kind == "assistant" || kind == "system" && !isClaudeTaskEvent(S(m, "subtype"))) {
-					last = id
+		tail, err = readTranscriptTail(file, info.Size())
+		if err != nil {
+			return err
+		}
+		if resume != nil && resume.Offset == resume.Log.Size && resume.Offset >= start {
+			if index, ok := p.loadWatchIndex(S(rec.Info, "id"), resume.Log); ok {
+				bridge := resume.watch(info)
+				messages, recent, ok = scanClaudeWatch(file, &bridge, nil)
+				if ok && index.seen.size()+len(recent) <= transcriptSeenLimit {
+					cursor, chain = claudeTranscriptBranch(messages, index.claude)
+					if chain != nil {
+						*seen, state.bridge = index.seen, bridge
+					}
 				}
 			}
 		}
-		p.readClaudeTranscript(rec, messages, claudeTranscriptChain(last, byID, nil), seen)
+		previous := state.claude
+		if chain == nil && state.file != nil && previous.head != "" && state.file.Size() >= start && info.Size() > state.file.Size() &&
+			len(previous.tail) > 0 && previous.tail[len(previous.tail)-1] == '\n' {
+			boundary, err := readTranscriptTail(file, state.file.Size())
+			if err != nil {
+				return err
+			}
+			if bytes.Equal(boundary, previous.tail) {
+				messages, recent, err = readTranscriptWindow(file, state.file.Size(), info.Size(), false)
+				if err != nil {
+					return err
+				}
+				if seen.size()+len(recent) <= transcriptSeenLimit {
+					cursor, chain = claudeTranscriptBranch(messages, previous)
+				}
+			}
+		}
+	}
+	if chain == nil {
+		if startup {
+			messages, recent, state.bridge, err = readClaudeStartupWindow(file, path, info)
+		} else {
+			messages, recent, err = readTranscriptWindow(file, start, info.Size(), start > 0)
+		}
+		if err != nil {
+			return err
+		}
+		if p.name == "claude" {
+			cursor, chain = claudeTranscriptBranch(messages, claudeTranscriptCursor{})
+		}
+	}
+	defer func() {
+		state.file = info
+		state.resume = nil
+		cursor.tail = tail
+		state.claude = cursor
+		seen.merge(recent)
+	}()
+	sid := S(rec.Info, "id")
+	unseen := 0
+	for hash := range recent {
+		if !seen.has(hash) {
+			unseen++
+			if unseen >= transcriptEventBatchThreshold {
+				defer p.store.batchHistoryEvents(sid)()
+				break
+			}
+		}
+	}
+	if p.name == "claude" {
+		p.readClaudeTranscript(rec, messages, chain, seen)
 		for _, row := range messages {
 			kind := S(row, "type")
-			if (kind == "queue-operation" || kind == "attachment") && !seen[S(row, "_transcript_hash")] {
+			if (kind == "queue-operation" || kind == "attachment") && !seen.contains(row) {
 				p.consumeClaudeTranscriptTaskNotification(sid, row)
 			}
 		}
@@ -504,11 +792,74 @@ func (p *nativeProvider) readTranscript(rec *Record, path string) error {
 	return nil
 }
 
-func (p *nativeProvider) readClaudeTranscript(rec *Record, messages []M, chain, seen map[string]bool) {
+func readTranscriptTail(file *os.File, size int64) ([]byte, error) {
+	if size == 0 {
+		return nil, nil
+	}
+	tail := make([]byte, min(size, 256))
+	_, err := file.ReadAt(tail, size-int64(len(tail)))
+	return tail, err
+}
+
+func readTranscriptWindow(file *os.File, start, end int64, partial bool) ([]M, transcriptHashes, error) {
+	messages := []M{}
+	recent := transcriptHashes{}
+	rows, scanErr := transcriptRows(io.NewSectionReader(file, start, end-start), partial, nil)
+	for line, m := range rows {
+		messages = appendTranscriptMessage(messages, recent, line, m)
+	}
+	return messages, recent, scanErr()
+}
+
+// The fast path needs the previous branch intact and complete assistant groups.
+// Fall back to the transcript window when a rewind or split group needs old rows.
+func claudeTranscriptBranch(messages []M, previous claudeTranscriptCursor) (claudeTranscriptCursor, map[string]bool) {
+	byID := map[string]M{}
+	assistantIDs := transcriptIDs{}
+	head := previous.head
+	for _, row := range messages {
+		kind := S(row, "type")
+		if kind == "assistant" {
+			if id := S(providerMap(row["message"]), "id"); id != "" {
+				key := transcriptIDKey(id)
+				if previous.assistantIDs[key] {
+					return claudeTranscriptCursor{}, nil
+				}
+				assistantIDs[key] = true
+			}
+		}
+		if id := S(row, "uuid"); id != "" {
+			if previous.rowIDs != nil && previous.rowIDs[transcriptIDKey(id)] {
+				return claudeTranscriptCursor{}, nil
+			}
+			byID[id] = row
+			if !B(row, "isSidechain") && (kind == "user" || kind == "assistant" || kind == "system" && !isClaudeTaskEvent(S(row, "subtype"))) {
+				head = id
+			}
+		}
+	}
+	chain := claudeTranscriptChain(head, byID, nil)
+	if previous.head != "" && !chain[previous.head] {
+		return claudeTranscriptCursor{}, nil
+	}
+	if previous.rowIDs == nil {
+		previous.rowIDs = make(transcriptIDs, len(byID))
+		previous.assistantIDs = assistantIDs
+	} else {
+		stdmaps.Copy(previous.assistantIDs, assistantIDs)
+	}
+	for id := range byID {
+		previous.rowIDs[transcriptIDKey(id)] = true
+	}
+	previous.head = head
+	return previous, chain
+}
+
+func (p *nativeProvider) readClaudeTranscript(rec *Record, messages []M, chain map[string]bool, seen *transcriptSeen) {
 	sid := S(rec.Info, "id")
 	var savedAt float64
 	saved := map[string]M{}
-	if len(seen) == 0 {
+	if seen.size() == 0 {
 		if current := p.store.Get(sid); current != nil {
 			for _, entry := range current.Entries {
 				saved[S(entry, "id")] = entry
@@ -602,7 +953,7 @@ func (p *nativeProvider) readClaudeTranscript(rec *Record, messages []M, chain, 
 	p.store.repairTranscriptUserEntries(sid, repairs)
 	r := &nativeSession{external: S(rec.Info, "externalId")}
 	for i, m := range rows {
-		if seen[S(m, "_transcript_hash")] {
+		if seen.contains(m) {
 			continue
 		}
 		if i > lastSaved || S(m, "type") == "system" {
@@ -657,6 +1008,7 @@ func claudeTranscriptBlock(block M) (kind, text string) {
 
 func (p *nativeProvider) watchTranscript(rec *Record, path string) {
 	sid := S(rec.Info, "id")
+	external := S(rec.Info, "externalId")
 	p.mu.Lock()
 	if p.followers == nil {
 		p.followers = map[string]context.CancelFunc{}
@@ -669,7 +1021,7 @@ func (p *nativeProvider) watchTranscript(rec *Record, path string) {
 	p.followers[sid] = cancel
 	patch := M{"live": true, "watching": true}
 	if p.name == "claude" {
-		if active, status, known := p.claudeWatchStatus(S(rec.Info, "externalId")); known {
+		if active, status, known := p.claudeWatchStatus(external); known {
 			patch["live"], patch["status"] = active, status
 		}
 	}
@@ -685,10 +1037,16 @@ func (p *nativeProvider) watchTranscript(rec *Record, path string) {
 			}
 		}()
 		var bridge claudeBridgeWatch
-		external := S(rec.Info, "externalId")
 		var grew time.Time
-		var size int64 = -1
-		var stamp time.Time
+		var lastFile os.FileInfo
+		if p.name == "claude" {
+			p.transcriptMu.Lock()
+			if state := p.transcripts[sid+"\x00"+path]; state != nil {
+				bridge = state.bridge
+				lastFile = bridge.file
+			}
+			p.transcriptMu.Unlock()
+		}
 		pollAtInterval(ctx.Done(), time.Second, false, func(bool) bool {
 			if runtime := p.session(sid); runtime != nil && !runtime.Remote() {
 				return false
@@ -698,15 +1056,34 @@ func (p *nativeProvider) watchTranscript(rec *Record, path string) {
 				return false
 			}
 			info, err := os.Stat(path)
-			if err == nil && (size != info.Size() || !stamp.Equal(info.ModTime())) {
-				if size >= 0 && size < info.Size() {
+			if err == nil && (lastFile == nil || !os.SameFile(lastFile, info) || lastFile.Size() != info.Size() ||
+				!lastFile.ModTime().Equal(info.ModTime())) {
+				if lastFile != nil && lastFile.Size() < info.Size() {
 					grew = time.Now()
 				}
-				size, stamp = info.Size(), info.ModTime()
+				lastFile = info
 				if p.name == "claude" {
-					_ = bridge.read(path, info)
+					if bridge.file != nil && bridge.file.Size() == info.Size() && !sameStartupFile(bridge.file, info) {
+						bridge = claudeBridgeWatch{}
+					}
+					if err := bridge.read(path, info); err != nil {
+						lastFile = nil // keep checking the bridge even if history has caught up
+					}
 				}
-				_ = p.readTranscript(current, path)
+				if err := p.readTranscript(current, path); err != nil {
+					// A row over the scanner limit cannot recover until the log changes.
+					if !errors.Is(err, bufio.ErrTooLong) {
+						lastFile = nil // retry after the session file becomes available
+					}
+					return true
+				}
+				if p.name == "claude" {
+					p.transcriptMu.Lock()
+					if state := p.transcripts[sid+"\x00"+path]; state != nil && sameStartupFile(state.file, info) {
+						state.bridge = bridge
+					}
+					p.transcriptMu.Unlock()
+				}
 			}
 			if p.name != "claude" {
 				return true
@@ -717,7 +1094,7 @@ func (p *nativeProvider) watchTranscript(rec *Record, path string) {
 				if !p.switchClaudeWatch(ctx, sid, external, newExternal) {
 					return false
 				}
-				path, external, size, bridge = next, newExternal, -1, claudeBridgeWatch{}
+				path, external, lastFile, bridge = next, newExternal, nil, claudeBridgeWatch{}
 				grew = time.Now()
 			}
 			p.updateClaudeWatchActivity(ctx, sid, external, grew)

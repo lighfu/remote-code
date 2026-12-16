@@ -38,9 +38,9 @@ class HistorySourcesTest {
                     Providers.ANTIGRAVITY -> error("Offline")
                 }
                 listOf(item, item)
-            }, onItems = { batch ->
+            }, onItems = { source, batch ->
                 rows.addAll(batch)
-                if (batch.single().provider == Providers.CODEX) codexShown.complete(Unit)
+                if (source == Providers.CODEX) codexShown.complete(Unit)
             }, onError = { source, _ -> failures.add(source) })
         }
         assertEquals(listOf("codex:shared-id", "claude:shared-id"), rows.map { it.listKey })

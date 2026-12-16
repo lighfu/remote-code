@@ -82,9 +82,8 @@ func (p *nativeProvider) claudeWorkflowSessionDir(external string) string {
 
 // Copy only workflow metadata and the prompt and ancestry needed by the view.
 func (s *Store) claudeWorkflowSnapshot(sid string) (string, []M, bool) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	record := s.records[sid]
+	record, unlock := s.lockTimelineRead(sid)
+	defer unlock()
 	if record == nil || S(record.Info, "provider") != "claude" {
 		return "", nil, false
 	}

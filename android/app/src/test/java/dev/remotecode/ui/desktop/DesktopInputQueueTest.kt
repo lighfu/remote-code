@@ -40,26 +40,36 @@ class DesktopInputQueueTest {
         fun move(x: Double, glide: Boolean) = DesktopCommand(
             DesktopInput("moveBy", DesktopPoint(x, 0.0)), "A", 100, glide = glide,
         ) {}
-        queue.offer(move(0.125, true))
-        queue.offer(move(0.25, true))
-        val inFlight = queue.next()!!
-        assertTrue(inFlight.glide)
-        assertEquals(0.375, inFlight.input.point!!.x, 0.0)
-
         val manual = move(0.125, false)
         val click = DesktopCommand(DesktopInput("cursorClick"), "A", 100) {}
         val release = DesktopCommand(DesktopInput("cursorDragEnd", dragId = "drag"), "A", 100) {}
-        queue.offer(move(0.25, true))
+        assertTrue(queue.offer(move(0.25, true)))
         queue.offer(manual)
-        queue.offer(move(0.25, true))
+        assertFalse(queue.offer(move(0.25, true)))
         queue.offer(click)
-        queue.offer(move(-0.25, true))
         queue.offer(release)
 
         assertNotNull(queue.cancelPendingGlide())
         assertNull(queue.cancelPendingGlide())
         assertEquals(listOf(manual, click, release), List(3) { queue.next() })
         assertFalse(queue.hasPending)
+        queue.close()
+    }
+
+    @Test fun glideCannotBuildUpBehindAnUnacknowledgedMove() = runBlocking {
+        val queue = DesktopInputQueue()
+        val glide = DesktopCommand(DesktopInput("moveBy", DesktopPoint(0.25, 0.0)), "A", 100, glide = true) {}
+        val manual = glide.copy(glide = false)
+        assertTrue(queue.offer(glide))
+        assertFalse(queue.offer(glide))
+        assertEquals(glide, queue.next())
+        queue.beginDelivery()
+        assertFalse(queue.offer(glide))
+        assertTrue(queue.offer(manual))
+        queue.finishDelivery()
+        assertFalse(queue.offer(glide))
+        assertEquals(manual, queue.next())
+        assertTrue(queue.canGlide)
         queue.close()
     }
 

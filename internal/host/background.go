@@ -2,6 +2,8 @@ package host
 
 import (
 	"context"
+	"os"
+	"runtime/debug"
 	"sort"
 	"time"
 )
@@ -16,9 +18,17 @@ func (a *App) StartBackground(ctx context.Context) {
 			if ctx.Err() != nil {
 				return
 			}
-			rec := a.Store.Get(id)
+			rec := a.Store.infoRecord(id)
 			if rec == nil || B(rec.Info, "archived") {
 				continue
+			}
+			// Claude reconciles from the current store in readClaudeTranscript.
+			// Its long-lived transcript watch only needs session metadata.
+			if provider := S(rec.Info, "provider"); provider != "codex" && provider != "claude" {
+				rec = a.Store.Get(id)
+				if rec == nil {
+					continue
+				}
 			}
 			var err error
 			if historyImportPending(rec) {
@@ -43,16 +53,25 @@ func (a *App) StartBackground(ctx context.Context) {
 				consoleLogf("[session] Shared Codex reconnection deferred: %v", err)
 			}
 		}
+		if ctx.Err() == nil && a.Store.releaseRestoredClaudeTimelines() {
+			// Give back the one-time replay buffers after a large restore.
+			// Never force a collection on a polling interval.
+			if _, set := os.LookupEnv("GOGC"); !set {
+				debug.FreeOSMemory()
+			}
+		}
 	})
 	a.startPolling(ctx, 4*time.Second, func() {
 		a.refreshActiveClaudePlans(ctx)
 		a.refreshFollowingClaudeAgents(ctx)
 		a.refreshFollowingCodexAgents(ctx)
 	})
+	a.startPolling(ctx, 8*time.Second, func() { a.refreshDisconnectedCodexActivity(ctx) })
 	a.startPolling(ctx, 30*time.Second, func() {
 		a.refreshMatchingSessions(ctx, true, func(rec *Record) bool {
 			info := rec.Info
-			return !B(info, "archived") && (S(info, "externalId") != "" || followsCodexAgent(info) && B(info, "agentSourceActive"))
+			return !B(info, "archived") && (a.Store.deferred[S(info, "id")] == nil || B(info, "pcTurnActive") || B(info, "live") || B(info, "watching")) &&
+				(S(info, "externalId") != "" || followsCodexAgent(info) && B(info, "agentSourceActive"))
 		}, func(rec *Record) {
 			a.refreshAnalytics(rec)
 			if B(rec.Info, "live") || followsCodexAgent(rec.Info) {
@@ -62,6 +81,19 @@ func (a *App) StartBackground(ctx context.Context) {
 			}
 		})
 	})
+}
+
+func (a *App) refreshDisconnectedCodexActivity(ctx context.Context) {
+	provider, _ := a.Providers["codex"].(*nativeProvider)
+	if provider == nil {
+		return
+	}
+	a.refreshMatchingSessions(ctx, true, func(rec *Record) bool {
+		info := rec.Info
+		return S(info, "provider") == "codex" && !followsCodexAgent(info) &&
+			desktopThreadID.MatchString(S(info, "externalId")) &&
+			(B(info, "pcTurnActive") || !B(info, "archived") && !B(info, "live"))
+	}, provider.refreshDisconnectedCodexActivity)
 }
 
 func (a *App) startPolling(ctx context.Context, interval time.Duration, poll func()) {
@@ -88,6 +120,12 @@ func (a *App) refreshFollowingClaudeAgents(ctx context.Context) {
 func (a *App) refreshActiveClaudePlans(ctx context.Context) {
 	a.refreshMatchingSessions(ctx, false, func(rec *Record) bool {
 		info := rec.Info
+		// The first watch scan supplies the plan. Avoid racing it on a slow
+		// start, but let live work and the regular analytics refresh proceed.
+		if _, restoring := a.Store.restoredClaude[S(info, "id")]; restoring && resumableClaudeWatch(info) &&
+			nowMS()-a.StartedAt < (30*time.Second).Milliseconds() {
+			return false
+		}
 		return S(info, "provider") == "claude" && !B(info, "archived") && S(info, "externalId") != "" &&
 			(B(info, "live") || B(info, "watching") || busySession(info))
 	}, a.refreshClaudePlan)

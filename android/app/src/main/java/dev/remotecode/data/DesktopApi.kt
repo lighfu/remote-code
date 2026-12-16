@@ -22,6 +22,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import okhttp3.CacheControl
 import okhttp3.Call
+import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -44,6 +45,7 @@ internal data class DesktopDisplays(
     val frameStream: Boolean = false,
     val regionFrames: Boolean = false,
     val streamBitrate: Boolean = false,
+    val adaptiveResolution: Boolean = false,
     val layout: String? = null,
     val compressionControls: Boolean = false,
     val audio: Boolean = false,
@@ -107,6 +109,7 @@ internal class DesktopApi(client: OkHttpClient, private val strings: AppStringRe
     private val streamHttp = http.newBuilder().dispatcher(Dispatcher()).connectTimeout(12, TimeUnit.SECONDS)
         .callTimeout(0, TimeUnit.SECONDS).readTimeout(16, TimeUnit.SECONDS).build()
     private val frameHttp = streamHttp.newBuilder().callTimeout(60, TimeUnit.SECONDS).build()
+    private val inputHttp = http.newBuilder().dispatcher(Dispatcher()).connectionPool(ConnectionPool()).build()
 
     private fun request(server: ServerConfig, path: String): Request.Builder =
         server.request("/api/desktop/$path")
@@ -131,7 +134,7 @@ internal class DesktopApi(client: OkHttpClient, private val strings: AppStringRe
 
     fun openMotionStream(server: ServerConfig): DesktopMotionStream {
         checkTarget(server)
-        return DesktopMotionStream(http, request(server, "motion").build(), { checkTarget(server) }, ::responseError)
+        return DesktopMotionStream(inputHttp, request(server, "motion").build(), { checkTarget(server) }, ::responseError)
     }
 
     private suspend fun <T> execute(
@@ -191,7 +194,10 @@ internal class DesktopApi(client: OkHttpClient, private val strings: AppStringRe
             }) { !trySendBlocking(it).isClosed }
         }.buffer(1)
 
-    private fun DesktopCapture.frameRequest(server: ServerConfig, fps: Int? = null, regions: Boolean = false, bitrateKbps: Int? = null): Request {
+    private fun DesktopCapture.frameRequest(
+        server: ServerConfig, fps: Int? = null, regions: Boolean = false, bitrateKbps: Int? = null,
+        adaptiveResolution: Boolean = false,
+    ): Request {
         val req = request(server, if (fps != null) "stream" else "frame")
         val url = req.build().url.newBuilder().addQueryParameter("display", display)
             .addQueryParameter("capture", method).addQueryParameter("codec", codec)
@@ -205,6 +211,7 @@ internal class DesktopApi(client: OkHttpClient, private val strings: AppStringRe
             null -> Unit
         }
         if (fps != null && bitrateKbps != null) url.addQueryParameter("bitrateKbps", bitrateKbps.toString())
+        if (adaptiveResolution) url.addQueryParameter("adaptive", "1")
         return req.url(url.build()).build()
     }
 
@@ -237,9 +244,9 @@ internal class DesktopApi(client: OkHttpClient, private val strings: AppStringRe
 
     fun stream(
         server: ServerConfig, capture: DesktopCapture, fps: Int, regions: Boolean = false, bitrateKbps: Int? = null,
-        decodeLatest: Boolean = true, onPayloadBytes: (Int) -> Unit = {},
+        decodeLatest: Boolean = true, adaptiveResolution: Boolean = false, onPayloadBytes: (Int) -> Unit = {},
     ): Flow<DesktopFrame> {
-        val request = capture.frameRequest(server, fps, regions, bitrateKbps)
+        val request = capture.frameRequest(server, fps, regions, bitrateKbps, adaptiveResolution)
         val needsOrderedDelivery = regions || !decodeLatest
         val packets = streamResponse<DesktopPacketSlot>(server, { request }) { call, response ->
             val type = response.body.contentType()
@@ -285,7 +292,7 @@ internal class DesktopApi(client: OkHttpClient, private val strings: AppStringRe
     }
 
     suspend fun input(server: ServerConfig, display: String, layout: String, input: DesktopInput, frameAt: Long? = null): Long? =
-        execute(server, mutation(server, "input", input.payload(display, layout, frameAt))) {
+        execute(server, mutation(server, "input", input.payload(display, layout, frameAt)), client = inputHttp) {
             it.headers.desktopCursorRevision()
         }
 

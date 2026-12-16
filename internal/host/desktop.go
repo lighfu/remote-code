@@ -64,6 +64,7 @@ type desktopFrameOptions struct {
 	pngCompression                     string
 	regions                            *desktopRegionState
 	rate                               *desktopStreamRate
+	maxEdge                            int
 }
 
 // The zero-value selection retains the fast PNG encoding used by older clients.
@@ -376,7 +377,7 @@ func registerDesktop(mux *http.ServeMux, backend desktopBackend, serverDone ...<
 			return nil, err
 		}
 		return M{"displays": displays, "layout": desktopLayoutID(displays), "captureMethods": backend.captureMethods(displays),
-			"codecs": []string{"jpeg", "png"}, "touchpad": true, "liveDrag": true, "motionStream": true, "clipboard": true, "audio": true, "nativeResolution": true, "cursorMetadata": true, "conditionalFrames": true, "frameStream": true, "regionFrames": true, "streamBitrate": true, "compressionControls": true}, nil
+			"codecs": []string{"jpeg", "png"}, "touchpad": true, "liveDrag": true, "motionStream": true, "clipboard": true, "audio": true, "nativeResolution": true, "cursorMetadata": true, "conditionalFrames": true, "frameStream": true, "regionFrames": true, "streamBitrate": true, "adaptiveResolution": true, "compressionControls": true}, nil
 	})
 	registerDesktopRoute(mux, "GET /api/desktop/frame", "Remote desktop", backend.supported, func(w http.ResponseWriter, r *http.Request) {
 		target, opts, err := parseDesktopFrameQuery(r.URL.Query())

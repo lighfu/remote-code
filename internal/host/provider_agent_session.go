@@ -44,7 +44,24 @@ func (s *Store) patchAgentSessionLocked(id string, rec *Record, patch M) {
 }
 
 func (s *Store) replaceAgentTimelineLocked(id string, rec *Record, entries []M) {
-	if entries = trimTimeline(entries, storeMaxEntries); !reflect.DeepEqual(rec.Entries, snapshotValue(entries)) {
-		s.replaceEntriesLocked(id, rec, entries)
+	entries = trimTimeline(entries, storeMaxEntries)
+	// Most polls replay the same rows. Reuse owned maps and normalize only
+	// changed input, including values that clip to the same stored text.
+	next := make([]M, len(entries))
+	changed := len(entries) != len(rec.Entries)
+	for i, entry := range entries {
+		if i < len(rec.Entries) && storedEntryEqual(entry, rec.Entries[i]) {
+			next[i] = rec.Entries[i]
+			continue
+		}
+		next[i] = snapshotMap(entry)
+		storeLimitEntry(next[i])
+		if !changed && !reflect.DeepEqual(next[i], rec.Entries[i]) {
+			changed = true
+		}
+	}
+	if changed {
+		s.setTimelineLocked(id, rec, next)
+		s.refreshTimelinePreviewLocked(rec)
 	}
 }

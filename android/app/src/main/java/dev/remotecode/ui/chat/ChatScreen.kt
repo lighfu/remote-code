@@ -4,6 +4,7 @@ import dev.remotecode.R
 import dev.remotecode.ui.common.copyPlainText
 import dev.remotecode.ui.common.BackScaffold
 import dev.remotecode.ui.common.ConfirmationDialog
+import dev.remotecode.ui.common.ImmersiveSystemBars
 import dev.remotecode.ui.common.TextButtonDialog
 import dev.remotecode.ui.common.UiSubmission
 import dev.remotecode.ui.common.hapticArea
@@ -28,7 +29,6 @@ import android.util.Base64
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
@@ -36,7 +36,10 @@ import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -67,7 +70,8 @@ import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
-import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.Fullscreen
+import androidx.compose.material.icons.rounded.FullscreenExit
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Stop
@@ -123,12 +127,28 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.toggleableState
 import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.foundation.layout.width
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEvent
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isAltPressed
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.isMetaPressed
+import androidx.compose.ui.input.key.isShiftPressed
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import dev.remotecode.RemoteCodeApp
 import dev.remotecode.data.ConnState
 import dev.remotecode.data.ChatFooterDisplay
+import dev.remotecode.data.ChatScrollStyle
 import dev.remotecode.data.ToolWrapPreferences
 import dev.remotecode.data.ChatFooterItem
+import dev.remotecode.data.SessionInfo
 import dev.remotecode.data.AppSwitchSetting
 import dev.remotecode.data.CodeQuote
 import dev.remotecode.data.CodeQuoteDrafts
@@ -182,6 +202,11 @@ private val commandPrefix = Regex("""^[/$]([^\s]*)$""")
 private val commandLine = Regex("""^[/$]([^\s]+)\s*([\s\S]*)$""")
 
 private sealed interface DraftAttachment
+private val ChatContentMaxWidth = 960.dp
+
+private fun chatPaneWidth(width: Dp) =
+    if (width >= 1040.dp) (width * 0.20f).coerceIn(224.dp, 320.dp) else 0.dp
+
 private class ImageAttachment(val uri: Uri, val payload: ImagePayload, val preview: Bitmap) : DraftAttachment
 private class FileAttachment(val file: SelectedFile, val media: DraftMedia? = file.previewMedia()) : DraftAttachment
 
@@ -208,6 +233,7 @@ fun ChatScreen(
     onProjectFiles: () -> Unit = {},
     isForeground: Boolean = true,
     onOpenAgentChat: (String) -> Unit = {},
+    onOpenSession: (String) -> Unit = {},
 ) {
     val app = RemoteCodeApp.instance
     val repo = app.repository
@@ -269,6 +295,8 @@ fun ChatScreen(
     var follow by remember { mutableStateOf(true) }
     val modeMenu = remember { mutableStateOf(false) }
     val moreMenu = remember { mutableStateOf(false) }
+    var fullscreen by rememberSaveable(sessionId) { mutableStateOf(false) }
+    ImmersiveSystemBars(fullscreen && isForeground)
     val headerMenu = remember(sessionId) { mutableStateOf(false) }
     var panels by remember { mutableStateOf(emptySet<ChatPanel>()) }
     var showGit by remember(sessionId) { mutableStateOf(false) }
@@ -359,12 +387,16 @@ fun ChatScreen(
     val backgroundCommandOnly = settings?.showBackgroundCommands == true && conn is ConnState.Connected && session?.isBackgroundCommandOnly == true
     val workingStatus = when {
         session?.isWaiting == true -> R.string.chat_chat_screen_028
-        running -> R.string.chat_chat_screen_027
+        session?.showsRunning == true -> R.string.chat_chat_screen_027
         backgroundCommandOnly -> R.string.session_background_command_running
         else -> null
     }
     val listOffset = if (workingStatus != null) 1 else 0
     val navigation = remember(list, entries, listOffset) { ConversationIndex(list, entries, listOffset) }
+    val minimapEnabled = settings?.chatScrollStyle != ChatScrollStyle.Classic
+    val showMinimap by remember(navigation, minimapEnabled) {
+        derivedStateOf { minimapEnabled && navigation.size > 1 && (list.canScrollForward || list.canScrollBackward) }
+    }
 
     LaunchedEffect(session?.thinking, settings?.thinking) {
         val want = settings?.thinking ?: return@LaunchedEffect
@@ -604,10 +636,27 @@ fun ChatScreen(
     }
 
     @Composable
-    fun Composer() {
+    fun Composer(desktop: Boolean) {
         val attachmentStatus = if (readingFiles) appString(R.string.chat_chat_screen_044) else uploadStatus
         val btwPending = btwItems.any { it.status == "pending" }
         val btwUnread = ChatPanel.Btw !in panels && btwSeenId.isNotEmpty() && btwLastDone != null && btwLastDone != btwSeenId
+        var editor by remember(sessionId) { mutableStateOf(TextFieldValue(input, TextRange(input.length))) }
+        val fieldValue = if (editor.text == input) editor else TextFieldValue(input, TextRange(input.length))
+        val typedCommand = commandPrefix.matchEntire(input)?.groupValues?.get(1)
+        val showCommandSuggestions = paletteOpen || typedCommand != null
+        var commandFilter by remember(sessionId, showCommandSuggestions) { mutableStateOf(TextFieldValue()) }
+        val shownCommands = if (showCommandSuggestions) {
+            val query = typedCommand.orEmpty().ifBlank { commandFilter.text }.lowercase()
+            commands?.filter { query.isBlank() || it.name.lowercase().contains(query) || it.description.lowercase().contains(query) }
+                ?.sortedBy { if (it.name.lowercase().startsWith(query)) 0 else 1 }
+        } else null
+        val firstCommand = shownCommands?.firstOrNull()
+        var tabCompletionInProgress by remember(sessionId) { mutableStateOf(false) }
+
+        fun setEditor(value: TextFieldValue) {
+            editor = value
+            updateInput(value.text)
+        }
 
         fun startVoice() {
             runCatching {
@@ -621,7 +670,27 @@ fun ChatScreen(
         }
         fun pickCommand(command: CommandInfo) {
             paletteOpen = false
-            updateInput((if (command.kind == "skill" && session?.provider == "codex") "$" else "/") + command.name + " ")
+            val text = (if (command.kind == "skill" && session?.provider == "codex") "$" else "/") + command.name + " "
+            setEditor(TextFieldValue(text, TextRange(text.length)))
+        }
+        fun completeCommandOnTab(event: KeyEvent, command: CommandInfo?, composing: Boolean): Boolean {
+            if (event.key != Key.Tab) return false
+            if (event.type == KeyEventType.KeyUp) {
+                val completed = tabCompletionInProgress
+                tabCompletionInProgress = false
+                return completed
+            }
+            if (event.type != KeyEventType.KeyDown) return false
+            // Consume repeats from the same press even after the suggestions have closed.
+            if (event.nativeKeyEvent.repeatCount != 0) return tabCompletionInProgress
+            tabCompletionInProgress = false
+            if (command == null || composing || event.isShiftPressed || event.isAltPressed ||
+                event.isCtrlPressed || event.isMetaPressed
+            ) return false
+            tabCompletionInProgress = true
+            pickCommand(command)
+            composerFocus.requestFocus()
+            return true
         }
         fun pickImages() {
             pickMedia.launch(PickVisualMediaRequest.Builder()
@@ -660,14 +729,23 @@ fun ChatScreen(
         val light = MaterialTheme.colorScheme.surface.luminance() > 0.5f
         val fieldColor = if (light) MaterialTheme.colorScheme.surfaceContainerLowest else MaterialTheme.colorScheme.surfaceContainerHigh
         val pillColor = if (light) MaterialTheme.colorScheme.surfaceContainer else MaterialTheme.colorScheme.surfaceContainerHighest
-        Surface(color = MaterialTheme.colorScheme.surface, modifier = Modifier.fillMaxWidth()) {
+        Surface(
+            color = MaterialTheme.colorScheme.surface,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
             Column(Modifier.navigationBarsPadding().imePadding().padding(start = 12.dp, end = 12.dp, top = 4.dp)) {
                 if (submission?.queued == true) ComposerNotice(R.string.chat_claude_composer_queued, MaterialTheme.colorScheme.onSurfaceVariant)
                 PlanPanel(session?.plan, running, sessionId)
                 if (conn !is ConnState.Connected) ComposerNotice(R.string.chat_chat_screen_025, MaterialTheme.colorScheme.error)
-                val typed = commandPrefix.find(input)?.groupValues?.get(1)
-                if (paletteOpen || typed != null) {
-                    CommandSuggestions(commands, typed ?: "", onPick = ::pickCommand, onClose = { paletteOpen = false })
+                if (showCommandSuggestions) {
+                    CommandSuggestions(
+                        commands = shownCommands,
+                        filter = commandFilter.takeIf { typedCommand.isNullOrBlank() },
+                        onFilterChange = { commandFilter = it },
+                        onFilterKeyEvent = { event -> completeCommandOnTab(event, firstCommand, commandFilter.composition != null) },
+                        onPick = ::pickCommand,
+                        onClose = { paletteOpen = false },
+                    )
                 }
                 Surface(
                     shape = RoundedCornerShape(28.dp),
@@ -721,8 +799,8 @@ fun ChatScreen(
                             }
                         }
                         TextField(
-                            value = input,
-                            onValueChange = ::updateInput,
+                            value = fieldValue,
+                            onValueChange = ::setEditor,
                             textStyle = MaterialTheme.typography.bodyLarge.copy(fontFamily = ChatFont),
                             placeholder = { Text(if (codeQuotes.isNotEmpty()) stringResource(R.string.chat_chat_screen_021) else if (running) stringResource(R.string.chat_chat_screen_020) else stringResource(R.string.chat_chat_screen_019), style = MaterialTheme.typography.bodyLarge) },
                             minLines = 1,
@@ -735,7 +813,28 @@ fun ChatScreen(
                                 unfocusedContainerColor = Color.Transparent,
                                 disabledContainerColor = Color.Transparent,
                             ),
-                            modifier = Modifier.fillMaxWidth().focusRequester(composerFocus),
+                            modifier = Modifier.fillMaxWidth().focusRequester(composerFocus).onPreviewKeyEvent { event ->
+                                val completion = firstCommand.takeIf { typedCommand != null }
+                                if (completeCommandOnTab(event, completion, fieldValue.composition != null)) {
+                                    return@onPreviewKeyEvent true
+                                }
+                                if (!desktop || event.key != Key.Enter && event.key != Key.NumPadEnter ||
+                                    event.isAltPressed || event.isCtrlPressed || event.isMetaPressed ||
+                                    fieldValue.composition != null
+                                ) return@onPreviewKeyEvent false
+                                if (event.type == KeyEventType.KeyDown) {
+                                    if (event.isShiftPressed) {
+                                        val selection = fieldValue.selection
+                                        setEditor(TextFieldValue(
+                                            fieldValue.text.replaceRange(selection.min, selection.max, "\n"),
+                                            TextRange(selection.min + 1),
+                                        ))
+                                    } else if (event.nativeKeyEvent.repeatCount == 0) {
+                                        send()
+                                    }
+                                }
+                                true
+                            },
                         )
                         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(start = 4.dp)) {
                             Box {
@@ -753,51 +852,61 @@ fun ChatScreen(
                                 }
                             }
                             Spacer(Modifier.size(6.dp))
-                            Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
-                            Surface(
-                                onClick = { openPanel(ChatPanel.Model) },
-                                enabled = !sender.running,
-                                shape = RoundedCornerShape(50),
-                                color = pillColor,
+                            FlowRow(
+                                Modifier.weight(1f),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                                itemVerticalAlignment = Alignment.CenterVertically,
                             ) {
-                                val m = session?.model.concreteModel()?.let { prettyModel(it) } ?: defaults?.model ?: prettyModel(null)
-                                val e = session?.effort ?: defaults?.effort
-                                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp)) {
-                                    if (session?.fastModeActive == true) {
-                                        Icon(
-                                            Icons.Rounded.Bolt,
-                                            if (session.fastModeState == "cooldown") stringResource(R.string.chat_chat_screen_014) else stringResource(R.string.chat_fast_mode_on),
-                                            Modifier.size(17.dp),
-                                            tint = MaterialTheme.colorScheme.tertiary,
-                                        )
-                                        Spacer(Modifier.size(4.dp))
-                                    }
-                                    Text(
-                                        m,
-                                        style = MaterialTheme.typography.labelLarge,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f, fill = false),
-                                    )
-                                    val effortUltra = e.equals("ultra", ignoreCase = true)
-                                    if (e != null && !effortUltra) {
-                                        Spacer(Modifier.size(8.dp))
-                                        dev.remotecode.ui.common.EffortBars(e, height = 12.dp)
-                                        Spacer(Modifier.size(4.dp))
+                                Surface(
+                                    onClick = { openPanel(ChatPanel.Model) },
+                                    enabled = !sender.running,
+                                    shape = RoundedCornerShape(50),
+                                    color = pillColor,
+                                ) {
+                                    val m = session?.model.concreteModel()?.let { prettyModel(it) } ?: defaults?.model ?: prettyModel(null)
+                                    val e = session?.effort ?: defaults?.effort
+                                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp)) {
+                                        if (session?.fastModeActive == true) {
+                                            Icon(
+                                                Icons.Rounded.Bolt,
+                                                if (session.fastModeState == "cooldown") stringResource(R.string.chat_chat_screen_014) else stringResource(R.string.chat_fast_mode_on),
+                                                Modifier.size(17.dp),
+                                                tint = MaterialTheme.colorScheme.tertiary,
+                                            )
+                                            Spacer(Modifier.size(4.dp))
+                                        }
                                         Text(
-                                            dev.remotecode.ui.common.effortLabel(e),
+                                            m,
                                             style = MaterialTheme.typography.labelLarge,
-                                            fontWeight = FontWeight.SemiBold,
-                                            color = dev.remotecode.ui.common.effortColor(e),
                                             maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f, fill = false),
                                         )
-                                    }
-                                    if (session?.ultra == true || effortUltra) {
-                                        Spacer(Modifier.size(6.dp))
-                                        dev.remotecode.ui.common.UltraText("ultra", MaterialTheme.typography.labelLarge)
+                                        val effortUltra = e.equals("ultra", ignoreCase = true)
+                                        if (e != null && !effortUltra) {
+                                            Spacer(Modifier.size(8.dp))
+                                            dev.remotecode.ui.common.EffortBars(e, height = 12.dp)
+                                            Spacer(Modifier.size(4.dp))
+                                            Text(
+                                                dev.remotecode.ui.common.effortLabel(e),
+                                                style = MaterialTheme.typography.labelLarge,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = dev.remotecode.ui.common.effortColor(e),
+                                                maxLines = 1,
+                                            )
+                                        }
+                                        if (session?.ultra == true || effortUltra) {
+                                            Spacer(Modifier.size(6.dp))
+                                            dev.remotecode.ui.common.UltraText("ultra", MaterialTheme.typography.labelLarge)
+                                        }
                                     }
                                 }
-                            }
+                                if (desktop && session != null) {
+                                    footerDisplay.orderedItems.filter { session.showsUsagePill(it, footerDisplay) }.forEach { item ->
+                                        key(item.id) { ChatUsagePill(item, session, ::openPanel) }
+                                    }
+                                }
                             }
                             if (session?.provider == "claude" || session?.provider == "codex") {
                                 Spacer(Modifier.size(6.dp))
@@ -860,7 +969,7 @@ fun ChatScreen(
                         }
                     }
                 }
-                ChatFooter(session, footerDisplay, settings?.server?.connectionIdentity(), conn is ConnState.Connected, ::openPanel)
+                ChatFooter(session, footerDisplay, settings?.server?.connectionIdentity(), conn is ConnState.Connected, desktop, ::openPanel)
             }
         }
     }
@@ -885,7 +994,7 @@ fun ChatScreen(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 if (session != null) {
-                    ProviderBadge(session.provider, running = session.isRunning || backgroundCommandOnly, waiting = session.isWaiting, size = 34.dp)
+                    ProviderBadge(session.provider, running = session.showsRunning || backgroundCommandOnly, waiting = session.isWaiting, size = 34.dp)
                 }
                 Spacer(Modifier.size(10.dp))
                 Column {
@@ -972,6 +1081,10 @@ fun ChatScreen(
                         ) { act { repo.api.patch(sessionId, fastMode = !fastOn) } }
                     }
                     HorizontalDivider(Modifier.padding(vertical = 4.dp))
+                    moreMenu.ActionMenuItem(
+                        stringResource(if (fullscreen) R.string.chat_exit_fullscreen else R.string.chat_fullscreen),
+                        if (fullscreen) Icons.Rounded.FullscreenExit else Icons.Rounded.Fullscreen,
+                    ) { fullscreen = !fullscreen }
                     moreMenu.ActionMenuItem(stringResource(R.string.chat_chat_screen_057, ThinkingModes.label(display.thinking)), Icons.Rounded.Lightbulb, closeOnClick = false) {
                         val next = when (display.thinking) { "full" -> "summary"; "summary" -> "off"; else -> "full" }
                         scope.launch { repo.settingsStore.setThinking(next) }
@@ -1024,10 +1137,14 @@ fun ChatScreen(
                 }
             }
         },
-        bottomBar = { Composer() },
     ) { pad ->
         val canRewind = session?.provider == "claude" && session.watching != true
-        Box(Modifier.padding(pad).fillMaxSize()) {
+        BoxWithConstraints(
+            Modifier.padding(pad).consumeWindowInsets(pad).fillMaxSize(),
+            contentAlignment = Alignment.TopCenter,
+        ) {
+            val sidePane = chatPaneWidth(maxWidth)
+            val desktop = sidePane > 0.dp
             androidx.compose.runtime.CompositionLocalProvider(
                 LocalRewind provides if (canRewind) { e -> rewindTarget = e } else null,
                 LocalDeliverNow provides { act { repo.api.interrupt(sessionId) } },
@@ -1040,48 +1157,70 @@ fun ChatScreen(
                 } else null,
                 androidx.compose.ui.platform.LocalUriHandler provides linkHandler,
             ) {
-            LazyColumn(
-                state = list,
-                reverseLayout = true,
-                contentPadding = PaddingValues(top = 8.dp, bottom = 8.dp),
-                modifier = Modifier.fillMaxSize(),
-            ) {
-                if (workingStatus != null) {
-                    item(key = "__status") {
-                        WorkingRow(workingStatus, modifier = Modifier.animateItem())
+                Row(Modifier.widthIn(max = ChatContentMaxWidth + sidePane * 2f).fillMaxSize()) {
+                    if (desktop) {
+                        ChatSessionPane(
+                            sessions, sessionId, onOpenSession, Modifier.width(sidePane).fillMaxHeight(),
+                        )
                     }
-                }
-                items(entries.asReversed(), key = { it.id }, contentType = { it.kind }) { e ->
-                    entryRenderer.EntryView(e, modifier = Modifier.animateItem())
-                }
-                if (timeline.loading && entries.isEmpty()) {
-                    item(key = "__loading") {
-                        Box(Modifier.fillMaxWidth().padding(48.dp), contentAlignment = Alignment.Center) { LoadingIndicator() }
-                    }
-                }
-                timeline.error?.takeUnless { timeline.loading }?.let { err ->
-                    item(key = "__error") {
-                        Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 8.dp)) {
-                            Text(err, color = MaterialTheme.colorScheme.error)
-                            TextButton(onClick = ::reloadTimeline) { Text(stringResource(R.string.chat_reload)) }
+                    Column(Modifier.weight(1f).fillMaxHeight()) {
+                        Box(Modifier.weight(1f).fillMaxWidth()) {
+                            LazyColumn(
+                                state = list,
+                                reverseLayout = true,
+                                contentPadding = PaddingValues(top = 8.dp, bottom = 8.dp),
+                                modifier = Modifier.fillMaxSize().padding(end = if (showMinimap) ChatMinimapWidth else 0.dp),
+                            ) {
+                                if (workingStatus != null) {
+                                    item(key = "__status") {
+                                        WorkingRow(workingStatus, modifier = Modifier.animateItem())
+                                    }
+                                }
+                                items(entries.asReversed(), key = { it.id }, contentType = { it.kind }) { e ->
+                                    entryRenderer.EntryView(e, modifier = Modifier.animateItem())
+                                }
+                                if (timeline.loading && entries.isEmpty()) {
+                                    item(key = "__loading") {
+                                        Box(Modifier.fillMaxWidth().padding(48.dp), contentAlignment = Alignment.Center) { LoadingIndicator() }
+                                    }
+                                }
+                                timeline.error?.takeUnless { timeline.loading }?.let { err ->
+                                    item(key = "__error") {
+                                        Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 8.dp)) {
+                                            Text(err, color = MaterialTheme.colorScheme.error)
+                                            TextButton(onClick = ::reloadTimeline) { Text(stringResource(R.string.chat_reload)) }
+                                        }
+                                    }
+                                }
+                            }
+                            if (showMinimap) {
+                                ConversationMinimap(navigation, Modifier.align(Alignment.CenterEnd).fillMaxHeight()) { toNewest ->
+                                    follow = toNewest
+                                }
+                            } else if (!minimapEnabled) {
+                                ConversationRail(navigation, Modifier.align(Alignment.CenterEnd).fillMaxHeight()) { toNewest ->
+                                    follow = toNewest
+                                }
+                            }
+                            ScrollHaptics(navigation)
+                            androidx.compose.animation.AnimatedVisibility(
+                                visible = !follow && entries.isNotEmpty(),
+                                enter = scaleIn() + fadeIn(),
+                                exit = scaleOut() + fadeOut(),
+                                modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 12.dp),
+                            ) {
+                                JumpToNewestButton(R.string.chat_chat_screen_043) {
+                                    follow = true
+                                    scope.launch { list.scrollToItem(0) }
+                                }
+                            }
                         }
+                        Composer(desktop)
                     }
-                }
-            }
-            }
-            ConversationRail(navigation, Modifier.align(Alignment.CenterEnd).fillMaxHeight())
-            ScrollHaptics(navigation)
-            AnimatedVisibility(
-                visible = !follow && entries.isNotEmpty(),
-                enter = scaleIn() + fadeIn(),
-                exit = scaleOut() + fadeOut(),
-                modifier = Modifier.align(Alignment.BottomEnd).padding(end = 36.dp, bottom = 16.dp),
-            ) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    MessageJumpButtons(navigation)
-                    JumpToNewestButton(R.string.chat_chat_screen_043) {
-                        follow = true
-                        scope.launch { list.animateScrollToItem(0) }
+                    if (desktop) {
+                        entryRenderer.ChatActivityPane(
+                            agents, allEntries, Modifier.width(sidePane).fillMaxHeight(),
+                        )
                     }
                 }
             }
@@ -1277,40 +1416,58 @@ private fun ComposerTonalAction(
     shapes = IconButtonDefaults.shapes(), content = content,
 )
 
+private val compactFooterItems = setOf(ChatFooterItem.CONTEXT, ChatFooterItem.CACHE, ChatFooterItem.USAGE)
+
+private fun SessionInfo.canOpenContext() = provider in Providers.all
+
+private fun SessionInfo.showsUsagePill(item: ChatFooterItem, display: ChatFooterDisplay): Boolean =
+    display.isVisible(item) && when (item) {
+        ChatFooterItem.CONTEXT -> canOpenContext() || context?.let { it.max > 0 || it.used > 0 } == true
+        ChatFooterItem.CACHE -> provider == Providers.CLAUDE || stats?.cache != null
+        ChatFooterItem.USAGE -> true
+        else -> false
+    }
+
+@Composable
+private fun ChatUsagePill(item: ChatFooterItem, session: SessionInfo, onOpenPanel: (ChatPanel) -> Unit) {
+    androidx.compose.runtime.CompositionLocalProvider(androidx.compose.material3.LocalMinimumInteractiveComponentSize provides 0.dp) {
+        when (item) {
+            ChatFooterItem.CONTEXT -> ContextRing(session.context) { if (session.canOpenContext()) onOpenPanel(ChatPanel.Context) }
+            ChatFooterItem.CACHE -> CachePill(session.stats?.cache) { onOpenPanel(ChatPanel.Cache) }
+            ChatFooterItem.USAGE -> UsagePill(session.provider) { onOpenPanel(ChatPanel.Usage) }
+            else -> Unit
+        }
+    }
+}
+
 @Composable
 private fun ChatFooter(
-    session: dev.remotecode.data.SessionInfo?, display: ChatFooterDisplay,
-    server: ConnectionIdentity?, connected: Boolean, onOpenPanel: (ChatPanel) -> Unit,
+    session: SessionInfo?, display: ChatFooterDisplay,
+    server: ConnectionIdentity?, connected: Boolean, desktop: Boolean, onOpenPanel: (ChatPanel) -> Unit,
 ) {
     if (session == null || display.visibleCount == 0) return
     val repo = RemoteCodeApp.instance.repository
     val meta by repo.meta.collectAsState()
     val gitStatuses by repo.git.collectAsState()
     val money = rememberUsageMoney(meta)
-    val claude = session.provider == "claude"
     val parts = buildList {
         if (!display.stats) return@buildList
         usageMetrics(session.stats, display, money).forEach { add("${appString(it.label)} ${it.value}") }
         session.stats?.takeIf { it.bytes > 0 }?.let { add(appString(R.string.chat_chat_screen_006, byteSizeText(it.bytes))) }
     }
-    val hasContext = session.context?.let { it.max > 0 || it.used > 0 } == true
-    val canContext = session.provider in setOf("claude", "codex", "antigravity")
     val gitStatus = gitStatuses[session.id]
     val visible = display.orderedItems.filter { item ->
         display.isVisible(item) && when (item) {
-            ChatFooterItem.CONTEXT -> canContext || hasContext
-            ChatFooterItem.CACHE -> claude || session.stats?.cache != null
-            ChatFooterItem.USAGE -> true
             ChatFooterItem.STATS -> parts.isNotEmpty()
             ChatFooterItem.GIT -> gitStatus?.isRepo == true || gitStatus?.error != null
+            else -> !desktop && session.showsUsagePill(item, display)
         }
     }
     if (visible.isEmpty()) return
     // コンパクト項目は折り返し、統計と Git は一行ずつ表示する。
-    val compact = setOf(ChatFooterItem.CONTEXT, ChatFooterItem.CACHE, ChatFooterItem.USAGE)
     val groups = mutableListOf<MutableList<ChatFooterItem>>()
     visible.forEach { item ->
-        if (item in compact && groups.lastOrNull()?.lastOrNull() in compact) groups.last().add(item)
+        if (item in compactFooterItems && groups.lastOrNull()?.lastOrNull() in compactFooterItems) groups.last().add(item)
         else groups.add(mutableListOf(item))
     }
     androidx.compose.runtime.CompositionLocalProvider(androidx.compose.material3.LocalMinimumInteractiveComponentSize provides 0.dp) {
@@ -1322,7 +1479,7 @@ private fun ChatFooter(
                         gitStatus?.let { GitStatusBar(session.id, session.cwd, it, server, connected) { onOpenPanel(ChatPanel.Git) } }
                     } else {
                         val stats = first == ChatFooterItem.STATS
-                        androidx.compose.foundation.layout.FlowRow(
+                        FlowRow(
                             Modifier.fillMaxWidth().padding(horizontal = 4.dp),
                             horizontalArrangement = Arrangement.spacedBy(if (stats) 10.dp else 4.dp),
                             verticalArrangement = if (stats) Arrangement.Top else Arrangement.spacedBy(4.dp),
@@ -1331,14 +1488,7 @@ private fun ChatFooter(
                             if (stats) parts.forEach { part ->
                                 Text(part, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             } else group.forEach { item ->
-                                key(item.id) {
-                                    when (item) {
-                                        ChatFooterItem.CONTEXT -> ContextRing(session.context) { if (canContext) onOpenPanel(ChatPanel.Context) }
-                                        ChatFooterItem.CACHE -> CachePill(session.stats?.cache) { onOpenPanel(ChatPanel.Cache) }
-                                        ChatFooterItem.USAGE -> UsagePill(session.provider) { onOpenPanel(ChatPanel.Usage) }
-                                        else -> Unit
-                                    }
-                                }
+                                key(item.id) { ChatUsagePill(item, session, onOpenPanel) }
                             }
                         }
                     }
@@ -1384,9 +1534,14 @@ private fun ContextRing(ctx: dev.remotecode.data.ContextUsage?, onClick: () -> U
 }
 
 @Composable
-private fun CommandSuggestions(commands: List<CommandInfo>?, query: String, onPick: (CommandInfo) -> Unit, onClose: () -> Unit) {
-    var filter by remember { mutableStateOf("") }
-    val q = (query.ifBlank { filter }).lowercase()
+private fun CommandSuggestions(
+    commands: List<CommandInfo>?,
+    filter: TextFieldValue?,
+    onFilterChange: (TextFieldValue) -> Unit,
+    onFilterKeyEvent: (KeyEvent) -> Boolean,
+    onPick: (CommandInfo) -> Unit,
+    onClose: () -> Unit,
+) {
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
         shape = RoundedCornerShape(20.dp),
@@ -1397,23 +1552,21 @@ private fun CommandSuggestions(commands: List<CommandInfo>?, query: String, onPi
                 Text(stringResource(R.string.chat_chat_screen_005), style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary, modifier = Modifier.weight(1f))
                 IconButton(onClick = onClose) { Icon(Icons.Rounded.Close, stringResource(R.string.chat_close), Modifier.size(18.dp)) }
             }
-            if (query.isBlank()) {
+            if (filter != null) {
                 OutlinedTextField(
                     value = filter,
-                    onValueChange = { filter = it },
+                    onValueChange = onFilterChange,
                     placeholder = { Text(stringResource(R.string.chat_chat_screen_004)) },
                     singleLine = true,
                     shape = RoundedCornerShape(16.dp),
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp),
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp).onPreviewKeyEvent(onFilterKeyEvent),
                 )
             }
             when {
                 commands == null -> Box(Modifier.fillMaxWidth().padding(16.dp), contentAlignment = Alignment.Center) { LoadingIndicator(Modifier.size(32.dp)) }
                 else -> {
-                    val shown = commands.filter { q.isBlank() || it.name.lowercase().contains(q) || it.description.lowercase().contains(q) }
-                        .sortedBy { if (it.name.lowercase().startsWith(q)) 0 else 1 }
                     LazyColumn(Modifier.heightIn(max = 260.dp)) {
-                        items(shown, key = { it.kind + it.name }) { c ->
+                        items(commands, key = { it.kind + it.name }) { c ->
                             Row(
                                 Modifier.fillMaxWidth().clickable { onPick(c) }.padding(horizontal = 16.dp, vertical = 8.dp),
                                 verticalAlignment = Alignment.CenterVertically,
@@ -1436,7 +1589,7 @@ private fun CommandSuggestions(commands: List<CommandInfo>?, query: String, onPi
                                 )
                             }
                         }
-                        if (shown.isEmpty()) item { Text(stringResource(R.string.chat_chat_screen_001), modifier = Modifier.padding(16.dp), color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                        if (commands.isEmpty()) item { Text(stringResource(R.string.chat_chat_screen_001), modifier = Modifier.padding(16.dp), color = MaterialTheme.colorScheme.onSurfaceVariant) }
                     }
                 }
             }

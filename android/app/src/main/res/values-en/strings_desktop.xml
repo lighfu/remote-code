@@ -35,6 +35,7 @@
     <string name="desktop_touchpad">Touchpad</string>
     <string name="desktop_direct">Direct touch</string>
     <string name="desktop_pointer_speed">Pointer speed</string>
+    <string name="desktop_pointer_glide">Pointer glide</string>
     <string name="desktop_upgrade_options">Update the server on your PC to use touchpad mode, capture methods, codecs, and clipboard sync.</string>
     <string name="desktop_zoom">Zoom level</string>
     <string name="desktop_zoom_in">Zoom in</string>
@@ -106,4 +107,5 @@
     <string name="desktop_pixelated_hint">When zoomed in, each pixel of the received image appears as a square. To see the same pixels as on the PC screen, select full resolution and PNG.</string>
     <string name="desktop_connection_reduced">Video quality is temporarily reduced while the connection recovers.</string>
     <string name="desktop_paused">Waiting for the Windows desktop to become available.</string>
+    <string name="desktop_double_pointer_speed">Double pointer speed</string>
 </resources>

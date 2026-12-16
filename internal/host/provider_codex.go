@@ -163,6 +163,9 @@ func (p *nativeProvider) codexMessage(msg M) {
 		item := providerMap(params["item"])
 		completed := method == "item/completed"
 		p.codexManagedItem(sid, external, parent, item, completed)
+		if completed {
+			p.store.retireCodexInlineQuestionsBeforeItem(sid, parent, item)
+		}
 		if completed && r != nil && external == r.External() {
 			kind := S(item, "type")
 			if clientID := codexClientMessageID(item); clientID != "" && (kind == "userMessage" || kind == "steeringUserMessage") {
@@ -685,12 +688,29 @@ func (p *nativeProvider) setCodexToolOutput(entry M, parts []M, mcp bool) {
 	}
 }
 
+type codexChildLoad struct{ session, thread string }
+
 func (p *nativeProvider) trackCodexChild(sid, thread, card string) {
 	if thread == "" || thread == p.codexRootThread(sid) {
 		return
 	}
 	p.bindCodexChild(sid, thread, card, false)
-	go p.loadCodexChild(sid, thread, card)
+	key := codexChildLoad{sid, thread}
+	p.mu.Lock()
+	if p.closed || p.codexChildLoads[key] {
+		p.mu.Unlock()
+		return
+	}
+	p.codexChildLoads[key] = true
+	p.mu.Unlock()
+	go func() {
+		defer func() {
+			p.mu.Lock()
+			delete(p.codexChildLoads, key)
+			p.mu.Unlock()
+		}()
+		p.loadCodexChild(sid, thread, card)
+	}()
 }
 
 func (p *nativeProvider) bindCodexChild(sid, thread, card string, keepCard bool) string {
@@ -716,15 +736,34 @@ func (p *nativeProvider) loadCodexChild(sid, thread, card string) {
 	if w == nil {
 		return
 	}
-	if history, err := w.readCodexThread(ctx, thread, true); err == nil {
-		p.replayCodexManagedTurns(sid, thread, card, providerRows(history["turns"]))
+	// Child history shares the parent's connection. Page it too, so one
+	// large child cannot disconnect every pending request on the wire.
+	select {
+	case p.codexChildSlots <- struct{}{}:
+		defer func() { <-p.codexChildSlots }()
+	case <-w.done:
+		return
+	case <-ctx.Done():
+		return
 	}
+	_, _ = p.replayCodexHistory(ctx, sid, thread, card)
 }
 
 func (p *nativeProvider) replayCodexManagedTurns(sid, thread, parent string, turns []M) {
+	defer p.store.batchHistoryEvents(sid)()
+	var order codexHistoryOrder
+	var completedItems []M
 	replayCodexTurns(turns, false, false, func(item M, completed bool) {
 		p.codexManagedItem(sid, thread, parent, item, completed)
+		if parent == "" {
+			order.add(item)
+		}
+		if completed {
+			completedItems = append(completedItems, item)
+		}
 	})
+	p.store.retireCodexInlineQuestionsFromHistory(sid, parent, completedItems)
+	order.reconcile(p.store, sid)
 }
 
 func replayCodexTurns(turns []M, desktop, itemCompletion bool, apply func(M, bool)) {

@@ -139,7 +139,7 @@ func (s *Store) repairClaudeAssistantLocked(sid string, rec *Record, identities 
 			for _, id := range [...]string{identity.id, identity.legacyID, identity.localID} {
 				candidate := group.byID[id]
 				if candidate != nil && (identity.kind == "tool" && id == identity.id || identity.matchesContent(candidate)) {
-					entry = clone(candidate)
+					entry = snapshotMap(candidate)
 					break
 				}
 			}

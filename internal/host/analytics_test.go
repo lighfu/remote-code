@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -92,6 +93,87 @@ func TestAnalyticsRawLineLimitIncludesUnfinishedPrefix(t *testing.T) {
 		if string(line) != tc.want || consumed != int64(len(tc.last)) || gotErr != tc.err {
 			t.Fatalf("suffix %q = %q, %d, %v", tc.last, line, consumed, err)
 		}
+	}
+}
+
+func TestAnalyticsSkipsOversizedRowAcrossAppends(t *testing.T) {
+	var s analyticsState
+	const usage = `{"type":"token_usage_record","payload":{"model":"custom","usage":{"input_tokens":10}}}` + "\n"
+	config := M{"codexPrices": M{"custom": M{"input": 1}}}
+	appendText := func(text string) {
+		t.Helper()
+		end := s.offset + int64(len(text))
+		if got, err := s.readUntil("codex", strings.NewReader(text), end, config); err != nil || got != end {
+			t.Fatalf("cursor = %d, want %d, error = %v", got, end, err)
+		}
+	}
+	appendText(usage)
+	// Simulate a partial row already at the limit without copying a 32 MiB fixture.
+	s.rest = make([]byte, 32<<20)
+	s.offset += int64(len(s.rest))
+	appendText(strings.Repeat("x", 150<<10))
+	if len(s.rest) != 0 || !s.skipping || s.count != 1 {
+		t.Fatal("oversized row retained its contents or discarded earlier usage")
+	}
+	appendText("more")
+	appendText(usage + usage) // The first JSON object is part of the skipped row.
+	stats, _ := s.result(s.offset)
+	if s.skipping || s.count != 2 || s.input != 20 || !B(stats, "partial") || !B(stats, "savedPartial") {
+		t.Fatalf("incorrect usage after the oversized row: %v", stats)
+	}
+	s.resetTranscript()
+	appendText(usage)
+	stats, _ = s.result(s.offset)
+	if s.count != 1 || B(stats, "partial") || B(stats, "savedPartial") {
+		t.Fatalf("skipped row affected the replacement transcript: %v", stats)
+	}
+}
+
+func TestAnalyticsOversizedLineDrainsThroughNewline(t *testing.T) {
+	reader := bufio.NewReaderSize(strings.NewReader(strings.Repeat("x", 96)+"\nnext\n"), 16)
+	line, n, err := readLogLineWithPrefix(reader, nil, -1, 32)
+	if err == nil || line != nil || n != 97 {
+		t.Fatalf("oversized line = %q, consumed = %d, error = %v", line, n, err)
+	}
+	if line, _, err = readLogLine(reader, -1); err != nil || string(line) != "next\n" {
+		t.Fatalf("following line = %q, error = %v", line, err)
+	}
+}
+
+func TestClaudeAnalyticsProjectionMatchesFullRecords(t *testing.T) {
+	rows := []string{
+		`{"type":"assistant","timestamp":"2026-12-07T12:00:00Z","uuid":"assistant","message":{"id":"msg","model":"test","usage":{"input_tokens":100,"output_tokens":20},"content":[{"type":"text","text":"test"},{"type":"tool_use","id":"task","name":"TaskCreate","input":{"subject":"Check"}}]}}`,
+		`{"type":"user","timestamp":"2026-12-07T12:00:01Z","message":{"content":[{"type":"tool_result","tool_use_id":"other","content":"ignored"},{"type":"tool_result","tool_use_id":"task","content":"Task #1 created"}]}}`,
+		`{"type":"assistant","isSidechain":true,"agentId":"another","message":{"id":"msg","content":[{"type":"tool_use","id":"side","name":"TaskUpdate","input":{"taskId":"1","status":"completed"}}],"usage":{"output_tokens":30}}}`,
+		`{"type":"assistant","message":{"id":"msg","content":"legacy text","usage":{"output_tokens":35}}}`,
+		`{"type":"result","agentId":"selected","modelUsage":{"test":{"contextWindow":200000}}}`,
+	}
+	for _, agent := range []string{"", "selected"} {
+		fast, full := analyticsState{claudeAgent: agent}, analyticsState{claudeAgent: agent}
+		for _, line := range rows {
+			var row M
+			if err := json.Unmarshal([]byte(line), &row); err != nil {
+				t.Fatal(err)
+			}
+			fast.line("claude", []byte(line), nil)
+			full.lineRecord("claude", row, int64(len(line)), nil)
+			if !reflect.DeepEqual(fast.analyticsTranscript, full.analyticsTranscript) {
+				t.Fatal("usage or plan state diverged between structured projection and full decode")
+			}
+		}
+	}
+}
+
+func TestCompleteLogLinesReusesBufferAcrossFragmentedRows(t *testing.T) {
+	rows := []string{strings.Repeat("x", 100000), "short", strings.Repeat("y", 90000)}
+	data := strings.Join(rows, "\n") + "\nunfinished"
+	var received []string
+	var offset int64
+	reader := bufio.NewReaderSize(strings.NewReader(data), 4096)
+	if err := readCompleteLogLines(reader, &offset, -1, func(row []byte) {
+		received = append(received, string(bytes.TrimSuffix(row, []byte("\n"))))
+	}); err != nil || !reflect.DeepEqual(received, rows) || offset != int64(len(data)-len("unfinished")) {
+		t.Fatalf("fragmented log rows = %d, offset = %d, error = %v", len(received), offset, err)
 	}
 }
 

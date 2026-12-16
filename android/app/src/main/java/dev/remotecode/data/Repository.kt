@@ -471,8 +471,10 @@ class Repository(context: Context, private val scope: CoroutineScope) {
             }
             "entries_removed" -> {
                 if (!timelineSync.invalidate(sid, timelineRevision, obj.str("fromId"))) return
-                if (timelineSync[sid]?.value?.loaded == true || visibleSession.value == sid) {
-                    scope.launch { loadTimeline(sid) }
+                if (visibleSession.value == sid) {
+                    scope.launch {
+                        if (visibleSession.value == sid) loadTimeline(sid, expectedServer = source)
+                    }
                 }
             }
             "entry" -> {

@@ -7,7 +7,62 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
+
+func TestConsoleCachesDiscoveryButShowsInstallerProgress(t *testing.T) {
+	a := testApp(t)
+	path, lookups := "", 0
+	a.dependencyResolve = func(target string) (string, error) {
+		lookups++
+		if target == "codex" {
+			return path, nil
+		}
+		return "", os.ErrNotExist
+	}
+	c := attachConsole(a)
+	defer c.detach()
+	index := dependencyIndex("codex")
+	for range 10 {
+		if c.snapshot().Dependencies[index].Installed {
+			t.Fatal("missing executable reported as installed")
+		}
+	}
+	if lookups != len(dependencyNames) {
+		t.Fatalf("repeated redraws performed %d lookups", lookups)
+	}
+	if err := a.dependencies.begin(t.Context(), "codex"); err != nil {
+		t.Fatal(err)
+	}
+	a.dependencyRun = func(_ context.Context, _ string, progress func(string)) error {
+		progress("Downloading")
+		row := c.snapshot().Dependencies[index]
+		if row.Detail != "Downloading" || row.Status != "Installing..." || lookups != len(dependencyNames) {
+			t.Fatal("progress was stale or forced another executable search", row)
+		}
+		path = "installed.exe"
+		return nil
+	}
+	if err := a.runDependencyInstall(t.Context(), "codex"); err != nil {
+		t.Fatal(err)
+	}
+	if row := c.snapshot().Dependencies[index]; row.Path != path || !row.Installed {
+		t.Fatal("completed installation did not refresh the console", row)
+	}
+	path = "moved.exe"
+	api := a.dependencyState()["dependencies"].([]ConsoleDependency)
+	if api[index].Path != path || c.snapshot().Dependencies[index].Path == path {
+		t.Fatal("console cache leaked into the dependency API or expired early")
+	}
+	c.refresh()
+	if c.snapshot().Dependencies[index].Path != path {
+		t.Fatal("manual refresh did not invalidate the cache")
+	}
+	path = "new.exe"
+	if c.dependencySnapshot(time.Now().Add(time.Minute))[index].Path != path {
+		t.Fatal("periodic discovery did not check for external changes")
+	}
+}
 
 func TestConsoleRuntimeSnapshotAndPrivateLogs(t *testing.T) {
 	a := testApp(t)

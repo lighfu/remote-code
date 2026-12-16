@@ -50,7 +50,8 @@ class DesktopPreferencesTest {
         )
         val changed = DesktopPreferences(
             fps = 48, resolution = DesktopResolution.High, debugOverlay = true, capture = "dxgi", codec = "png",
-            touchpad = false, pointerSpeed = 2f, control = false, bitrateMbps = 55, graphMask = 3, manualBitrateMbps = 91,
+            touchpad = false, pointerSpeed = 2f, doublePointerSpeed = true, pointerGlide = true, control = false,
+            bitrateMbps = 55, graphMask = 3, manualBitrateMbps = 91,
             decodeColor = DesktopDecodeColor.Compact, decodeLatest = false, pixelated = false, fixedJpegQuality = true, jpegQuality = 77,
         )
         SettingsStore.writeDesktopPreferences(stored, changed, "previous")

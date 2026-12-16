@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
+	"os"
 	"reflect"
 	"strings"
 	"testing"
@@ -161,6 +163,45 @@ func TestCodexPromptUsesMatchedReceiptWithoutWaitingForRPCReply(t *testing.T) {
 				t.Fatalf("lost active conversation or recorded a false error: %v %v", got.Info, got.Entries)
 			}
 		})
+	}
+}
+
+func TestCodexWriterConflictLeavesMessageUnsentAndCanRetry(t *testing.T) {
+	store := providerTestStore(t)
+	p := NewProvider("codex", store, t.TempDir()).(*nativeProvider)
+	defer p.Close()
+	thread := NewID()
+	rec := store.Create(M{"provider": "codex", "externalId": thread, "status": "idle"})
+	sid := S(rec.Info, "id")
+	discoveries, starts := 0, 0
+	p.desktopClient().dial = func(context.Context) (net.Conn, error) {
+		discoveries++
+		return nil, os.ErrNotExist
+	}
+	busy := true
+	p.rpc = codexParityWire(func(method string, params M) (M, error) {
+		switch method {
+		case "thread/resume":
+			if busy {
+				return nil, fmt.Errorf("thread %s already has an active writer", thread)
+			}
+			return M{"thread": M{"id": thread}, "initialTurnsPage": M{"data": []M{}}}, nil
+		case "turn/start":
+			starts++
+			return M{"turn": M{"id": "turn"}}, nil
+		default:
+			return nil, fmt.Errorf("unexpected method: %s", method)
+		}
+	})
+	body := M{"text": "Follow up"}
+	_, err := p.Do(t.Context(), "send", rec, body)
+	if !errors.Is(err, errCodexWriterBusy) || starts != 0 || discoveries != 3 ||
+		p.session(sid) != nil || len(store.Get(sid).Entries) != 0 {
+		t.Fatalf("busy conversation sent or recorded a prompt: err=%v starts=%d lookups=%d", err, starts, discoveries)
+	}
+	busy = false
+	if _, err := p.Do(t.Context(), "send", rec, body); err != nil || starts != 1 {
+		t.Fatalf("could not retry after writer release: err=%v starts=%d", err, starts)
 	}
 }
 

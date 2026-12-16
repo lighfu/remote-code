@@ -219,9 +219,7 @@
     <string name="chat_context_sheet_039">組み込みツール（必要なときに読み込み）</string>
     <string name="chat_context_sheet_040">組み込みツール</string>
     <string name="chat_context_sheet_041">システムプロンプト</string>
-    <string name="chat_conversation_nav_001">次の自分の発言へ</string>
-    <string name="chat_conversation_nav_002">発言</string>
-    <string name="chat_conversation_nav_003">前の自分の発言へ</string>
+    <string name="chat_conversation_minimap">会話のミニマップ</string>
     <string name="chat_conversation_nav_004">（発言なし）</string>
     <string name="chat_copy">コピー</string>
     <string name="chat_entry_extras_001">まだファイルは変更されていません</string>
@@ -374,6 +372,8 @@
     <string name="chat_link_sheet_021">Web ページ</string>
     <string name="chat_loading">読み込み中…</string>
     <string name="chat_more">その他</string>
+    <string name="chat_fullscreen">全画面表示</string>
+    <string name="chat_exit_fullscreen">全画面表示を解除</string>
     <string name="chat_open">開く</string>
     <string name="chat_open_file">ファイルを開く</string>
     <string name="chat_plan_panel_001">まだ</string>

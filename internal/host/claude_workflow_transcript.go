@@ -102,9 +102,8 @@ func (a *App) claudeWorkflowAgentTranscript(sid, entryID string) ([]M, error) {
 }
 
 func (s *Store) claudeWorkflowAgentSelection(sid, entryID string) (string, claudeWorkflowAgentSource, bool) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	rec := s.records[sid]
+	rec, unlock := s.lockTimelineRead(sid)
+	defer unlock()
 	if rec == nil || S(rec.Info, "provider") != "claude" {
 		return "", claudeWorkflowAgentSource{}, false
 	}
@@ -347,10 +346,10 @@ func (m *claudeAgentMessageRing) entries() []M {
 }
 
 func (s *Store) claudeWorkflowAgentMessages(sid, entryID, prompt string) []M {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	rec, unlock := s.lockTimelineRead(sid)
+	defer unlock()
 	var messages claudeAgentMessageRing
-	if rec := s.records[sid]; rec != nil && S(rec.Info, "provider") == "claude" {
+	if rec != nil && S(rec.Info, "provider") == "claude" {
 		for _, entry := range rec.Entries {
 			if row := claudeStoredAgentRow(entry, entryID, claudeAgentTranscriptText, false); row != nil {
 				messages.add(row, false)

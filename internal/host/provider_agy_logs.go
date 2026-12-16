@@ -207,9 +207,9 @@ type agyTranscriptProjection struct {
 	pending  []string
 }
 
-func (p *agyTranscriptProjection) projectRootRows(external string, rows iter.Seq[M], seen map[string]bool) {
+func (p *agyTranscriptProjection) projectRootRows(external string, rows iter.Seq[M], seen *transcriptSeen) {
 	for row := range rows {
-		p.project(fmt.Sprintf("pc:%s:%.0f", external, N(row, "step_index")), row, p.hub != nil || seen[S(row, "_transcript_hash")])
+		p.project(fmt.Sprintf("pc:%s:%.0f", external, N(row, "step_index")), row, p.hub != nil || seen.contains(row))
 	}
 }
 

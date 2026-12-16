@@ -217,9 +217,7 @@
     <string name="chat_context_sheet_039">"Built-in tools (loaded on demand)"</string>
     <string name="chat_context_sheet_040">"Built-in tools"</string>
     <string name="chat_context_sheet_041">"System prompt"</string>
-    <string name="chat_conversation_nav_001">"Next message from you"</string>
-    <string name="chat_conversation_nav_002">"Message"</string>
-    <string name="chat_conversation_nav_003">"Previous message from you"</string>
+    <string name="chat_conversation_minimap">"Conversation minimap"</string>
     <string name="chat_conversation_nav_004">"(No messages)"</string>
     <string name="chat_copy">"Copy"</string>
     <string name="chat_entry_extras_001">"No files modified yet"</string>
@@ -369,6 +367,8 @@
     <string name="chat_link_sheet_021">"Web page"</string>
     <string name="chat_loading">"Loading…"</string>
     <string name="chat_more">"More"</string>
+    <string name="chat_fullscreen">"Full screen"</string>
+    <string name="chat_exit_fullscreen">"Exit full screen"</string>
     <string name="chat_open">"Open"</string>
     <string name="chat_open_file">"Open file"</string>
     <string name="chat_plan_panel_001">"Pending"</string>
@@ -1313,6 +1313,9 @@
     <string name="screen_settings_027">"Display thoughts"</string>
     <string name="screen_settings_028">"When enabled, file diffs and command outputs are shown in cards"</string>
     <string name="screen_settings_029">"Detailed tool display"</string>
+    <string name="settings_chat_scroll_style">Chat right edge</string>
+    <string name="settings_chat_scroll_minimap">Minimap</string>
+    <string name="settings_chat_scroll_classic">Classic scrollbar</string>
     <string name="screen_settings_030">"App"</string>
     <string name="screen_settings_031">"\nServer %1$s · %2$s"</string>
     <string name="screen_settings_032">"\nStarted "</string>

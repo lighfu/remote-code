@@ -374,6 +374,7 @@ private const val GlideReleasePauseMs = 70L
 internal class DesktopSurface(context: Context) : View(context) {
     var send: (DesktopInput, Boolean, DesktopPoint?) -> Boolean = { _, _, _ -> false }
     var discardPendingGlide: () -> DesktopGlideRollback? = { null }
+    var canGlide: () -> Boolean = { false }
     var onZoomChanged: (Float) -> Unit = {}
     var onFrameDrawn: () -> Unit = {}
     private var image: DesktopImage? = null
@@ -403,6 +404,7 @@ internal class DesktopSurface(context: Context) : View(context) {
     private var lastTrackedFinger: DesktopFinger? = null
     private var lastMotionAt = -1L
     private var glide: DesktopCursorGlide? = null
+    private var pointerGlide = false
     private var followedAt: Long? = null
     private val followTick = Runnable {
         val previous = followedAt
@@ -419,7 +421,7 @@ internal class DesktopSurface(context: Context) : View(context) {
         override fun run() {
             val motion = glide ?: return
             val delta = motion.advance(SystemClock.uptimeMillis())
-            if (delta != null && !dispatch(DesktopInput("moveBy", delta), gliding = true)) {
+            if (delta != null && canGlide() && !dispatch(DesktopInput("moveBy", delta), gliding = true)) {
                 stopCursorGlide()
                 return
             }
@@ -434,14 +436,16 @@ internal class DesktopSurface(context: Context) : View(context) {
     )
     private val touchpad get() = gestures.touchpad
 
-    fun configure(pixelated: Boolean, touchpad: Boolean, liveDrag: Boolean, pointerSpeed: Float) {
+    fun configure(pixelated: Boolean, touchpad: Boolean, liveDrag: Boolean, pointerSpeed: Float, pointerGlide: Boolean) {
         if (this.pixelated != pixelated) {
             this.pixelated = pixelated
             postInvalidateOnAnimation()
         }
         val speed = pointerSpeed.coerceIn(0.25f, 4f)
-        if (this.touchpad == touchpad && gestures.liveDrag == liveDrag && gestures.pointerSpeed == speed) return
+        if (this.touchpad == touchpad && gestures.liveDrag == liveDrag && gestures.pointerSpeed == speed &&
+            this.pointerGlide == pointerGlide) return
         stopMotion()
+        this.pointerGlide = pointerGlide
         if (this.touchpad != touchpad) {
             gestures.touchpad = touchpad
             followingPointer = touchpad
@@ -705,7 +709,7 @@ internal class DesktopSurface(context: Context) : View(context) {
             MotionEvent.ACTION_DOWN -> {
                 stopMotion()
                 val finger = event.finger(0)
-                if (touchpad && event.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER) {
+                if (pointerGlide && touchpad && event.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER) {
                     velocityTracker = VelocityTracker.obtain().also { it.addMovement(event) }
                     lastTrackedFinger = finger
                 }
@@ -742,6 +746,7 @@ internal class DesktopSurface(context: Context) : View(context) {
         cancelGestures()
         send = { _, _, _ -> false }
         discardPendingGlide = { null }
+        canGlide = { false }
         onZoomChanged = {}
         onFrameDrawn = {}
         image = null

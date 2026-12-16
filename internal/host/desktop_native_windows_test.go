@@ -175,8 +175,8 @@ func TestDesktopExplicitJPEGQualityOnKeyframeAndPatch(t *testing.T) {
 		raw := make([]byte, width*height*4)
 		s := desktopRegionState{}
 		frame := desktopFrame{layout: "layout", capture: "dxgi"}
-		for _, area := range []image.Rectangle{full, image.Rect(128, 0, 256, 128)} {
-			paintDesktopTestRect(raw, size, area, byte(area.Min.X))
+		for i, area := range []image.Rectangle{full, image.Rect(128, 0, 256, 128), image.Rect(0, 128, width, height)} {
+			paintDesktopTestRect(raw, size, area, byte(59*i))
 			fresh := s.begin(size, &frame, opts.previousETag)
 			s.update(raw[(area.Min.Y*width+area.Min.X)*4:], width*4, area, fresh)
 			if err := encodeDesktopUpdate(&s, fresh, &frame, opts); err != nil {

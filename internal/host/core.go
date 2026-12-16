@@ -17,7 +17,7 @@ import (
 	"time"
 )
 
-var Version = "0.19.110"
+var Version = "0.20.17"
 
 type M = map[string]any
 
@@ -154,7 +154,14 @@ func decodeJSON[T any](raw []byte, err error) (T, error) {
 }
 
 func replaceFile(path, tempPattern string, data []byte, mode os.FileMode) error {
-	name, err := writeTempFile(filepath.Dir(path), tempPattern, data, mode)
+	return replaceFileWith(path, tempPattern, mode, func(w io.Writer) error {
+		_, err := w.Write(data)
+		return err
+	})
+}
+
+func replaceFileWith(path, tempPattern string, mode os.FileMode, write func(io.Writer) error) error {
+	name, err := writeTempFileWith(filepath.Dir(path), tempPattern, mode, write)
 	if err != nil {
 		return err
 	}
@@ -163,12 +170,19 @@ func replaceFile(path, tempPattern string, data []byte, mode os.FileMode) error 
 }
 
 func writeTempFile(dir, pattern string, data []byte, mode os.FileMode) (string, error) {
+	return writeTempFileWith(dir, pattern, mode, func(w io.Writer) error {
+		_, err := w.Write(data)
+		return err
+	})
+}
+
+func writeTempFileWith(dir, pattern string, mode os.FileMode, write func(io.Writer) error) (string, error) {
 	f, err := os.CreateTemp(dir, pattern)
 	if err != nil {
 		return "", err
 	}
 	if err = f.Chmod(mode); err == nil {
-		_, err = f.Write(data)
+		err = write(f)
 	}
 	if err == nil {
 		err = f.Sync()
@@ -220,6 +234,7 @@ type App struct {
 	historyImports    sync.Map
 	fx                fxRates
 	analyticsBusy     sync.Map
+	analyticsStartup  sync.Map
 	detailMu          sync.Mutex
 	pendingDetails    map[string]detailChange
 	requestMu         sync.Mutex
@@ -248,8 +263,12 @@ func NewApp(dataDir string) (*App, error) {
 	if err != nil {
 		return nil, err
 	}
+	return newApp(abs, c)
+}
+
+func newApp(abs string, c Config) (*App, error) {
 	for _, dir := range []string{abs, filepath.Join(abs, "sessions"), filepath.Join(abs, "uploads")} {
-		if err = os.MkdirAll(dir, 0700); err != nil {
+		if err := os.MkdirAll(dir, 0700); err != nil {
 			return nil, err
 		}
 	}
@@ -316,7 +335,12 @@ func (a *App) Close() error {
 			}
 		}
 		a.tasks.Wait()
-		result = errors.Join(result, a.Store.Close())
+		a.saveAnalyticsStartup()
+		if err := a.Store.Close(); err != nil {
+			result = errors.Join(result, err)
+		} else if p, ok := a.Providers["claude"].(*nativeProvider); ok {
+			p.saveClaudeWatches()
+		}
 		a.apk.mu.Lock()
 		a.apk.catalog, a.apk.lastCheck, a.apk.refreshing = nil, time.Time{}, false
 		a.apk.mu.Unlock()

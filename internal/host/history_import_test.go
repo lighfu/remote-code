@@ -4,12 +4,123 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestPendingCodexHistoryOpensFromLocalMessagesDuringImport(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("CODEX_HOME", home)
+	thread := NewID()
+	path := writeCodexAgentRolloutTest(t, home, thread, rollTestHeader(thread, "", "", "", 0),
+		rollTestRow("event_msg", 2, M{"type": "item_completed", "thread_id": thread, "turn_id": "t",
+			"item": M{"type": "AgentMessage", "id": "last", "content": []M{{"type": "Text", "text": "Recent reply"}}}}))
+	// A compaction in progress can occupy the whole activity scan window.
+	if err := os.Truncate(path, codexRolloutReadLimit+4096); err != nil {
+		t.Fatal(err)
+	}
+	a := testApp(t)
+	a.Providers["codex"] = NewProvider("codex", a.Store, a.DataDir)
+	rec, _ := a.Store.findOrCreateHistory(M{"provider": "codex", "externalId": thread})
+	id := S(rec.Info, "id")
+	flight := &historyImportFlight{done: make(chan struct{})}
+	a.historyImports.Store(id, flight)
+	defer close(flight.done)
+	for _, method := range []string{"GET", "POST"} {
+		result := make(chan *httptest.ResponseRecorder, 1)
+		go func() {
+			if method == "GET" {
+				result <- testRequest(a, method, "/api/sessions/"+id+"?limit=600", "")
+			} else {
+				result <- testRequest(a, method, "/api/history/codex/import", `{"externalId":"`+thread+`"}`)
+			}
+		}()
+		select {
+		case w := <-result:
+			if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "Recent reply") {
+				t.Fatalf("%s did not return the preview: %d %s", method, w.Code, w.Body)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("%s waited for the full replay", method)
+		}
+	}
+	if got := a.Store.Get(id); !historyImportPending(got) || len(got.Entries) != 1 || B(got.Info, "live") {
+		t.Fatalf("preview changed ownership or completed the import: %v", got)
+	}
+}
+
+func TestSessionReturnsSavedHistoryWhileImportIsBlocked(t *testing.T) {
+	a := testApp(t)
+	rec, _ := a.Store.findOrCreateHistory(M{"provider": "codex", "externalId": "external"})
+	id := S(rec.Info, "id")
+	a.Store.Add(id, M{"kind": "assistant", "text": "Already stored"})
+	started, release := make(chan struct{}), make(chan struct{})
+	defer close(release)
+	a.Providers["codex"].(*fakeProvider).loadHistory = func(ctx context.Context, _ *Record) error {
+		close(started)
+		select {
+		case <-release:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	path := "/api/sessions/" + id
+	for range 2 {
+		result := make(chan *httptest.ResponseRecorder, 1)
+		go func() { result <- testRequest(a, "GET", path, "") }()
+		select {
+		case w := <-result:
+			if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "Already stored") {
+				t.Fatalf("saved history unavailable: %d %s", w.Code, w.Body)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("saved history waited for the provider")
+		}
+	}
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("background retry did not start")
+	}
+}
+
+func TestSavedTimelineRefreshDoesNotImmediatelyRepeatFailedImport(t *testing.T) {
+	a := testApp(t)
+	rec, _ := a.Store.findOrCreateHistory(M{"provider": "codex", "externalId": "external"})
+	id := S(rec.Info, "id")
+	a.Store.Add(id, M{"kind": "assistant", "text": "Already stored"})
+	provider := a.Providers["codex"].(*fakeProvider)
+	attempts := 0
+	provider.loadHistory = func(context.Context, *Record) error {
+		attempts++
+		if attempts == 1 {
+			return errors.New("provider offline")
+		}
+		return nil
+	}
+	first := a.startHistoryImport(id, nil, true)
+	<-first.done
+	if first.err == nil {
+		t.Fatal("test import succeeded unexpectedly")
+	}
+	for range 5 {
+		response := testRequest(a, "GET", "/api/sessions/"+id, "")
+		if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), "Already stored") {
+			t.Fatal("saved history unavailable during recovery")
+		}
+	}
+	if next := a.startHistoryImport(id, nil, true); next != first {
+		t.Fatal("timeline refresh immediately restarted history recovery")
+	}
+	if err := a.resumeHistoryImport(t.Context(), id, nil); err != nil || attempts != 2 || historyImportPending(a.Store.Get(id)) {
+		t.Fatalf("explicit recovery failed: attempts %d, error %v", attempts, err)
+	}
+}
 
 func TestSessionRecoversLegacyHistoryImport(t *testing.T) {
 	a := testApp(t)

@@ -22,9 +22,9 @@ func (p *nativeProvider) sendClaudeRemoteUser(ctx context.Context, sid string, w
 }
 
 func (s *Store) claudeRemoteLastResult(sid string) string {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return lastClaudeRemoteResult(s.records[sid])
+	rec, unlock := s.lockTimelineRead(sid)
+	defer unlock()
+	return lastClaudeRemoteResult(rec)
 }
 
 func lastClaudeRemoteResult(rec *Record) string {

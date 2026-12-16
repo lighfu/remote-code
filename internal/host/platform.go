@@ -367,18 +367,20 @@ func RegisterPlatform(a *App, mux *http.ServeMux) {
 		return info, nil
 	})
 	serve := func(w http.ResponseWriter, r *http.Request) {
-		info := platformAPK(a)
-		if info == nil {
+		entry := platformAPKEntry(a)
+		file := entry.openAPK()
+		if file == nil {
 			http.Error(w, "Published Android APK is not available", 503)
 			return
 		}
+		defer file.Close()
 		w.Header().Set("Content-Type", "application/vnd.android.package-archive")
-		w.Header().Set("X-APK-SHA256", S(info, "sha256"))
+		w.Header().Set("X-APK-SHA256", S(entry.info, "sha256"))
 		w.Header().Set("Cache-Control", "private, no-cache")
 		if strings.HasPrefix(r.URL.Path, "/dl/") {
 			w.Header().Set("Content-Disposition", `attachment; filename="remote-code.apk"`)
 		}
-		http.ServeFile(w, r, S(info, "path"))
+		http.ServeContent(w, r, "remote-code.apk", entry.file.ModTime(), file)
 	}
 	mux.HandleFunc("GET /api/app/apk", serve)
 	mux.HandleFunc("GET /dl/{key}/remote-code.apk", func(w http.ResponseWriter, r *http.Request) {

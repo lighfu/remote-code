@@ -567,6 +567,9 @@
     <string name="screen_settings_027">"思考の表示"</string>
     <string name="screen_settings_028">"オンにすると、ファイルの差分やコマンドの出力をカードに出します"</string>
     <string name="screen_settings_029">"ツールの詳しい表示"</string>
+    <string name="settings_chat_scroll_style">チャット右端の表示</string>
+    <string name="settings_chat_scroll_minimap">ミニマップ</string>
+    <string name="settings_chat_scroll_classic">従来のスクロールバー</string>
     <string name="screen_settings_030">"アプリ"</string>
     <string name="screen_settings_031">"\nサーバー %1$s · %2$s"</string>
     <string name="screen_settings_032">"\n起動 "</string>

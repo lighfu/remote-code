@@ -136,14 +136,19 @@ func (s *Store) repairClaudeSkillsLocked(sid string, rec *Record, injected []M) 
 	}
 }
 
+func hasLegacyClaudeSkill(rec *Record) bool {
+	return slices.ContainsFunc(rec.Entries, func(entry M) bool {
+		if S(entry, "kind") != "user" || S(entry, "title") != "From PC" {
+			return false
+		}
+		_, _, skill := claudeSkillDirectory(S(entry, "text"))
+		return skill
+	})
+}
+
 // Replay older live Skill renderings before looking for unresolved task cards.
 func (p *nativeProvider) repairLoadedClaudeHistory() {
-	p.repairClaudeHistoryWhere(func(rec *Record) bool {
-		return slices.ContainsFunc(rec.Entries, func(entry M) bool {
-			_, _, skill := claudeSkillDirectory(S(entry, "text"))
-			return skill && S(entry, "kind") == "user" && S(entry, "title") == "From PC"
-		})
-	}, func(rec *Record, path string) {
+	p.repairClaudeHistoryWhere(hasLegacyClaudeSkill, func(rec *Record, path string) {
 		if err := p.readTranscript(rec, path); err != nil {
 			consoleLogf("[claude] Skill history repair deferred: %v", err)
 		}
@@ -159,10 +164,14 @@ func (p *nativeProvider) repairClaudeHistoryWhere(needed func(*Record) bool, rep
 		if S(info, "provider") != "claude" || external == "" {
 			continue
 		}
-		rec := p.store.Get(S(info, "id"))
-		if rec != nil && needed(rec) {
+		// The preceding bulk wrap-up pass leaves only checked files deferred.
+		p.store.mu.RLock()
+		rec := p.store.records[S(info, "id")]
+		needsRepair := rec != nil && needed(rec)
+		p.store.mu.RUnlock()
+		if needsRepair {
 			if path := p.transcriptPath(external); path != "" {
-				repair(rec, path)
+				repair(&Record{Info: info}, path)
 			}
 		}
 	}

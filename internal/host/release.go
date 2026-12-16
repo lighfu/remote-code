@@ -192,9 +192,12 @@ type releaseAPKState struct {
 
 type releaseAPKCatalogEntry struct {
 	metadata, file os.FileInfo
+	metadataChange int64
 	manifest       M
+	manifestDigest string
 	path           string
 	info           M
+	verified       startupFileStamp
 }
 
 type apkCatalogFormat uint8
@@ -224,7 +227,7 @@ func readReleaseAPK(path string, stat os.FileInfo, manifest M) (M, error) {
 		}
 	}
 	apk, _ := manifest["apk"].(map[string]any)
-	if apk != nil && stat.Size() != int64(N(apk, "bytes")) {
+	if apk != nil && float64(stat.Size()) != N(apk, "bytes") {
 		return nil, errors.New("APK size mismatch")
 	}
 	digest, err := releaseFileDigest(path, stat)
@@ -234,7 +237,11 @@ func readReleaseAPK(path string, stat os.FileInfo, manifest M) (M, error) {
 	if apk != nil && digest != S(apk, "sha256") {
 		return nil, errors.New("APK SHA-256 mismatch")
 	}
-	return M{"path": path, "sha256": digest, "size": stat.Size(), "builtAt": stat.ModTime().UnixMilli(), "versionName": manifest["versionName"], "versionCode": manifest["versionCode"]}, nil
+	return releaseAPKInfo(path, stat, manifest, digest), nil
+}
+
+func releaseAPKInfo(path string, stat os.FileInfo, manifest M, digest string) M {
+	return M{"path": path, "sha256": digest, "size": stat.Size(), "builtAt": stat.ModTime().UnixMilli(), "versionName": manifest["versionName"], "versionCode": manifest["versionCode"]}
 }
 
 func releaseFileDigest(path string, stat os.FileInfo) (string, error) {
@@ -259,38 +266,39 @@ func releaseFileDigest(path string, stat os.FileInfo) (string, error) {
 	return hex.EncodeToString(digest.Sum(nil)), nil
 }
 
-func (s *releaseAPKState) catalogAPK(pointer string, format apkCatalogFormat) M {
+func (s *releaseAPKState) catalogAPK(pointer string, format apkCatalogFormat, cache *App) releaseAPKCatalogEntry {
 	key := apkCatalogKey{path: pointer, format: format}
 	metadata := releaseSizedFile(pointer, releaseMetadataLimit)
 	if metadata == nil {
 		delete(s.catalog, key)
-		return nil
+		return releaseAPKCatalogEntry{}
 	}
 	entry := s.catalog[key]
-	if !sameReleaseFile(entry.metadata, metadata) {
-		manifest, name := format.read(pointer)
-		entry = releaseAPKCatalogEntry{metadata: metadata, manifest: manifest, path: filepath.Join(filepath.Dir(pointer), name)}
+	change := releaseChangeTime(pointer, metadata)
+	if !sameReleaseFile(entry.metadata, metadata) || change != entry.metadataChange {
+		entry = releaseAPKCatalogEntry{metadata: metadata, metadataChange: change}
+		if raw, err := os.ReadFile(pointer); err == nil && len(raw) <= releaseMetadataLimit {
+			manifest, name := format.parse(raw)
+			entry.manifest, entry.manifestDigest = manifest, fileDigest(raw)
+			entry.path = filepath.Join(filepath.Dir(pointer), name)
+		}
 	}
 	if entry.manifest != nil {
 		stat := releaseSizedFile(entry.path, releaseAPKLimit)
 		if stat == nil {
 			entry.file, entry.info = nil, nil
-		} else if !sameReleaseFile(entry.file, stat) {
+		} else if !sameReleaseFile(entry.file, stat) || entry.verified.Changed > 0 && releaseChangeTime(entry.path, stat) != entry.verified.Changed {
 			entry.file = stat
-			entry.info, _ = readReleaseAPK(entry.path, stat, entry.manifest)
+			entry.verifyAPK(cache)
 		}
 	}
 	if format != gradleMetadataAPK || entry.info != nil {
 		s.catalog[key] = entry
 	}
-	return entry.info
+	return entry
 }
 
-func (format apkCatalogFormat) read(path string) (M, string) {
-	raw, err := os.ReadFile(path)
-	if err != nil || len(raw) > releaseMetadataLimit {
-		return nil, ""
-	}
+func (format apkCatalogFormat) parse(raw []byte) (M, string) {
 	if format == gradleMetadataAPK {
 		return gradleAPK(raw)
 	}
@@ -373,6 +381,10 @@ func releaseSourceAPKDir() string {
 }
 
 func platformAPK(a *App) M {
+	return clone(platformAPKEntry(a).info)
+}
+
+func platformAPKEntry(a *App) releaseAPKCatalogEntry {
 	s := &a.apk
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -382,23 +394,23 @@ func platformAPK(a *App) M {
 		exe, _ := os.Executable()
 		s.bundleManifest = filepath.Join(filepath.Dir(exe), "android", "remote-code-android.json")
 	}
-	best := s.catalogAPK(s.bundleManifest, releaseManifestAPK)
-	consider := func(info M) {
-		if info != nil && (best == nil || N(info, "versionCode") >= N(best, "versionCode")) {
-			best = info
+	best := s.catalogAPK(s.bundleManifest, releaseManifestAPK, a)
+	consider := func(entry releaseAPKCatalogEntry) {
+		if entry.info != nil && (best.info == nil || N(entry.info, "versionCode") >= N(best.info, "versionCode")) {
+			best = entry
 		}
 	}
 	if dir, err := releaseAPKCache(a.DataDir, false); err == nil {
-		consider(s.catalogAPK(filepath.Join(dir, "current.json"), legacyManifestAPK))
-		consider(s.catalogAPK(filepath.Join(dir, "remote-code-android.json"), releaseManifestAPK))
+		consider(s.catalogAPK(filepath.Join(dir, "current.json"), legacyManifestAPK, a))
+		consider(s.catalogAPK(filepath.Join(dir, "remote-code-android.json"), releaseManifestAPK, a))
 	}
 	if manifest := os.Getenv("REMOTE_CODE_APK_MANIFEST"); manifest != "" {
-		consider(s.catalogAPK(manifest, releaseManifestAPK))
+		consider(s.catalogAPK(manifest, releaseManifestAPK, nil))
 	}
 	if s.sourceDir != "" && releaseMatchesCanonicalPath(s.sourceDir) {
-		consider(s.catalogAPK(filepath.Join(s.sourceDir, "output-metadata.json"), gradleMetadataAPK))
+		consider(s.catalogAPK(filepath.Join(s.sourceDir, "output-metadata.json"), gradleMetadataAPK, a))
 	}
-	return clone(best)
+	return best
 }
 func platformAppUpdates(ctx context.Context, a *App) {
 	pollAtInterval(ctx.Done(), 15*time.Minute, true, func(bool) bool {

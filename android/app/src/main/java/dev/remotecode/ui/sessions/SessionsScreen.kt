@@ -17,18 +17,24 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Archive
@@ -213,7 +219,7 @@ fun SessionsScreen(
     }
 
     val showBackgroundCommands = settings?.showBackgroundCommands == true && conn is ConnState.Connected
-    fun isActive(s: SessionInfo) = s.isRunning || (showBackgroundCommands && s.isBackgroundCommandOnly)
+    fun isActive(s: SessionInfo) = s.showsRunning || (showBackgroundCommands && s.isBackgroundCommandOnly)
     val visible = sessions.filter { it.archived == showArchived && it.id !in pendingDelete }
     val (waiting, idle) = visible.partition { it.isWaiting }
     val (running, rest) = idle.partition(::isActive)
@@ -264,7 +270,7 @@ fun SessionsScreen(
             SegmentedRow(
                 s.title, index, count, onClick = { onOpen(s.id) }, onLongClick = { menuFor = s },
                 onLongClickLabel = appString(R.string.screen_sessions_034),
-                leadingContent = { ProviderBadge(s.provider, running = s.isRunning || backgroundCommandOnly, waiting = s.isWaiting) },
+                leadingContent = { ProviderBadge(s.provider, running = s.showsRunning || backgroundCommandOnly, waiting = s.isWaiting) },
                 overlineContent = if (s.cwd.isBlank()) null else {
                     { Text(shortPath(s.cwd), maxLines = 1, overflow = TextOverflow.Ellipsis) }
                 },
@@ -281,8 +287,8 @@ fun SessionsScreen(
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.primary,
                             )
-                            s.isRunning || s.status == "error" -> Text(
-                                statusLabel(s.status, s.pending),
+                            s.showsRunning || s.status == "error" -> Text(
+                                statusLabel(if (s.showsRunning) "running" else s.status, s.pending),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = if (s.status == "error") MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
                             )
@@ -375,23 +381,23 @@ fun SessionsScreen(
         var tab by rememberSaveable { mutableStateOf(prefs.getString("tab", "history") ?: "history") }
         val showHistory = tab == "history" && !showArchived
         val listStates = rememberSaveableStateHolder()
-        val usageHeader: androidx.compose.foundation.lazy.LazyListScope.() -> Unit = {
-            if (!showArchived && conn is ConnState.Connected) {
-                item(key = "__usage") {
-                    UsageCards(
-                        usage,
-                        onOpenUsage = onOpenUsage,
-                        onRefresh = {
-                            repo.serverAt(serverIdentity)?.takeIf { it.token == displayedServer }?.let { target ->
-                                scope.launch { repo.refreshUsage(force = true, expectedServer = target) }
-                            }
-                        },
-                        modifier = Modifier.padding(bottom = 8.dp),
-                    )
-                }
-            }
+        val showUsage = !showArchived && conn is ConnState.Connected
+        val usageCards: @Composable (Modifier) -> Unit = { modifier ->
+            UsageCards(
+                usage,
+                onOpenUsage = onOpenUsage,
+                onRefresh = {
+                    repo.serverAt(serverIdentity)?.takeIf { it.token == displayedServer }?.let { target ->
+                        scope.launch { repo.refreshUsage(force = true, expectedServer = target) }
+                    }
+                },
+                modifier = modifier,
+            )
         }
-        Column(Modifier.padding(pad).fillMaxSize()) {
+        Column(
+            Modifier.padding(pad).fillMaxSize(),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
             dev.remotecode.ui.common.AppUpdateItem(
                 connected = conn is ConnState.Connected,
                 onlyWhenAvailable = true,
@@ -400,55 +406,75 @@ fun SessionsScreen(
             if (conn is ConnState.Failed || conn is ConnState.Idle) {
                 PairingCard((conn as? ConnState.Failed)?.message, onPairing = onPairing, onRetry = { repo.reconnectNow() })
             }
-            if (!showArchived) {
-                HomeTabs(tab, attention = waiting.size + running.size) {
-                    tab = it
-                    prefs.edit().putString("tab", it).apply()
+            BoxWithConstraints(Modifier.weight(1f).widthIn(max = 1440.dp).fillMaxWidth()) {
+                val showUsagePane = showUsage && maxWidth >= 960.dp
+                val usagePaneWidth = (maxWidth * 0.32f).coerceIn(340.dp, 440.dp)
+                val usageHeader: androidx.compose.foundation.lazy.LazyListScope.() -> Unit = {
+                    if (showUsage && !showUsagePane) {
+                        item(key = "__usage") { usageCards(Modifier.padding(bottom = 8.dp)) }
+                    }
                 }
-            }
-            if (showHistory) listStates.SaveableStateProvider("history") {
-                dev.remotecode.ui.history.HistoryContent(
-                    onOpen = onOpen,
-                    onOpenTerminal = onOpenTerminal,
-                    modifier = Modifier.weight(1f),
-                    reloadKey = conn is ConnState.Connected,
-                    header = {
-                        usageHeader()
-                        item(key = "__pc_history_heading") {
-                            SessionListHeading(R.string.screen_sessions_021)
-                        }
-                    },
-                )
-            } else listStates.SaveableStateProvider(if (showArchived) "archive" else "sessions") {
-                PullToRefreshBox(
-                    isRefreshing = refreshing,
-                    onRefresh = {
-                        refreshing = true
-                        scope.launchSnackbarRequest(snackbar, R.string.screen_sessions_022, onHandled = {
-                            if (conn !is ConnState.Connected) repo.reconnectNow()
-                            refreshing = false
-                        }) { repo.refreshSessions() }
-                    },
-                    modifier = Modifier.weight(1f).fillMaxSize(),
-                ) {
-                    LazyColumn(
-                        contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 120.dp),
-                        verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap),
-                        modifier = Modifier.fillMaxSize(),
-                    ) {
-                        usageHeader()
+                Row(Modifier.fillMaxSize()) {
+                    Column(Modifier.weight(1f).fillMaxHeight()) {
                         if (!showArchived) {
-                            item(key = "__app_conversations_heading") {
-                                SessionListHeading(R.string.screen_sessions_023)
+                            HomeTabs(tab, attention = waiting.size + running.size) {
+                                tab = it
+                                prefs.edit().putString("tab", it).apply()
                             }
                         }
-                        if (visible.isEmpty()) {
-                            item(key = "__empty") { EmptyState(conn, showArchived) }
-                        } else {
-                            section(appString(R.string.screen_sessions_024), waiting)
-                            section(appString(R.string.screen_sessions_025), running, showBackgroundCommands)
-                            section(if (waiting.isEmpty() && running.isEmpty()) null else appString(R.string.screen_sessions_026), rest)
+                        if (showHistory) listStates.SaveableStateProvider("history") {
+                            dev.remotecode.ui.history.HistoryContent(
+                                onOpen = onOpen,
+                                onOpenTerminal = onOpenTerminal,
+                                modifier = Modifier.weight(1f),
+                                reloadKey = conn is ConnState.Connected,
+                                header = {
+                                    usageHeader()
+                                    item(key = "__pc_history_heading") {
+                                        SessionListHeading(R.string.screen_sessions_021)
+                                    }
+                                },
+                            )
+                        } else listStates.SaveableStateProvider(if (showArchived) "archive" else "sessions") {
+                            PullToRefreshBox(
+                                isRefreshing = refreshing,
+                                onRefresh = {
+                                    refreshing = true
+                                    scope.launchSnackbarRequest(snackbar, R.string.screen_sessions_022, onHandled = {
+                                        if (conn !is ConnState.Connected) repo.reconnectNow()
+                                        refreshing = false
+                                    }) { repo.refreshSessions() }
+                                },
+                                modifier = Modifier.weight(1f).fillMaxSize(),
+                            ) {
+                                LazyColumn(
+                                    contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 120.dp),
+                                    verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap),
+                                    modifier = Modifier.fillMaxSize(),
+                                ) {
+                                    usageHeader()
+                                    if (!showArchived) {
+                                        item(key = "__app_conversations_heading") {
+                                            SessionListHeading(R.string.screen_sessions_023)
+                                        }
+                                    }
+                                    if (visible.isEmpty()) {
+                                        item(key = "__empty") { EmptyState(conn, showArchived) }
+                                    } else {
+                                        section(appString(R.string.screen_sessions_024), waiting)
+                                        section(appString(R.string.screen_sessions_025), running, showBackgroundCommands)
+                                        section(if (waiting.isEmpty() && running.isEmpty()) null else appString(R.string.screen_sessions_026), rest)
+                                    }
+                                }
+                            }
                         }
+                    }
+                    if (showUsagePane) {
+                        usageCards(
+                            Modifier.width(usagePaneWidth).fillMaxHeight()
+                                .verticalScroll(rememberScrollState())
+                                .padding(start = 4.dp, end = 12.dp, top = 4.dp, bottom = 120.dp),
+                        )
                     }
                 }
             }
@@ -470,7 +496,7 @@ fun SessionsScreen(
         ModalBottomSheet(modifier = dev.remotecode.ui.common.hapticArea(), onDismissRequest = { menuFor = null }) {
             Column(Modifier.padding(bottom = 24.dp)) {
                 Row(Modifier.padding(horizontal = 24.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    ProviderBadge(s.provider, running = s.isRunning, waiting = s.isWaiting, size = 40.dp)
+                    ProviderBadge(s.provider, running = s.showsRunning, waiting = s.isWaiting, size = 40.dp)
                     Spacer(Modifier.size(14.dp))
                     Column {
                         Text(s.title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)

@@ -36,8 +36,10 @@ data class SessionInfo(
     val pending: Int = 0,
     val archived: Boolean = false,
     val backgroundCommandCount: Int = 0,
+    val pcTurnActive: Boolean = false,
 ) {
     val isRunning get() = status == "running"
+    val showsRunning get() = isRunning || (!live && pcTurnActive)
     val isWaiting get() = status == "waiting" || pending > 0
     val isBackgroundCommandOnly get() = backgroundCommandCount > 0 && !isRunning && !isWaiting
     val fastModeActive get() = fastMode == true && fastModeState != "off"

@@ -9,9 +9,9 @@ import (
 )
 
 func (s *Store) claudeSentVideos(sessionID, entryID string) []string {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if record := s.records[sessionID]; record != nil {
+	record, unlock := s.lockTimelineRead(sessionID)
+	defer unlock()
+	if record != nil {
 		for _, entry := range record.Entries {
 			if S(entry, "id") == entryID && strings.EqualFold(S(entry, "tool"), "SendUserFile") {
 				return append([]string(nil), providerAnswerList(entry["videos"])...)

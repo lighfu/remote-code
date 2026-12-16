@@ -5,7 +5,41 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
+
+func TestCodexChildHistoryCoalescesRepeatedActivity(t *testing.T) {
+	store := providerTestStore(t)
+	p := NewProvider("codex", store, t.TempDir()).(*nativeProvider)
+	defer p.Close()
+	sid := S(store.Create(M{"provider": "codex", "externalId": "root"}).Info, "id")
+	requests := make(chan string, 4)
+	release := make(chan struct{})
+	p.rpc = codexParityWire(func(method string, _ M) (M, error) {
+		requests <- method
+		<-release
+		return M{"thread": M{"turns": []M{{"status": "completed", "items": []M{{"id": "reply", "type": "agentMessage", "text": "Child reply"}}}}}}, nil
+	})
+	p.trackCodexChild(sid, "child", "card")
+	select {
+	case <-requests:
+	case <-time.After(time.Second):
+		close(release)
+		t.Fatal("child history did not start")
+	}
+	for range 5 {
+		p.trackCodexChild(sid, "child", "card")
+	}
+	close(release)
+	pollAtInterval(t.Context().Done(), time.Millisecond, true, func(bool) bool {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		return len(p.codexChildLoads) != 0
+	})
+	if len(requests) != 0 || !store.hasEntry(sid, "reply") {
+		t.Fatal("repeated activity loaded the same history again or lost the child reply")
+	}
+}
 
 func TestCodexChildActivityKeepsRootRepliesAndCompletionInMainChat(t *testing.T) {
 	store := providerTestStore(t)

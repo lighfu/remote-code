@@ -217,9 +217,7 @@
     <string name="chat_context_sheet_039">"기본 도구(필요 시 로드)"</string>
     <string name="chat_context_sheet_040">"기본 도구"</string>
     <string name="chat_context_sheet_041">"시스템 프롬프트"</string>
-    <string name="chat_conversation_nav_001">"다음 내 발언으로"</string>
-    <string name="chat_conversation_nav_002">"발언"</string>
-    <string name="chat_conversation_nav_003">"이전 내 발언으로"</string>
+    <string name="chat_conversation_minimap">"대화 미니맵"</string>
     <string name="chat_conversation_nav_004">"(발언 없음)"</string>
     <string name="chat_copy">"복사"</string>
     <string name="chat_entry_extras_001">"아직 파일이 변경되지 않았습니다"</string>
@@ -369,6 +367,8 @@
     <string name="chat_link_sheet_021">"웹 페이지"</string>
     <string name="chat_loading">"로딩 중…"</string>
     <string name="chat_more">"더보기"</string>
+    <string name="chat_fullscreen">"전체 화면"</string>
+    <string name="chat_exit_fullscreen">"전체 화면 종료"</string>
     <string name="chat_open">"열기"</string>
     <string name="chat_open_file">"파일 열기"</string>
     <string name="chat_plan_panel_001">"대기 중"</string>
@@ -1313,6 +1313,9 @@
     <string name="screen_settings_027">"생각 과정 표시"</string>
     <string name="screen_settings_028">"켜면 파일 변경 내역과 명령어 출력을 카드 형태로 표시합니다"</string>
     <string name="screen_settings_029">"도구 상세 표시"</string>
+    <string name="settings_chat_scroll_style">채팅 오른쪽 표시</string>
+    <string name="settings_chat_scroll_minimap">미니맵</string>
+    <string name="settings_chat_scroll_classic">기존 스크롤바</string>
     <string name="screen_settings_030">"앱"</string>
     <string name="screen_settings_031">"\n서버 %1$s · %2$s"</string>
     <string name="screen_settings_032">"\n실행 시간 "</string>

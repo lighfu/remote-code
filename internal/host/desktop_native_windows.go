@@ -179,6 +179,10 @@ func desktopFrameSize(r image.Rectangle, highDetail bool) image.Point {
 	if highDetail {
 		longestEdge = 3200
 	}
+	return desktopFitEdge(r, longestEdge)
+}
+
+func desktopFitEdge(r image.Rectangle, longestEdge int) image.Point {
 	longest := max(r.Dx(), r.Dy())
 	if longest <= longestEdge {
 		return r.Size()
@@ -198,11 +202,17 @@ type desktopBitmapHeader struct {
 const desktopMaxNativePixels = 32 * 1024 * 1024
 
 func desktopRequestedSize(r image.Rectangle, options desktopFrameOptions) (image.Point, error) {
+	if options.maxEdge > 0 {
+		return desktopFitEdge(r, options.maxEdge), nil
+	}
 	if !options.native {
 		return desktopFrameSize(r, options.highDetail), nil
 	}
 	w, h := r.Dx(), r.Dy()
 	if w > 16384 || h > 16384 || w <= 0 || h <= 0 || int64(w)*int64(h) > desktopMaxNativePixels {
+		if options.rate != nil && options.rate.adaptive {
+			return desktopFitEdge(r, 3200), nil
+		}
 		return image.Point{}, &HTTPError{http.StatusRequestEntityTooLarge, fmt.Sprintf("Native desktop size %dx%d exceeds the limit (16384 pixels per edge and 32 megapixels). Choose a single display or High detail.", w, h)}
 	}
 	return r.Size(), nil
@@ -402,6 +412,7 @@ func finishDesktopFrame(frame *desktopFrame, options desktopFrameOptions, raw []
 func encodeDesktopUpdate(s *desktopRegionState, fresh bool, frame *desktopFrame, opts desktopFrameOptions) error {
 	sourceTag := frame.etag
 	pixels, size := s.pixels, s.size
+	preserve := true
 	if !fresh {
 		rects := s.changedRects()
 		if len(rects) == 0 {
@@ -412,29 +423,20 @@ func encodeDesktopUpdate(s *desktopRegionState, fresh bool, frame *desktopFrame,
 		regions, packedSize := packDesktopRegions(rects, size)
 		if len(regions) > 0 {
 			size = packedSize
-			needed := size.X * size.Y * 4
-			const maxCachedAtlas = 32 << 20
-			if needed > maxCachedAtlas {
-				pixels = make([]byte, needed)
-			} else {
-				if cap(s.atlas) < needed {
-					s.atlas = make([]byte, needed)
-				}
-				s.atlas = s.atlas[:needed]
-				pixels = s.atlas
-				if len(regions) > 1 {
-					// Padding between rectangles must never expose old screen pixels.
-					clear(pixels)
-				}
-			}
-			for _, r := range regions {
-				copyDesktopRect(pixels, size.X*4, r.source, s.pixels, s.size.X*4, r.dest, r.dest.Dy())
-			}
 			frame.regions, frame.baseETag = regions, opts.previousETag
+			region := regions[0].dest
+			if len(regions) == 1 && region.Dx() == s.size.X {
+				// A full-width strip already occupies contiguous rows.
+				stride := s.size.X * 4
+				pixels = s.pixels[region.Min.Y*stride : region.Max.Y*stride]
+			} else {
+				pixels = desktopRegionAtlas(s, size, regions)
+				preserve = false
+			}
 		}
 	}
 	var err error
-	frame.data, err = encodeDesktopPixels(pixels, size, opts, len(frame.regions) == 0)
+	frame.data, err = encodeDesktopPixels(pixels, size, opts, preserve)
 	if err != nil {
 		return err
 	}
@@ -443,6 +445,29 @@ func encodeDesktopUpdate(s *desktopRegionState, fresh bool, frame *desktopFrame,
 	s.sourceTag = sourceTag
 	frame.etag = s.tag
 	return nil
+}
+
+func desktopRegionAtlas(s *desktopRegionState, size image.Point, regions []desktopRegion) []byte {
+	needed := size.X * size.Y * 4
+	var pixels []byte
+	const maxCachedAtlas = 32 << 20
+	if needed > maxCachedAtlas {
+		pixels = make([]byte, needed)
+	} else {
+		if cap(s.atlas) < needed {
+			s.atlas = make([]byte, needed)
+		}
+		s.atlas = s.atlas[:needed]
+		pixels = s.atlas
+		if len(regions) > 1 {
+			// Padding between rectangles must never expose old screen pixels.
+			clear(pixels)
+		}
+	}
+	for _, r := range regions {
+		copyDesktopRect(pixels, size.X*4, r.source, s.pixels, s.size.X*4, r.dest, r.dest.Dy())
+	}
+	return pixels
 }
 
 func encodeDesktopPixels(raw []byte, size image.Point, options desktopFrameOptions, preserve bool) (data []byte, err error) {

@@ -171,23 +171,32 @@ func TestClaudeWatcherFollowsPCAgentActivity(t *testing.T) {
 
 func TestClaudeHistoryShowsPCAgentActivityWithCachedRows(t *testing.T) {
 	store := providerTestStore(t)
+	store.Create(M{"provider": "claude", "externalId": "first", "live": true, "watching": true, "status": "running"})
+	store.Create(M{"provider": "claude", "externalId": "second", "live": false, "status": "running"})
+	store.Create(M{"provider": "claude", "externalId": "local", "live": true, "status": "running"})
 	p := NewProvider("claude", store, t.TempDir()).(*nativeProvider)
-	p.history = []M{{"externalId": "first", "live": false, "running": false}, {"externalId": "second", "live": false, "running": false}}
+	p.history = []M{{"externalId": "first"}, {"externalId": "second"}, {"externalId": "local"}}
 	p.historyUntil = time.Now().Add(time.Minute)
 	p.claudePC.checked = time.Now()
 	for _, tc := range []struct {
 		status  string
 		running bool
-	}{{"running", true}, {"waiting", true}, {"idle", false}} {
+	}{{"running", true}, {"waiting", false}, {"idle", false}, {"", false}} {
 		p.claudePC.agents = map[string]claudePCAgent{"first": {status: tc.status}, "second": {status: tc.status}}
+		if tc.status == "" {
+			clear(p.claudePC.agents)
+		}
 		rows, err := p.listHistory(context.Background())
-		if err != nil || len(rows) != 2 {
+		if err != nil || len(rows) != 3 {
 			t.Fatalf("unexpected PC history: %v, %v", rows, err)
 		}
-		for _, row := range rows {
-			if !B(row, "live") || B(row, "running") != tc.running {
+		for _, row := range rows[:2] {
+			if B(row, "live") != (tc.status != "") || B(row, "running") != tc.running {
 				t.Fatalf("PC history does not reflect %q: %v", tc.status, row)
 			}
+		}
+		if !B(rows[2], "live") || !B(rows[2], "running") {
+			t.Fatalf("PC history lost a live app-managed turn: %v", rows[2])
 		}
 	}
 }

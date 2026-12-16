@@ -2,6 +2,7 @@ package host
 
 import (
 	"cmp"
+	"crypto/sha256"
 	"fmt"
 	"regexp"
 	"slices"
@@ -16,7 +17,7 @@ type claudePlanState struct {
 	tasks     map[string]claudePlanItem
 	taskOrder []string
 	creating  map[string]claudePlanItem
-	seen      map[string]bool
+	seen      map[[sha256.Size]byte]bool
 	useTasks  bool
 	touched   bool
 	updatedAt int64
@@ -53,21 +54,28 @@ func (p *claudePlanState) observe(row M) {
 	}
 }
 
-func (p *claudePlanState) tool(block M) bool {
-	name, id := S(block, "name"), S(block, "id")
+func claudePlanTool(name string) bool {
 	switch name {
 	case "mcp__ccd_turn__update_plan", "mcp__ccd_turn__wrap_up", "TodoWrite", "TaskCreate", "TaskUpdate":
-	default:
+		return true
+	}
+	return false
+}
+
+func (p *claudePlanState) tool(block M) bool {
+	name, id := S(block, "name"), S(block, "id")
+	if !claudePlanTool(name) {
 		return false
 	}
 	if id != "" {
-		if p.seen[id] {
+		key := sha256.Sum256([]byte(id))
+		if p.seen[key] {
 			return false
 		}
 		if p.seen == nil {
-			p.seen = map[string]bool{}
+			p.seen = map[[sha256.Size]byte]bool{}
 		}
-		p.seen[id] = true
+		p.seen[key] = true
 	}
 	input := providerMap(block["input"])
 	switch name {

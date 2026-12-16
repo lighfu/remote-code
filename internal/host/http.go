@@ -69,7 +69,11 @@ func routeResponse(mux *http.ServeMux, pattern string, status int, writeError fu
 	})
 }
 func (a *App) session(id string) (*Record, error) {
-	return requireSession(a.Store.Get(id))
+	rec, err := a.Store.fullRecord(id)
+	if err != nil {
+		return nil, &HTTPError{http.StatusInternalServerError, err.Error()}
+	}
+	return requireSession(rec)
 }
 
 func (a *App) sessionInfoRecord(id string) (*Record, error) {
@@ -192,56 +196,67 @@ func (a *App) handler(serverDone <-chan struct{}) http.Handler {
 	})
 	route(mux, "GET /api/sessions/{id}", func(r *http.Request, b M) (any, error) {
 		id := r.PathValue("id")
-		rec, revision := a.Store.timelineSnapshot(id)
-		if historyImportPending(rec) && !B(rec.Info, "archived") {
-			err := a.resumeHistoryImport(r.Context(), id, nil)
-			rec, revision = a.Store.timelineSnapshot(id)
-			if err != nil && rec != nil && !slices.ContainsFunc(rec.Entries, isTimelineMessage) {
-				if _, ok := errors.AsType[*HTTPError](err); ok {
-					return nil, err
+		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		rec, page := a.Store.timelinePage(id, limit)
+		if page.err != nil {
+			return nil, &HTTPError{http.StatusInternalServerError, page.err.Error()}
+		}
+		if page.importPending && !B(rec.Info, "archived") {
+			if !page.hasMessage && a.previewCodexHistory(rec) {
+				rec, page = a.Store.timelinePage(id, limit)
+			}
+			if page.hasMessage {
+				// Let the client open the saved conversation even while the
+				// provider is reconnecting or repairing an incomplete import.
+				a.startHistoryImport(id, nil, true)
+			} else {
+				err := a.resumeHistoryImport(r.Context(), id, nil)
+				rec, page = a.Store.timelinePage(id, limit)
+				if err != nil && rec != nil && !page.hasMessage {
+					if _, ok := errors.AsType[*HTTPError](err); ok {
+						return nil, err
+					}
+					return nil, &HTTPError{http.StatusServiceUnavailable, historyImportErrorPrefix + err.Error()}
 				}
-				return nil, &HTTPError{http.StatusServiceUnavailable, historyImportErrorPrefix + err.Error()}
 			}
 		}
 		if rec != nil && followsClaudeAgent(rec.Info) && (!B(rec.Info, "agentSourceAnalyzed") || !claudeAgentTimelineCurrent(rec.Info)) {
 			if provider, ok := a.Providers["claude"].(*nativeProvider); ok {
 				provider.refreshClaudeAgentSession(rec)
-				rec, revision = a.Store.timelineSnapshot(id)
+				rec, page = a.Store.timelinePage(id, limit)
 			}
 		}
 		if rec != nil && followsCodexAgent(rec.Info) {
 			if provider, ok := a.Providers["codex"].(*nativeProvider); ok {
 				provider.refreshCodexAgentSession(r.Context(), rec, !B(rec.Info, "codexAgentHydrated"))
-				rec, revision = a.Store.timelineSnapshot(id)
+				rec, page = a.Store.timelinePage(id, limit)
 			}
 		}
 		if rec == nil {
 			return nil, &HTTPError{404, "Session not found"}
 		}
-		n, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-		entries := rec.Entries
 		if S(rec.Info, "provider") == "claude" {
 			a.refreshClaudePlan(rec)
 			if provider, ok := a.Providers["claude"].(*nativeProvider); ok {
 				provider.applyClaudeAgentStatuses(rec)
 				if provider.claimClaudeWatchStream(rec) {
+					watch := &Record{Info: rec.Info}
 					a.startTask(func() {
 						ctx, cancel := context.WithTimeout(a.taskCtx, 8*time.Second)
 						defer cancel()
-						_, _ = provider.claudeWatchRuntime(ctx, rec)
+						_, _ = provider.claudeWatchRuntime(ctx, watch)
 					})
 				}
 			}
-			entries = claudeStoredTimeline(entries)
 		}
-		entries = selectEntries(entries, n)
-		for _, entry := range entries {
+		for _, entry := range rec.Entries {
 			if !B(entry, "streaming") && (isTimelineMessage(entry) || strings.EqualFold(S(entry, "tool"), "Read")) {
 				EnrichEntryMedia(a.DataDir, S(rec.Info, "cwd"), entry)
 			}
 		}
-		a.startTask(func() { a.refreshAnalytics(&Record{Info: clone(rec.Info)}) })
-		return M{"session": rec.Info, "entries": entries, "total": len(rec.Entries), "timelineRevision": revision}, nil
+		info := rec.Info
+		a.startTask(func() { a.refreshAnalytics(&Record{Info: clone(info)}) })
+		return M{"session": info, "entries": rec.Entries, "total": page.total, "timelineRevision": page.revision}, nil
 	})
 	route(mux, "GET /api/sessions/{id}/workflow", func(r *http.Request, _ M) (any, error) {
 		return a.claudeWorkflow(r.PathValue("id"))
@@ -299,8 +314,13 @@ func (a *App) handler(serverDone <-chan struct{}) http.Handler {
 			return nil, errors.New("Missing externalId")
 		}
 		rec, pending := a.Store.findOrCreateHistory(M{"provider": name, "cwd": folderOrHome(S(b, "cwd")), "title": S(b, "title"), "mode": "", "model": nil, "effort": nil, "thinking": "full", "externalId": externalID})
+		if rec == nil {
+			return nil, &HTTPError{http.StatusInternalServerError, errStoredTimeline.Error()}
+		}
 		id := S(rec.Info, "id")
-		if pending {
+		if pending && a.previewCodexHistory(rec) {
+			a.startHistoryImport(id, b, false)
+		} else if pending {
 			_ = a.resumeHistoryImport(r.Context(), id, b)
 		} else {
 			check, cancel := context.WithTimeout(r.Context(), 20*time.Second)

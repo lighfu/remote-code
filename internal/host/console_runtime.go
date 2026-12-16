@@ -23,6 +23,10 @@ type consoleRuntime struct {
 	providers map[string]bool
 	logs      []string
 	active    bool
+
+	dependencyMu    sync.Mutex
+	dependencyPaths [len(dependencyNames)]string
+	dependencyUntil time.Time
 }
 
 var consoleCurrent atomic.Pointer[consoleRuntime]
@@ -94,6 +98,9 @@ func consoleURLReady(a *App, target string) bool {
 	return active
 }
 func (c *consoleRuntime) refresh() {
+	c.dependencyMu.Lock()
+	c.dependencyUntil = time.Time{}
+	c.dependencyMu.Unlock()
 	values := map[string]bool{}
 	for name, p := range c.app.Providers {
 		values[name] = p.Available()
@@ -102,6 +109,26 @@ func (c *consoleRuntime) refresh() {
 	c.providers = values
 	c.mu.Unlock()
 }
+
+// Cache only executable discovery. Read installer progress on every redraw,
+// and let F5 or a completed installation invalidate the paths immediately.
+func (c *consoleRuntime) dependencySnapshot(now time.Time) []ConsoleDependency {
+	c.dependencyMu.Lock()
+	defer c.dependencyMu.Unlock()
+	if !now.Before(c.dependencyUntil) {
+		rows := c.app.dependencySnapshot()
+		for i, row := range rows {
+			c.dependencyPaths[i] = row.Path
+		}
+		c.dependencyUntil = now.Add(30 * time.Second)
+		return rows
+	}
+	rows, _ := c.app.dependencies.snapshotState(func(target string) (string, error) {
+		return c.dependencyPaths[dependencyIndex(target)], nil
+	})
+	return rows
+}
+
 func (c *consoleRuntime) snapshot() ConsoleSnapshot {
 	c.mu.Lock()
 	target := c.url
@@ -120,7 +147,7 @@ func (c *consoleRuntime) snapshot() ConsoleSnapshot {
 	a.terminals.mu.Unlock()
 	snapshot := ConsoleSnapshot{Version: Version, Host: host, URL: target, PairLink: platformPair(a, target), PairQR: platformPairQR(a, target), Port: a.Config.Port, Providers: providers, Sessions: sessions, Running: statuses["running"], Waiting: statuses["waiting"], Terminals: terminals, Logs: logs}
 	snapshot.InstallerSupported = runtime.GOOS == "windows"
-	snapshot.Dependencies = c.app.dependencySnapshot()
+	snapshot.Dependencies = c.dependencySnapshot(time.Now())
 	if info := platformAPK(a); info != nil {
 		snapshot.APKURL = strings.TrimRight(target, "/") + platformDownloadPath(a.Config.Token)
 		snapshot.APKVersion = S(info, "versionName")

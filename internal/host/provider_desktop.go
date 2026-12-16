@@ -715,9 +715,6 @@ func (d *providerDesktop) project(thread string, b *desktopBinding, state M) {
 			}
 		}
 		if kind == "userMessage" && b.parent == "" {
-			if at := N(item, "startedAtMs"); at > 0 {
-				d.p.store.resolveCodexInlineQuestionsBefore(b.sid, at)
-			}
 			entry := codexUserEntry(item, providerText(item["content"]))
 			if client := S(item, "remoteCodeClientMessageId"); client != "" {
 				entry["clientMessageId"] = client
@@ -753,6 +750,19 @@ func (d *providerDesktop) project(thread string, b *desktopBinding, state M) {
 		}
 		d.p.store.patchCodexAgentStates(b.sid, item, statusAt, 180, func(child string) string { return b.children[child] })
 	}
+	var completedItems []M
+	for _, observed := range history {
+		if !observed.completed {
+			continue
+		}
+		item := observed.item
+		if alias := b.aliases[S(item, "id")]; alias != "" {
+			item = clone(item)
+			item["id"] = alias
+		}
+		completedItems = append(completedItems, item)
+	}
+	d.p.store.retireCodexInlineQuestionsFromHistory(b.sid, b.parent, completedItems)
 	if b.parent == "" {
 		currentEntries := map[string]M{}
 		var entryOrder []string
@@ -779,7 +789,7 @@ func (d *providerDesktop) project(thread string, b *desktopBinding, state M) {
 				removed["ask-"+entryID] = true
 			}
 		}
-		d.p.store.reconcileDesktopEntries(b.sid, entryOrder, currentEntries, removed)
+		d.p.store.reconcileCodexEntries(b.sid, entryOrder, currentEntries, removed, 0)
 	}
 	b.items = items
 	if b.parent != "" {
@@ -826,8 +836,11 @@ func (d *providerDesktop) agentActivityOwnerPath(state M, sid, parent string) st
 
 func (p *nativeProvider) codexAgentOwnerPath(sid, parent string) string {
 	store := p.store
-	store.mu.RLock()
-	defer store.mu.RUnlock()
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	if store.loadTimelineLocked(sid) != nil {
+		return ""
+	}
 	return S(store.records[sid].entry(parent), "codexAgentPath")
 }
 
@@ -857,10 +870,10 @@ func (d *providerDesktop) followChild(thread, sid, parent string) {
 		closed := d.closed
 		d.mu.Unlock()
 		store := d.p.store
-		store.mu.RLock()
+		store.mu.Lock()
 		rec := store.records[sid]
-		if closed || rec == nil {
-			store.mu.RUnlock()
+		if closed || rec == nil || store.loadTimelineLocked(sid) != nil {
+			store.mu.Unlock()
 			return
 		}
 		root, active := S(rec.Info, "externalId"), false
@@ -870,7 +883,7 @@ func (d *providerDesktop) followChild(thread, sid, parent string) {
 				break
 			}
 		}
-		store.mu.RUnlock()
+		store.mu.Unlock()
 		cctx, stop := context.WithTimeout(context.Background(), 10*time.Second)
 		meta, turns, err := d.p.readCodexHistory(cctx, thread)
 		if err == nil {

@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"sync"
@@ -21,6 +23,7 @@ var errConsoleRestart = errors.New("console restart requested")
 
 const loopbackHost = "127.0.0.1"
 const startupPollInterval = 250 * time.Millisecond
+const serverSoftMemoryLimit = 1 << 30
 
 func loopbackURL(port int) string {
 	return "http://" + net.JoinHostPort(loopbackHost, strconv.Itoa(port))
@@ -45,6 +48,14 @@ func (a *App) startTask(f func()) bool {
 	return true
 }
 func runServer(data string, args []string) error {
+	// Limit the headroom kept for transient transcript and analytics reads.
+	// Respect an operator's GC policy, including GOGC=off.
+	if _, set := os.LookupEnv("GOGC"); !set {
+		debug.SetGCPercent(35)
+	}
+	if os.Getenv("GOMEMLIMIT") == "" {
+		debug.SetMemoryLimit(serverSoftMemoryLimit)
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 	for generation := 0; ; generation++ {
@@ -83,31 +94,46 @@ func waitForRetry(ctx context.Context, delay time.Duration) bool {
 }
 
 func runServerGeneration(parent context.Context, data string, args []string, generation int) (restart bool, result error) {
-	a, err := NewApp(data)
+	ctx, cancel := context.WithCancelCause(parent)
+	defer cancel(nil)
+	if ctx.Err() != nil {
+		return false, nil
+	}
+	data, err := filepath.Abs(data)
 	if err != nil {
 		return false, err
 	}
-	if generation > 0 {
-		a.InstanceID = NewID()
+	config, err := LoadConfig(data)
+	if err != nil {
+		return false, err
 	}
-	ctx, cancel := context.WithCancelCause(parent)
-	defer cancel(nil)
-	a.stopServer = func() { cancel(nil) }
-	var leases []net.Listener
+	if err := os.MkdirAll(data, 0700); err != nil {
+		return false, err
+	}
+	stop := func() { cancel(nil) }
+	leases, err := platformAcquire(data, config.Port, stop)
+	if err != nil {
+		return false, err
+	}
 	defer func() {
-		result = errors.Join(result, a.Close())
 		for _, lease := range leases {
 			result = errors.Join(result, lease.Close())
 		}
 	}()
-	if ctx.Err() != nil {
+	if leases == nil || ctx.Err() != nil {
 		return false, nil
 	}
-	leases, err = platformAcquire(data, a.Config.Port, a.stopServer)
+	// Only the data directory owner may load and checkpoint session state.
+	a, err := newApp(data, config)
 	if err != nil {
 		return false, err
 	}
-	if leases == nil || ctx.Err() != nil {
+	defer func() { result = errors.Join(result, a.Close()) }()
+	a.stopServer = stop
+	if generation > 0 {
+		a.InstanceID = NewID()
+	}
+	if ctx.Err() != nil {
 		return false, nil
 	}
 	if err = SaveConfig(data, a.Config); err != nil {

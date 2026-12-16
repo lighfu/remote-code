@@ -64,9 +64,15 @@ data class AppSettings(
     val localCurrency: String? = null,
     val showBackgroundCommands: Boolean = false,
     val savedServers: List<ServerConfig> = listOfNotNull(server),
+    val chatScrollStyle: ChatScrollStyle = ChatScrollStyle.Minimap,
 )
 
 data class ToolWrapPreferences(val input: Boolean = true, val output: Boolean = false)
+
+enum class ChatScrollStyle(val id: String, @StringRes val label: Int) {
+    Minimap("minimap", R.string.settings_chat_scroll_minimap),
+    Classic("classic", R.string.settings_chat_scroll_classic),
+}
 
 internal enum class AppSwitchSetting(
     @StringRes val label: Int, name: String, private val read: (AppSettings) -> Boolean, val replace: AppSettings.(Boolean) -> AppSettings,
@@ -117,6 +123,8 @@ data class DesktopPreferences(
     val codec: String = "jpeg",
     val touchpad: Boolean = true,
     val pointerSpeed: Float = 1f,
+    val doublePointerSpeed: Boolean = false,
+    val pointerGlide: Boolean = false,
     val control: Boolean = true,
     val clipboard: Boolean = true,
     val bitrateMbps: Int = 0,
@@ -180,6 +188,9 @@ class SettingsStore(private val context: Context) {
         val lastProvider = app.readField(stringPreferencesKey("last_provider")) { copy(lastProvider = it) }
         val lastCwd = app.readField(stringPreferencesKey("last_cwd")) { copy(lastCwd = it) }
         val thinking = app.readField(stringPreferencesKey("thinking_mode")) { copy(thinking = it) }
+        val chatScrollStyle = app.readField(stringPreferencesKey("chat_scroll_style")) { id ->
+            ChatScrollStyle.entries.firstOrNull { it.id == id }?.let { copy(chatScrollStyle = it) } ?: this
+        }
         val footer = PreferenceFields<ChatFooterDisplay>().apply {
             for (item in ChatFooterItem.entries) field(booleanPreferencesKey("chat_footer_${item.id}"), item.visible, replace = item.withVisibility)
             field(stringPreferencesKey("chat_footer_order"), { it.orderedItems.joinToString(",") { item -> item.id } }) { copy(order = it.split(',')) }
@@ -222,6 +233,8 @@ class SettingsStore(private val context: Context) {
             }
             field(booleanPreferencesKey("desktop_touchpad"), DesktopPreferences::touchpad) { copy(touchpad = it) }
             field(floatPreferencesKey("desktop_pointer_speed"), DesktopPreferences::pointerSpeed, DesktopPreferences.pointerSpeeds::contains) { copy(pointerSpeed = it) }
+            field(booleanPreferencesKey("desktop_double_pointer_speed"), DesktopPreferences::doublePointerSpeed) { copy(doublePointerSpeed = it) }
+            field(booleanPreferencesKey("desktop_pointer_glide"), DesktopPreferences::pointerGlide) { copy(pointerGlide = it) }
             field(booleanPreferencesKey("desktop_control"), DesktopPreferences::control) { copy(control = it) }
             val resolution = bind(stringPreferencesKey("desktop_resolution")) { it.resolution.wire }
             val highDetail = booleanPreferencesKey("desktop_high_detail")
@@ -305,6 +318,7 @@ class SettingsStore(private val context: Context) {
     }
 
     suspend fun setThinking(mode: String) = set(Keys.thinking, mode)
+    suspend fun setChatScrollStyle(style: ChatScrollStyle) = set(Keys.chatScrollStyle, style.id)
 
     suspend fun setLocalCurrency(code: String?) {
         require(code == null || isMonetaryCurrency(code))

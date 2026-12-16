@@ -16,6 +16,70 @@ type desktopStreamRate struct {
 	debt           time.Duration
 	lastSample     time.Time
 	jpegDensity    float64
+	adaptive       bool
+}
+
+// Zero uses the requested native resolution.
+var desktopAdaptiveEdges = [...]int{960, 1200, 1600, 2240, 3200, 0}
+
+type desktopAdaptiveResolution struct {
+	step, highestStep int
+	overloaded        int
+	overloadedSince   time.Time
+	healthySince      time.Time
+}
+
+func newDesktopAdaptiveResolution(options desktopFrameOptions) desktopAdaptiveResolution {
+	highest := 2
+	if options.native {
+		highest = 5
+	} else if options.highDetail {
+		highest = 4
+	}
+	return desktopAdaptiveResolution{step: highest, highestStep: highest}
+}
+
+func (a *desktopAdaptiveResolution) edge() int {
+	return desktopAdaptiveEdges[a.step]
+}
+
+func (a *desktopAdaptiveResolution) observe(now time.Time, capture, write time.Duration, bodyBytes int, rate *desktopStreamRate) bool {
+	if bodyBytes == 0 {
+		// A quiet screen cannot establish whether sustained video fits the budget.
+		a.overloaded, a.overloadedSince, a.healthySince = 0, time.Time{}, time.Time{}
+		return false
+	}
+	wireCost := rate.payloadDuration(bodyBytes)
+	slow := capture > max(70*time.Millisecond, 2*rate.targetPeriod) ||
+		max(write, wireCost) > max(100*time.Millisecond, 2*rate.targetPeriod)
+	healthy := capture+write <= rate.targetPeriod*3/4 && wireCost <= rate.targetPeriod*3/4
+	if slow {
+		if a.overloaded == 0 {
+			a.overloadedSince = now
+		}
+		a.overloaded++
+	} else {
+		a.overloaded, a.overloadedSince = 0, time.Time{}
+	}
+	if !healthy {
+		a.healthySince = time.Time{}
+	} else if a.healthySince.IsZero() {
+		a.healthySince = now
+	}
+	switch {
+	case a.overloaded >= 3 && now.Sub(a.overloadedSince) >= time.Second && a.step > 0:
+		a.step--
+	case a.step < a.highestStep && !a.healthySince.IsZero() && now.Sub(a.healthySince) >= 8*time.Second:
+		a.step++
+	default:
+		return false
+	}
+	a.overloaded, a.overloadedSince, a.healthySince = 0, time.Time{}, time.Time{}
+	return true
+}
+
+func (r *desktopStreamRate) payloadDuration(bodyBytes int) time.Duration {
+	return time.Duration(float64(time.Second) * float64(bodyBytes) / r.bytesPerSecond)
 }
 
 func (r *desktopStreamRate) nextPeriod(start time.Time, capture time.Duration, bodyBytes int) time.Duration {
@@ -33,7 +97,7 @@ func (r *desktopStreamRate) nextPeriod(start time.Time, capture time.Duration, b
 	} else {
 		r.capturePeriod += (capture - r.capturePeriod) / 8
 	}
-	cost := time.Duration(float64(time.Second) * float64(bodyBytes) / r.bytesPerSecond)
+	cost := r.payloadDuration(bodyBytes)
 	if first {
 		// Allow a single full-size keyframe on connection. Its size says
 		// little about the following patch stream.
@@ -61,12 +125,21 @@ func jpegSizeFactor(quality int) float64 {
 }
 
 func (r *desktopStreamRate) jpegQuality(pixels, maximum int) int {
-	if r.jpegDensity == 0 {
+	density := r.jpegDensity
+	period := max(r.targetPeriod, r.capturePeriod)
+	if r.adaptive {
+		// Slow capture must not also buy a larger payload. Budget each
+		// image for at most two frame intervals before reducing resolution.
+		period = min(period, 2*r.targetPeriod)
+		if density == 0 && pixels >= 1_000_000 {
+			density = .035
+		}
+	}
+	if density == 0 {
 		return maximum
 	}
-	period := max(r.targetPeriod, r.capturePeriod)
 	bytes := period.Seconds() * r.bytesPerSecond
-	factor := bytes / (r.jpegDensity * float64(pixels))
+	factor := bytes / (density * float64(pixels))
 	squared := factor * factor
 	return min(maximum, max(32, int(100*squared/(1+squared)+0.5)))
 }

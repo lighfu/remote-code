@@ -336,7 +336,7 @@ func desktopRotatedSize(size image.Point, rotation uint32) image.Point {
 }
 
 func copyDuplicationPixels(dst []byte, stride int, area image.Rectangle, src []byte, pitch int, size image.Point, rotation uint32) {
-	if rotation <= 1 && area.Dx() == size.X {
+	if rotation <= 1 && area.Size() == size {
 		copyDesktopRect(dst, stride, area.Min, src, pitch, image.Rectangle{Max: size}, area.Dy())
 		return
 	}

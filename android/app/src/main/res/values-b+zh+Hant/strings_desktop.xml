@@ -35,6 +35,7 @@
     <string name="desktop_touchpad">觸控板</string>
     <string name="desktop_direct">直接觸控</string>
     <string name="desktop_pointer_speed">游標移動速度</string>
+    <string name="desktop_pointer_glide">游標慣性滑動</string>
     <string name="desktop_upgrade_options">若要使用觸控板、擷取方式、編解碼器及剪貼簿同步功能，請更新 PC 上的伺服器。</string>
     <string name="desktop_zoom">顯示倍率</string>
     <string name="desktop_zoom_in">放大</string>
@@ -106,4 +107,5 @@
     <string name="desktop_pixelated_hint">放大時，接收影像的每個像素會呈方形顯示。若要查看與 PC 螢幕相同的像素，請選擇完整解析度與 PNG。</string>
     <string name="desktop_connection_reduced">連線恢復期間，畫質會暫時降低。</string>
     <string name="desktop_paused">Windows 桌面恢復可用後將自動繼續。</string>
+    <string name="desktop_double_pointer_speed">游標速度加倍</string>
 </resources>

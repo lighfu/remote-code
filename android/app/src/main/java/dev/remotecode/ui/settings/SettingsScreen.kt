@@ -13,7 +13,14 @@ import android.widget.Toast
 import androidx.annotation.StringRes
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.RoundedCornerShape
 import dev.remotecode.ui.common.ActionMenu
 import dev.remotecode.ui.common.ActionMenuItem
 import androidx.compose.material3.RadioButton
@@ -26,7 +33,9 @@ import androidx.compose.material.icons.automirrored.rounded.WrapText
 import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.AccountTree
 import androidx.compose.material.icons.rounded.Computer
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Terminal
+import androidx.compose.material.icons.rounded.ViewSidebar
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.Lightbulb
 import androidx.compose.material.icons.rounded.Notifications
@@ -43,17 +52,23 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationDrawerItem
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import dev.remotecode.RemoteCodeApp
+import dev.remotecode.data.ChatScrollStyle
 import dev.remotecode.data.ConnState
 import dev.remotecode.data.ThinkingModes
 import dev.remotecode.data.AppSwitchSetting
@@ -67,6 +82,18 @@ import kotlinx.coroutines.launch
 
 private data class SettingsLink(val title: String, val icon: ImageVector, val onClick: () -> Unit, val summary: String? = null)
 
+private enum class SettingsCategory(@StringRes val label: Int?, val icon: ImageVector) {
+    Connection(R.string.screen_settings_003, Icons.Rounded.Computer),
+    Pc(null, Icons.Rounded.Terminal),
+    Agents(R.string.screen_settings_013, Icons.Rounded.AccountTree),
+    Notifications(R.string.screen_settings_019, Icons.Rounded.Notifications),
+    Appearance(R.string.screen_settings_024, Icons.Rounded.Palette),
+    Updates(R.string.screen_settings_030, Icons.Rounded.Sync);
+
+    @Composable
+    fun title() = label?.let { stringResource(it) } ?: "PC"
+}
+
 @Composable
 fun SettingsScreen(onBack: () -> Unit, onChangeServer: () -> Unit, onAppearance: () -> Unit, onManage: (String) -> Unit, onNetLog: () -> Unit, onTerminals: () -> Unit = {}, onControlPaths: () -> Unit = {}) {
     val repo = RemoteCodeApp.instance.repository
@@ -78,6 +105,7 @@ fun SettingsScreen(onBack: () -> Unit, onChangeServer: () -> Unit, onAppearance:
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val thinkingMenu = remember { mutableStateOf(false) }
+    val chatScrollMenu = remember { mutableStateOf(false) }
     var showFooterDisplay by remember { mutableStateOf(false) }
     val s = settings ?: return
     val dependencyServer = remember(s.server, route, conn) { repo.api.server }
@@ -96,117 +124,192 @@ fun SettingsScreen(onBack: () -> Unit, onChangeServer: () -> Unit, onAppearance:
         )
     }
 
-    BackScaffold(R.string.screen_settings_001, onBack, R.string.screen_settings_002) { pad ->
-        Column(
-            Modifier.padding(pad).fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap),
-        ) {
-            SettingsHeading(stringResource(R.string.screen_settings_003), Modifier.padding(8.dp))
-            val publicUrl = s.server?.publicUrl.orEmpty()
-            // 保存済みの公開 URL があれば、古い一時 URL を隠す。
-            val urls = s.server?.candidates.orEmpty().filterNot { url ->
-                url.contains("trycloudflare.com") && publicUrl.isNotBlank() && url != publicUrl.trimEnd('/')
-            }
-            val serverName = s.server?.name?.ifBlank { null } ?: meta?.host ?: appString(R.string.screen_settings_005)
-            val urlSummary = if (urls.isEmpty()) appString(R.string.screen_settings_004)
-                else urls.joinToString("\n") { "${dev.remotecode.data.routeLabel(it)}: $it" }
-            val connectionLinks = listOf(
-                SettingsLink(serverName, Icons.Rounded.Computer, onChangeServer, urlSummary),
-                SettingsLink(stringResource(R.string.screen_settings_006), Icons.Rounded.Sync, repo::reconnectNow),
-                SettingsLink(stringResource(R.string.screen_settings_008), Icons.Rounded.NetworkCheck, onNetLog, stringResource(R.string.screen_settings_007)),
-                SettingsLink(stringResource(R.string.screen_settings_010), Icons.Rounded.AccountTree, onControlPaths, stringResource(R.string.screen_settings_009)),
-            )
-            connectionLinks.forEachIndexed { index, (title, icon, open, summary) ->
-                SettingsRow(title, icon, index, connectionLinks.size, summary, onClick = open)
-            }
-
-            SettingsHeading("PC")
-            SettingsRow(
-                stringResource(R.string.screen_settings_012), Icons.Rounded.Terminal, 0, 2,
-                summary = stringResource(R.string.screen_settings_011), onClick = onTerminals,
-            )
-            ServerDependenciesSection(api = repo.api, server = dependencyServer, connected = conn is ConnState.Connected, refreshAvailability = { expected, fresh -> repo.refreshMeta(expected, fresh) })
-
-            SettingsHeading(stringResource(R.string.screen_settings_013))
-            listOf(
-                Triple("claude", appString(R.string.screen_settings_014), appString(R.string.screen_settings_015)),
-                Triple("codex", appString(R.string.screen_settings_016), appString(R.string.screen_settings_017)),
-                Triple("antigravity", appString(R.string.screen_settings_018), appString(R.string.screen_settings_017)),
-            ).forEachIndexed { i, (id, title, sub) ->
-                SettingsSegment(title, { dev.remotecode.ui.common.BrandIcon(id, 24.dp) }, i, 3, supporting = { Text(sub) }) {
-                    onManage(id)
+    @Composable
+    fun CategoryContent(category: SettingsCategory) {
+        when (category) {
+            SettingsCategory.Connection -> {
+                val publicUrl = s.server?.publicUrl.orEmpty()
+                // 保存済みの公開 URL があれば、古い一時 URL を隠す。
+                val urls = s.server?.candidates.orEmpty().filterNot { url ->
+                    url.contains("trycloudflare.com") && publicUrl.isNotBlank() && url != publicUrl.trimEnd('/')
+                }
+                val serverName = s.server?.name?.ifBlank { null } ?: meta?.host ?: appString(R.string.screen_settings_005)
+                val urlSummary = if (urls.isEmpty()) appString(R.string.screen_settings_004)
+                    else urls.joinToString("\n") { "${dev.remotecode.data.routeLabel(it)}: $it" }
+                val connectionLinks = listOf(
+                    SettingsLink(serverName, Icons.Rounded.Computer, onChangeServer, urlSummary),
+                    SettingsLink(stringResource(R.string.screen_settings_006), Icons.Rounded.Sync, repo::reconnectNow),
+                    SettingsLink(stringResource(R.string.screen_settings_008), Icons.Rounded.NetworkCheck, onNetLog, stringResource(R.string.screen_settings_007)),
+                    SettingsLink(stringResource(R.string.screen_settings_010), Icons.Rounded.AccountTree, onControlPaths, stringResource(R.string.screen_settings_009)),
+                )
+                connectionLinks.forEachIndexed { index, (title, icon, open, summary) ->
+                    SettingsRow(title, icon, index, connectionLinks.size, summary, onClick = open)
                 }
             }
-
-            SettingsHeading(stringResource(R.string.screen_settings_019))
-            SettingSwitch(
-                AppSwitchSetting.BackgroundNotify, Icons.Rounded.NotificationsActive, 0, 2, summary = R.string.screen_settings_020,
-                afterLaunch = { on -> if (on) ConnectionService.start(context) else ConnectionService.stop(context) },
-            )
-            SettingsRow(
-                stringResource(R.string.screen_settings_023), Icons.Rounded.Notifications, 1, 2,
-                summary = stringResource(R.string.screen_settings_022),
-            ) {
-                context.startActivity(
-                    Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-                )
-            }
-
-            SettingsHeading(stringResource(R.string.screen_settings_024))
-            SettingsRow(
-                stringResource(R.string.screen_settings_026), Icons.Rounded.Palette, 0, 1,
-                summary = stringResource(R.string.screen_settings_025), prominent = true, onClick = onAppearance,
-            )
-            LanguageSettingsItem()
-            RegionalCurrencySettingsItem(s.localCurrency, meta, store::setLocalCurrency)
-            Spacer(Modifier.height(8.dp))
-            Box {
+            SettingsCategory.Pc -> {
                 SettingsRow(
-                    stringResource(R.string.screen_settings_027), Icons.Rounded.Lightbulb, 0, 4,
-                    summary = ThinkingModes.description(s.thinking),
-                    trailing = { Text(ThinkingModes.label(s.thinking), color = MaterialTheme.colorScheme.primary) },
-                ) { thinkingMenu.value = true }
-                thinkingMenu.ActionMenu(
-                    modifier = dev.remotecode.ui.common.hapticArea(),
-                    offset = androidx.compose.ui.unit.DpOffset(56.dp, 0.dp),
-                ) {
-                    ThinkingModes.all.forEach { m ->
-                        thinkingMenu.ActionMenuItem(
-                            ThinkingModes.label(m), summary = ThinkingModes.description(m),
-                            leading = { RadioButton(selected = s.thinking == m, onClick = null) },
-                        ) { haptics.tick(); scope.launch { store.setThinking(m) } }
+                    stringResource(R.string.screen_settings_012), Icons.Rounded.Terminal, 0, 2,
+                    summary = stringResource(R.string.screen_settings_011), onClick = onTerminals,
+                )
+                ServerDependenciesSection(api = repo.api, server = dependencyServer, connected = conn is ConnState.Connected, refreshAvailability = { expected, fresh -> repo.refreshMeta(expected, fresh) })
+            }
+            SettingsCategory.Agents -> {
+                listOf(
+                    Triple("claude", appString(R.string.screen_settings_014), appString(R.string.screen_settings_015)),
+                    Triple("codex", appString(R.string.screen_settings_016), appString(R.string.screen_settings_017)),
+                    Triple("antigravity", appString(R.string.screen_settings_018), appString(R.string.screen_settings_017)),
+                ).forEachIndexed { i, (id, title, sub) ->
+                    SettingsSegment(title, { dev.remotecode.ui.common.BrandIcon(id, 24.dp) }, i, 3, supporting = { Text(sub) }) {
+                        onManage(id)
                     }
                 }
             }
-            SettingSwitch(AppSwitchSetting.ToolDetail, Icons.Rounded.Build, 1, 4, summary = R.string.screen_settings_028)
-            SettingsRow(stringResource(R.string.chat_chat_screen_054), Icons.Rounded.Visibility, 2, 4) {
-                haptics.tick()
-                showFooterDisplay = true
-            }
-            SettingSwitch(
-                AppSwitchSetting.BackgroundCommands, Icons.Rounded.Terminal, 3, 4,
-                summary = R.string.settings_background_commands_description,
-            )
-
-            Spacer(Modifier.height(8.dp))
-            AppSwitchSetting.wraps.forEachIndexed { index, wrap ->
-                SettingSwitch(wrap, Icons.AutoMirrored.Rounded.WrapText, index, AppSwitchSetting.wraps.size)
-            }
-
-            SettingsHeading(stringResource(R.string.screen_settings_030))
-            AppUpdateItem(connected = conn is ConnState.Connected)
-
-            run {
-                val server = meta?.let {
-                    appString(R.string.screen_settings_031, it.version, it.host) +
-                        (it.startedAt?.let { at -> appString(R.string.screen_settings_032) + serverStartedText(at) } ?: "")
-                } ?: ""
-                Text(
-                    stringResource(R.string.screen_settings_033, appVersion(context), server),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(16.dp),
+            SettingsCategory.Notifications -> {
+                SettingSwitch(
+                    AppSwitchSetting.BackgroundNotify, Icons.Rounded.NotificationsActive, 0, 2, summary = R.string.screen_settings_020,
+                    afterLaunch = { on -> if (on) ConnectionService.start(context) else ConnectionService.stop(context) },
                 )
+                SettingsRow(
+                    stringResource(R.string.screen_settings_023), Icons.Rounded.Notifications, 1, 2,
+                    summary = stringResource(R.string.screen_settings_022),
+                ) {
+                    context.startActivity(
+                        Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                    )
+                }
+            }
+            SettingsCategory.Appearance -> {
+                SettingsRow(
+                    stringResource(R.string.screen_settings_026), Icons.Rounded.Palette, 0, 1,
+                    summary = stringResource(R.string.screen_settings_025), prominent = true, onClick = onAppearance,
+                )
+                LanguageSettingsItem()
+                RegionalCurrencySettingsItem(s.localCurrency, meta, store::setLocalCurrency)
+                Spacer(Modifier.height(8.dp))
+                Box {
+                    SettingsRow(
+                        stringResource(R.string.screen_settings_027), Icons.Rounded.Lightbulb, 0, 5,
+                        summary = ThinkingModes.description(s.thinking),
+                        trailing = { Text(ThinkingModes.label(s.thinking), color = MaterialTheme.colorScheme.primary) },
+                    ) { thinkingMenu.value = true }
+                    thinkingMenu.ActionMenu(
+                        modifier = dev.remotecode.ui.common.hapticArea(),
+                        offset = androidx.compose.ui.unit.DpOffset(56.dp, 0.dp),
+                    ) {
+                        ThinkingModes.all.forEach { m ->
+                            thinkingMenu.ActionMenuItem(
+                                ThinkingModes.label(m), summary = ThinkingModes.description(m),
+                                leading = { RadioButton(selected = s.thinking == m, onClick = null) },
+                            ) { haptics.tick(); scope.launch { store.setThinking(m) } }
+                        }
+                    }
+                }
+                SettingSwitch(AppSwitchSetting.ToolDetail, Icons.Rounded.Build, 1, 5, summary = R.string.screen_settings_028)
+                SettingsRow(stringResource(R.string.chat_chat_screen_054), Icons.Rounded.Visibility, 2, 5) {
+                    haptics.tick()
+                    showFooterDisplay = true
+                }
+                Box {
+                    SettingsRow(
+                        stringResource(R.string.settings_chat_scroll_style), Icons.Rounded.ViewSidebar, 3, 5,
+                        summary = stringResource(s.chatScrollStyle.label),
+                        trailing = { Icon(Icons.Rounded.ExpandMore, null) },
+                    ) { chatScrollMenu.value = true }
+                    chatScrollMenu.ActionMenu(modifier = dev.remotecode.ui.common.hapticArea()) {
+                        ChatScrollStyle.entries.forEach { style ->
+                            chatScrollMenu.ActionMenuItem(
+                                stringResource(style.label),
+                                leading = { RadioButton(selected = s.chatScrollStyle == style, onClick = null) },
+                            ) {
+                                haptics.tick()
+                                scope.launch { store.setChatScrollStyle(style) }
+                            }
+                        }
+                    }
+                }
+                SettingSwitch(
+                    AppSwitchSetting.BackgroundCommands, Icons.Rounded.Terminal, 4, 5,
+                    summary = R.string.settings_background_commands_description,
+                )
+
+                Spacer(Modifier.height(8.dp))
+                AppSwitchSetting.wraps.forEachIndexed { index, wrap ->
+                    SettingSwitch(wrap, Icons.AutoMirrored.Rounded.WrapText, index, AppSwitchSetting.wraps.size)
+                }
+            }
+            SettingsCategory.Updates -> {
+                AppUpdateItem(connected = conn is ConnState.Connected)
+
+                run {
+                    val server = meta?.let {
+                        appString(R.string.screen_settings_031, it.version, it.host) +
+                            (it.startedAt?.let { at -> appString(R.string.screen_settings_032) + serverStartedText(at) } ?: "")
+                    } ?: ""
+                    Text(
+                        stringResource(R.string.screen_settings_033, appVersion(context), server),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(16.dp),
+                    )
+                }
+            }
+        }
+    }
+
+    var category by rememberSaveable { mutableStateOf(SettingsCategory.Connection) }
+    BackScaffold(R.string.screen_settings_001, onBack, R.string.screen_settings_002) { pad ->
+        BoxWithConstraints(Modifier.padding(pad).fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+            if (maxWidth >= 900.dp) {
+                Row(
+                    Modifier.widthIn(max = 1200.dp).fillMaxSize().padding(horizontal = 16.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(20.dp),
+                ) {
+                    Surface(
+                        modifier = Modifier.width(240.dp).fillMaxHeight(),
+                        shape = RoundedCornerShape(20.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    ) {
+                        Column(
+                            Modifier.verticalScroll(rememberScrollState()).padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            SettingsCategory.entries.forEach { item ->
+                                NavigationDrawerItem(
+                                    label = { Text(item.title()) },
+                                    selected = category == item,
+                                    onClick = { category = item },
+                                    icon = { Icon(item.icon, contentDescription = null) },
+                                )
+                            }
+                        }
+                    }
+                    key(category) {
+                        Column(
+                            Modifier.weight(1f).fillMaxHeight().verticalScroll(rememberScrollState())
+                                .padding(start = 4.dp, end = 8.dp, bottom = 16.dp),
+                            verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap),
+                        ) {
+                            Text(
+                                category.title(),
+                                style = MaterialTheme.typography.headlineSmall,
+                                modifier = Modifier.fillMaxWidth().padding(start = 8.dp, top = 4.dp, bottom = 16.dp),
+                            )
+                            CategoryContent(category)
+                        }
+                    }
+                }
+            } else {
+                Column(
+                    Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap),
+                ) {
+                    SettingsCategory.entries.forEach { item ->
+                        val heading = if (item == SettingsCategory.Connection) Modifier.padding(8.dp)
+                            else Modifier.padding(start = 8.dp, top = 16.dp, bottom = 8.dp)
+                        SettingsHeading(item.title(), heading)
+                        CategoryContent(item)
+                    }
+                }
             }
         }
     }

@@ -123,6 +123,12 @@ func registerDesktopStream(mux *http.ServeMux, backend desktopBackend, captureGa
 			}
 			options.rate = &desktopStreamRate{bytesPerSecond: float64(kbps * 125), targetPeriod: interval}
 		}
+		var adaptive *desktopAdaptiveResolution
+		if query.Get("adaptive") == "1" && options.codec == "jpeg" && options.rate != nil {
+			state := newDesktopAdaptiveResolution(options)
+			adaptive, options.maxEdge = &state, state.edge()
+			options.rate.adaptive = true
+		}
 		return func() {
 			ctx := r.Context()
 			controller := http.NewResponseController(w)
@@ -197,6 +203,7 @@ func registerDesktopStream(mux *http.ServeMux, backend desktopBackend, captureGa
 					return
 				}
 				cursorChanged := frame.cursor != lastFrame.cursor || frame.cursorPosition != lastFrame.cursorPosition || frame.revision != lastFrame.revision
+				readyAt := time.Now()
 				if hasFrame || cursorChanged || time.Since(lastSent) >= time.Second {
 					if !send(frame, false) {
 						return
@@ -209,6 +216,15 @@ func registerDesktopStream(mux *http.ServeMux, backend desktopBackend, captureGa
 				period := interval
 				if options.rate != nil {
 					period = options.rate.nextPeriod(started, frame.elapsed, len(frame.data))
+				}
+				if adaptive != nil && adaptive.observe(readyAt, readyAt.Sub(started), time.Since(readyAt), len(frame.data), options.rate) {
+					options.maxEdge = adaptive.edge()
+					// Patches after a resize must be based on a full frame at the new size.
+					options.previousETag = ""
+					options.rate.jpegDensity = 0
+					if options.regions != nil {
+						options.regions = &desktopRegionState{id: NewID()}
+					}
 				}
 				delay = max(0, period-time.Since(started))
 			}

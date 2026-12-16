@@ -71,6 +71,8 @@ type nativeProvider struct {
 	claudeHistory       map[string]claudeHistoryEntry
 	claudeWorkflow      claudeWorkflowActivityCache
 	codexAgents         codexAgentRolloutCache
+	codexChildLoads     map[codexChildLoad]bool
+	codexChildSlots     chan struct{}
 	transcriptMu        sync.Mutex
 	transcripts         map[string]*transcriptReadState
 	agyLogs             *agyLogHub
@@ -80,6 +82,10 @@ type nativeProvider struct {
 
 func NewProvider(name string, store *Store, dataDir string) Provider {
 	p := &nativeProvider{name: name, data: dataDir, store: store, sessions: map[string]*nativeSession{}, byExternal: map[string]string{}, pending: map[string]nativePending{}, models: []M{}, commands: []M{}}
+	if name == "codex" {
+		p.codexChildLoads = map[codexChildLoad]bool{}
+		p.codexChildSlots = make(chan struct{}, 2)
+	}
 	if name == "claude" {
 		store.repairLegacyClaudeTaskNotifications()
 		store.repairClaudeWrapUpCards("")
@@ -155,7 +161,18 @@ func (p *nativeProvider) Do(ctx context.Context, action string, rec *Record, bod
 	}
 	switch action {
 	case "send", "runCommand":
-		return nil, p.submitTurn(ctx, rec, action, body)
+		err := p.submitTurn(ctx, rec, action, body)
+		if errors.Is(err, errCodexWriterBusy) && ctx.Err() == nil {
+			// Resume was rejected before sending the prompt. The PC owner may have appeared since the first lookup.
+			attached, attachErr := p.tryDesktop(ctx, rec)
+			if attachErr != nil {
+				return nil, attachErr
+			}
+			if attached {
+				return p.desktopDo(ctx, action, rec, body)
+			}
+		}
+		return nil, err
 	case "respond":
 		return nil, p.respond(rec, body)
 	case "importHistory", "rejoin":

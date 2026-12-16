@@ -217,6 +217,9 @@ fun AppNav(activity: MainActivity) {
                         onOpenTerminal = ::openTerminal,
                         onProjectFiles = { nav.navigate(ProjectFilesRoute(route.id)) },
                         isForeground = current == entry && lifecycleState == Lifecycle.State.RESUMED,
+                        onOpenSession = { id ->
+                            if (nav.currentBackStackEntry == entry) openChatAboveHome(id, singleTop = true)
+                        },
                         onOpenAgentChat = { id ->
                             if (nav.currentBackStackEntry == entry) nav.navigate(ChatRoute(id))
                         },

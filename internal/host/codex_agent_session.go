@@ -255,11 +255,11 @@ func (p *nativeProvider) projectCodexAgentHistory(sid string, turns []M, desktop
 }
 
 func (s *Store) codexAgentSourceRows(info M) (rows []M, status, prompt string) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	parent := s.records[S(info, "agentParentId")]
 	status = "idle"
-	if parent == nil {
+	if parent == nil || s.loadTimelineLocked(S(info, "agentParentId")) != nil {
 		return
 	}
 	card := S(info, "agentEntryId")
@@ -314,7 +314,7 @@ func (s *Store) syncCodexAgentSession(info M, rows, snapshot []M, hydrated bool,
 					if hydrated && sourceIndex == 1 {
 						first, latest = latest, first
 					}
-					combined := clone(first)
+					combined := snapshotMap(first)
 					providerMerge(combined, latest)
 					entries[index] = combined
 					continue
@@ -357,7 +357,16 @@ func (a *App) refreshFollowingCodexAgents(ctx context.Context) {
 		return
 	}
 	p.refreshCodexAgentCards(ctx)
-	a.refreshMatchingSessions(ctx, true, func(rec *Record) bool { return followsCodexAgent(rec.Info) }, func(rec *Record) {
+	a.refreshMatchingSessions(ctx, true, func(rec *Record) bool {
+		if !followsCodexAgent(rec.Info) {
+			return false
+		}
+		if a.Store.deferred[S(rec.Info, "id")] == nil || B(rec.Info, "agentSourceActive") {
+			return true
+		}
+		parent := a.Store.records[S(rec.Info, "agentParentId")]
+		return parent != nil && (busySession(parent.Info) || B(parent.Info, "pcTurnActive"))
+	}, func(rec *Record) {
 		p.refreshCodexAgentSession(ctx, rec, false)
 	})
 }

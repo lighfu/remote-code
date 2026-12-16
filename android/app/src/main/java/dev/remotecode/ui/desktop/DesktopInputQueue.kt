@@ -33,12 +33,13 @@ internal class DesktopInputQueue(private val mergeRelativeMotion: Boolean = true
     private var delivering = 0
     val hasPending: Boolean get() = pending.isNotEmpty()
     val hasLaterInput: Boolean get() = hasPending || delivering > 1
+    val canGlide: Boolean get() = !closed && !hasPending && delivering == 0
 
     fun beginDelivery() { delivering++ }
     fun finishDelivery() { delivering-- }
 
     fun offer(cmd: DesktopCommand): Boolean {
-        if (closed) return false
+        if (closed || cmd.glide && !canGlide) return false
         val last = pending.lastOrNull()
         if (last != null && cmd.layout == last.layout && cmd.glide == last.glide && last.input.type == cmd.input.type &&
             last.input.dragId == cmd.input.dragId) {

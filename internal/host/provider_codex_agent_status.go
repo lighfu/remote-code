@@ -7,7 +7,9 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	stdmaps "maps"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -17,18 +19,22 @@ import (
 const (
 	codexRolloutHeaderLimit = 16 << 20
 	codexRolloutReadLimit   = 8 << 20
+	codexRootRolloutLimit   = 32 << 20
 	codexRolloutItemLimit   = 600
+	codexIdleCache          = "codex-idle"
 )
 
 type codexAgentRolloutCache struct {
-	mu      sync.Mutex
-	records map[string]*codexAgentRollout
+	mu        sync.Mutex
+	records   map[string]*codexAgentRollout
+	nextPrune time.Time
 }
 
 type codexAgentRollout struct {
 	file                        os.FileInfo
+	rejectedHeader              os.FileInfo
 	path                        string
-	missingUntil                time.Time
+	lastUsed, missingUntil      time.Time
 	offset                      int64
 	parent, agentPath, nickname string
 	turn, status                string
@@ -38,6 +44,7 @@ type codexAgentRollout struct {
 	listedAgents                map[string]bool
 	wantItems                   bool
 	items                       []codexObservedItem
+	coveredID                   string // Earlier messages are already saved in this session.
 }
 
 type codexRolloutLine struct {
@@ -46,7 +53,210 @@ type codexRolloutLine struct {
 	Payload   json.RawMessage `json:"payload"`
 }
 
+func (p *nativeProvider) refreshDisconnectedCodexActivity(rec *Record) {
+	id, thread := S(rec.Info, "id"), S(rec.Info, "externalId")
+	active := false
+	var messages, completedItems []M
+	if !B(rec.Info, "archived") && !B(rec.Info, "live") {
+		// A large compaction record can fill the activity-only window.
+		pending := B(rec.Info, "historyImportPending")
+		rollout := p.readCodexRollout(thread, pending, id)
+		if rollout.parent == "" && rollout.file != nil && p.store.codexRolloutMayHaveNewMessages(id, rollout.lastActivity) {
+			if !rollout.wantItems {
+				rollout = p.codexAgentRollout(thread, true)
+			}
+			if p.deferredRolloutCovered(id, rollout) {
+				rollout.items = nil
+			}
+			for _, observed := range rollout.items {
+				if observed.completed {
+					completedItems = append(completedItems, observed.item)
+					p.projectCodexItem(id, observed.item, true, "", func(_ string, entry M) M {
+						messages = append(messages, entry)
+						return entry
+					}, false)
+				}
+			}
+		}
+		// A crashed process can leave a turn without a completion event.
+		age := time.Since(time.UnixMilli(rollout.lastActivity))
+		active = rollout.parent == "" && rollout.status == "running" && age >= 0 && age < 3*time.Minute
+	}
+	if p.store.syncDisconnectedCodexRollout(id, thread, active, messages) {
+		p.store.retireCodexInlineQuestionsFromHistory(id, "", completedItems)
+		for _, item := range slices.Backward(completedItems) {
+			if codexInlineQuestionContinuation(item) {
+				p.store.retireCodexInlineQuestionsBeforeItem(id, "", item)
+				break
+			}
+		}
+	}
+}
+
+type codexIdleStamp struct {
+	Session, Rollout startupFileStamp
+	Turn             string
+	Completed        int64
+}
+
+// Only a completed turn whose messages were checked against this exact
+// saved timeline can resume at its last complete line. Preserve the turn
+// identity so late completion events cannot overwrite a newer turn.
+func (p *nativeProvider) restoreIdleRollout(id string, r *codexAgentRollout, info os.FileInfo) {
+	s := p.store
+	s.mu.RLock()
+	pending := s.deferred[id]
+	s.mu.RUnlock()
+	var saved codexIdleStamp
+	if pending == nil || !loadStartupCache(p.data, codexIdleCache, id, &saved) ||
+		saved.Turn == "" || saved.Completed <= 0 || saved.Rollout.Size <= 0 ||
+		info.Size()-saved.Rollout.Size > codexRootRolloutLimit || !s.deferredFileValid(id, pending.file) {
+		return
+	}
+	session, ok := stampStartupFile(filepath.Join(s.directory, id+".json"), pending.file)
+	if !ok || session != saved.Session || !matchStartupPrefix(r.path, info, saved.Rollout) {
+		return
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.deferred[id] != pending {
+		return
+	}
+	r.file, r.offset, r.wantItems, r.coveredID = info, saved.Rollout.Size, true, id
+	r.turn, r.status, r.statusAt, r.lastActivity = saved.Turn, "done", saved.Completed, saved.Completed
+}
+
+func (s *Store) codexRolloutMayHaveNewMessages(id string, lastActivity int64) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	rec := s.records[id]
+	return rec != nil && lastActivity > 0 && lastActivity >= int64(N(lastPreviewMessage(rec.Entries), "ts"))
+}
+
+// A disconnected session may have received replies while the server was off.
+// Check message IDs, not the session's modification time (a rename can be newer
+// than a missing reply). A limited window includes every user/assistant row.
+func (p *nativeProvider) deferredRolloutCovered(id string, rollout codexAgentRollout) bool {
+	if len(rollout.items) == 0 || rollout.file == nil {
+		return false
+	}
+	s := p.store
+	s.mu.RLock()
+	pending := s.deferred[id]
+	checked := pending != nil && pending.checkedRollout == rollout.file
+	s.mu.RUnlock()
+	if pending == nil || checked {
+		return checked
+	}
+	entries, _, ok := readStoredWindow(filepath.Join(s.directory, id+".json"), id, 1)
+	if !ok {
+		return false
+	}
+	seen := make(map[string]bool, len(entries))
+	for _, e := range entries {
+		seen[S(e, "id")] = true
+	}
+	for _, item := range rollout.items {
+		if item.completed && !seen[S(item.item, "id")] {
+			return false
+		}
+	}
+	s.mu.Lock()
+	if s.deferred[id] != pending {
+		s.mu.Unlock()
+		return false
+	}
+	pending.checkedRollout = rollout.file
+	s.mu.Unlock()
+	if rollout.parent == "" && rollout.turn != "" && rollout.status == "done" && rollout.statusAt == rollout.lastActivity &&
+		rollout.offset == rollout.file.Size() && s.deferredFileValid(id, pending.file) {
+		session, ok := stampStartupFile(filepath.Join(s.directory, id+".json"), pending.file)
+		log, valid := stampStartupFile(rollout.path, rollout.file)
+		if ok && valid {
+			saveStartupCache(p.data, codexIdleCache, id, codexIdleStamp{session, log, rollout.turn, rollout.statusAt})
+		}
+	}
+	return true
+}
+
+func (s *Store) syncDisconnectedCodexRollout(id, thread string, active bool, messages []M) bool {
+	return editStoredInfo(s, id, false, func(current *Record) bool {
+		info := current.Info
+		applies := S(info, "provider") == "codex" && S(info, "externalId") == thread && !B(info, "archived") && !B(info, "live")
+		if applies {
+			if len(messages) != 0 && s.loadTimelineLocked(id) != nil {
+				return false
+			}
+			if entries := mergeDisconnectedCodexMessages(current.Entries, messages); entries != nil {
+				s.setTimelineLocked(id, current, entries)
+				s.refreshTimelinePreviewLocked(current)
+			}
+		} else {
+			active = false
+		}
+		if active != B(info, "pcTurnActive") {
+			s.applyInfoPatchLocked(id, current, M{"pcTurnActive": active}, false)
+		}
+		return applies
+	})
+}
+
+// Keep history already received from the owner and use the local log to fill the
+// disconnected tail. Preserve historical positions and retire incomplete streams by ID.
+func mergeDisconnectedCodexMessages(current, messages []M) []M {
+	if len(messages) == 0 {
+		return nil
+	}
+	positions := make(map[string]int, len(current))
+	var latest float64
+	for i, entry := range current {
+		positions[S(entry, "id")] = i
+		if S(entry, "parent") == "" && isTimelineMessage(entry) {
+			latest = max(latest, N(entry, "ts"))
+		}
+	}
+	var merged []M
+	for _, message := range messages {
+		id := S(message, "id")
+		position, exists := positions[id]
+		if exists {
+			entries := current
+			if merged != nil {
+				entries = merged
+			}
+			prior := entries[position]
+			if S(prior, "parent") != "" || !B(prior, "streaming") || !isTimelineMessage(prior) {
+				continue
+			}
+			message = clone(message)
+			message["ts"] = prior["ts"]
+		} else if N(message, "ts") < latest {
+			continue
+		}
+		if merged == nil {
+			merged = slices.Clone(current)
+		}
+		storeLimitEntry(message)
+		if exists {
+			entry := clone(merged[position])
+			providerMerge(entry, message)
+			merged[position] = entry
+		} else {
+			positions[id] = len(merged)
+			merged = append(merged, message)
+		}
+	}
+	if merged != nil {
+		return trimTimeline(merged, storeMaxEntries)
+	}
+	return nil
+}
+
 func (p *nativeProvider) codexAgentRollout(thread string, items bool) codexAgentRollout {
+	return p.readCodexRollout(thread, items, "")
+}
+
+func (p *nativeProvider) readCodexRollout(thread string, items bool, id string) codexAgentRollout {
 	if !desktopThreadID.MatchString(thread) {
 		return codexAgentRollout{}
 	}
@@ -56,16 +266,23 @@ func (p *nativeProvider) codexAgentRollout(thread string, items bool) codexAgent
 	if cache.records == nil {
 		cache.records = map[string]*codexAgentRollout{}
 	}
+	// A poll can visit more than 512 threads. Evicting the entire working set
+	// turns every subsequent pass into a cold scan of all their rollouts.
+	now := time.Now()
+	if len(cache.records) >= 512 && !now.Before(cache.nextPrune) {
+		cache.nextPrune = now.Add(time.Minute)
+		stdmaps.DeleteFunc(cache.records, func(_ string, r *codexAgentRollout) bool {
+			return now.Sub(r.lastUsed) > time.Minute
+		})
+	}
 	r := cache.records[thread]
 	if r == nil {
-		if len(cache.records) >= 512 {
-			clear(cache.records)
-		}
 		r = &codexAgentRollout{}
 		cache.records[thread] = r
 	}
+	r.lastUsed = now
 	if r.path == "" {
-		if time.Now().Before(r.missingUntil) {
+		if now.Before(r.missingUntil) {
 			return codexAgentRollout{}
 		}
 		r.path = analyticsPath("codex", thread)
@@ -79,17 +296,35 @@ func (p *nativeProvider) codexAgentRollout(thread string, items bool) codexAgent
 		delete(cache.records, thread)
 		return codexAgentRollout{}
 	}
-	replaced := r.file == nil || logFileChanged(r.file, info, r.file.Size(), true)
+	// Inherited history can exceed the header window. Don't rescan it on
+	// every poll or expose a partial header as a valid child or root.
+	if prev := r.rejectedHeader; prev != nil && prev.Size() == info.Size() && !logFileChanged(prev, info, prev.Size(), true) {
+		return codexAgentRollout{}
+	}
+	initial := r.file == nil
+	if initial && id != "" && !items {
+		p.restoreIdleRollout(id, r, info)
+	}
+	// Agent projections, pending imports and other sessions still need the
+	// complete window. The saved cursor only covers one disconnected root.
+	full := r.coveredID != "" && (items || r.coveredID != id)
+	replaced := r.file == nil || full || logFileChanged(r.file, info, r.file.Size(), true)
 	needItems := items && !r.wantItems
-	if replaced || needItems || info.Size() > r.file.Size() {
+	if replaced || needItems || info.Size() > r.file.Size() || initial && info.Size() > r.offset {
 		f, err := os.Open(r.path)
 		if err != nil {
+			if initial {
+				delete(cache.records, thread)
+			}
 			return codexAgentRollout{}
 		}
 		defer f.Close()
 		if replaced || needItems {
-			*r = codexAgentRollout{path: r.path, wantItems: r.wantItems || items}
-			if !r.readHeader(f, thread) {
+			*r = codexAgentRollout{path: r.path, lastUsed: now, wantItems: r.wantItems || items}
+			if ok, err := r.readHeader(f, thread); !ok {
+				if err == nil || err == io.EOF {
+					r.rejectedHeader = info
+				}
 				return codexAgentRollout{}
 			}
 		}
@@ -97,20 +332,20 @@ func (p *nativeProvider) codexAgentRollout(thread string, items bool) codexAgent
 		r.file = info
 	}
 	snapshot := *r
-	if items {
+	if items || id != "" {
 		snapshot.items = slices.Clone(r.items)
 	}
 	return snapshot
 }
 
-func (r *codexAgentRollout) readHeader(f *os.File, thread string) bool {
-	reader := bufio.NewReader(io.NewSectionReader(f, 0, codexRolloutHeaderLimit))
+func (r *codexAgentRollout) readHeader(f *os.File, thread string) (bool, error) {
+	reader := bufio.NewReaderSize(io.NewSectionReader(f, 0, codexRolloutHeaderLimit), 64<<10)
 	line, err := reader.ReadBytes('\n')
 	var envelope codexRolloutLine
 	var header M
 	if err != nil || json.Unmarshal(line, &envelope) != nil || envelope.Type != "session_meta" ||
 		json.Unmarshal(envelope.Payload, &header) != nil || S(header, "id") != thread {
-		return false
+		return false, err
 	}
 	spawn := providerMap(providerMap(providerMap(header["source"])["subagent"])["thread_spawn"])
 	r.parent = S(spawn, "parent_thread_id")
@@ -126,15 +361,19 @@ func (r *codexAgentRollout) readHeader(f *os.File, thread string) bool {
 	for ordinal := 1; ordinal < int(N(header, "subagent_history_start_ordinal")); ordinal++ {
 		_, length, err := readSmallLogLine(reader)
 		if err != nil {
-			return false
+			return false, err
 		}
 		r.offset += length
 	}
-	return true
+	return true, nil
 }
 
 func (r *codexAgentRollout) readEvents(f *os.File, end int64, thread string) {
-	offset := max(r.offset, end-codexRolloutReadLimit)
+	limit := int64(codexRolloutReadLimit)
+	if r.wantItems && r.parent == "" {
+		limit = codexRootRolloutLimit
+	}
+	offset := max(r.offset, end-limit)
 	reader := bufio.NewReader(io.NewSectionReader(f, offset, end-offset))
 	if offset > r.offset {
 		_, length, err := readSmallLogLine(reader)
@@ -152,28 +391,32 @@ func (r *codexAgentRollout) readEvents(f *os.File, end int64, thread string) {
 }
 
 func (r *codexAgentRollout) readEvent(thread string, raw []byte) {
-	var line codexRolloutLine
-	var d struct {
-		Type      string          `json:"type"`
-		Thread    string          `json:"thread_id"`
-		Turn      string          `json:"turn_id"`
-		Item      json.RawMessage `json:"item"`
-		Started   int64           `json:"started_at_ms"`
-		Name      string          `json:"name"`
-		Namespace string          `json:"namespace"`
-		Call      string          `json:"call_id"`
-		Arguments string          `json:"arguments"`
-		Output    string          `json:"output"`
+	var line struct {
+		Type      string    `json:"type"`
+		Timestamp time.Time `json:"timestamp"`
+		Payload   struct {
+			Type      string `json:"type"`
+			Thread    string `json:"thread_id"`
+			Turn      string `json:"turn_id"`
+			Started   int64  `json:"started_at_ms"`
+			Name      string `json:"name"`
+			Namespace string `json:"namespace"`
+			Call      string `json:"call_id"`
+			Item      struct {
+				Type string `json:"type"`
+			} `json:"item"`
+		} `json:"payload"`
 	}
-	if json.Unmarshal(raw, &line) != nil || line.Timestamp.IsZero() || json.Unmarshal(line.Payload, &d) != nil ||
-		d.Thread != "" && d.Thread != thread {
+	if json.Unmarshal(raw, &line) != nil || line.Timestamp.IsZero() ||
+		line.Payload.Thread != "" && line.Payload.Thread != thread {
 		return
 	}
+	d := line.Payload
 	at := line.Timestamp.UnixMilli()
 	if line.Type == "response_item" && r.parent == "" {
 		switch d.Type {
 		case "function_call":
-			if d.Namespace == "collaboration" && d.Name == "list_agents" && strings.TrimSpace(d.Arguments) == "{}" {
+			if d.Namespace == "collaboration" && d.Name == "list_agents" && strings.TrimSpace(codexRolloutListValue(raw, false)) == "{}" {
 				if len(r.listCalls) >= 16 || r.listCalls == nil {
 					r.listCalls = map[string]bool{}
 				}
@@ -182,7 +425,7 @@ func (r *codexAgentRollout) readEvent(thread string, raw []byte) {
 		case "function_call_output":
 			if r.listCalls[d.Call] {
 				delete(r.listCalls, d.Call)
-				r.readAgentList(d.Output, at)
+				r.readAgentList(codexRolloutListValue(raw, true), at)
 			}
 		}
 		return
@@ -209,8 +452,8 @@ func (r *codexAgentRollout) readEvent(thread string, raw []byte) {
 		if d.Thread != thread {
 			return
 		}
-		if r.wantItems && r.parent != "" {
-			if item := codexRolloutThreadItem(d.Item, max(d.Started, 0), at); item != nil {
+		if r.wantItems && (r.parent != "" || d.Type == "item_completed" && codexRolloutChatItem(d.Item.Type)) {
+			if item := codexRolloutThreadItem(raw, max(d.Started, 0), at); item != nil {
 				if S(item, "type") == "subAgentActivity" && codexAgentActivityChild(item, thread, r.parent, codexAgentPath(r.agentPath), false) == "" {
 					break
 				}
@@ -225,6 +468,26 @@ func (r *codexAgentRollout) readEvent(thread string, raw []byte) {
 		return
 	}
 	r.lastActivity = max(r.lastActivity, at)
+}
+
+func codexRolloutChatItem(kind string) bool {
+	return kind == "UserMessage" || kind == "AgentMessage" || kind == "Plan"
+}
+
+func codexRolloutListValue(raw []byte, output bool) string {
+	var row struct {
+		Payload struct {
+			Arguments string `json:"arguments"`
+			Output    string `json:"output"`
+		} `json:"payload"`
+	}
+	if json.Unmarshal(raw, &row) != nil {
+		return ""
+	}
+	if output {
+		return row.Payload.Output
+	}
+	return row.Payload.Arguments
 }
 
 func (r *codexAgentRollout) readAgentList(raw string, at int64) {
@@ -249,11 +512,16 @@ func (r *codexAgentRollout) readAgentList(raw string, at int64) {
 	}
 }
 
-func codexRolloutThreadItem(raw json.RawMessage, started, fallback int64) M {
-	var item M
-	if json.Unmarshal(raw, &item) != nil || S(item, "id") == "" {
+func codexRolloutThreadItem(raw []byte, started, fallback int64) M {
+	var row struct {
+		Payload struct {
+			Item M `json:"item"`
+		} `json:"payload"`
+	}
+	if json.Unmarshal(raw, &row) != nil || S(row.Payload.Item, "id") == "" {
 		return nil
 	}
+	item := row.Payload.Item
 	kind := S(item, "type")
 	switch kind {
 	case "AgentMessage", "UserMessage", "Plan", "ContextCompaction", "McpToolCall", "DynamicToolCall", "ImageGeneration", "FileChange", "CommandExecution", "Reasoning", "Extension", "WebSearch", "ImageView", "SubAgentActivity":
@@ -351,11 +619,13 @@ func codexAgentItemStatusAt(item M) int64 {
 }
 
 func (s *Store) patchCodexAgentCard(sid, card, thread, status, name string, at int64, queried bool) {
-	s.editRecord(sid, func(rec *Record) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if rec := s.records[sid]; rec != nil {
 		if B(rec.Info, "archived") || S(rec.Info, "provider") != "codex" {
 			return
 		}
-		entry := codexAgentCard(rec.Entries, card)
+		entry := codexAgentCard(s.agentCardRowsLocked(sid, rec), card)
 		if entry == nil {
 			return
 		}
@@ -379,10 +649,17 @@ func (s *Store) patchCodexAgentCard(sid, card, thread, status, name string, at i
 				patch["codexAgentStatusAt"] = at
 			}
 		}
-		if len(patch) != 0 {
+		if len(patch) != 0 && s.loadTimelineLocked(sid) == nil {
 			s.patchEntryLocked(sid, rec, card, patch, "")
 		}
-	})
+	}
+}
+
+func (s *Store) agentCardRowsLocked(id string, rec *Record) []M {
+	if s.page.id == id && s.deferred[id] != nil {
+		return s.page.entries
+	}
+	return rec.Entries
 }
 
 func (p *nativeProvider) refreshCodexAgentCards(ctx context.Context) {
@@ -393,7 +670,7 @@ func (p *nativeProvider) refreshCodexAgentCards(ctx context.Context) {
 		if S(rec.Info, "provider") != "codex" || B(rec.Info, "archived") || analyticsSessionID(rec.Info) == "" {
 			continue
 		}
-		for _, entry := range rec.Entries {
+		for _, entry := range p.store.agentCardRowsLocked(sid, rec) {
 			if !isCodexAgentCard(entry) {
 				continue
 			}

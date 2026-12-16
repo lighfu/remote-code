@@ -74,6 +74,7 @@
     <string name="desktop_touchpad">タッチパッド</string>
     <string name="desktop_direct">直接タッチ</string>
     <string name="desktop_pointer_speed">ポインターの移動速度</string>
+    <string name="desktop_pointer_glide">ポインターの慣性移動</string>
     <string name="desktop_upgrade_options">タッチパッド・キャプチャー方式・コーデック・クリップボード同期を使うには、PC のサーバーを更新してください。</string>
     <string name="desktop_zoom">表示倍率</string>
     <string name="desktop_zoom_in">拡大</string>
@@ -106,4 +107,5 @@
     <string name="desktop_clipboard_error">クリップボードを同期できませんでした。</string>
     <string name="desktop_connection_reduced">接続が回復するまで、一時的に画質を下げています。</string>
     <string name="desktop_paused">Windows デスクトップが操作できる状態に戻ると、自動で再開します。</string>
+    <string name="desktop_double_pointer_speed">ポインターの速度を2倍にする</string>
 </resources>
