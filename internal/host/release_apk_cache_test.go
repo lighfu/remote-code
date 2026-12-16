@@ -15,7 +15,12 @@ func TestAPKDigestRestartCache(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			a := &App{DataDir: t.TempDir(), Config: Config{Token: NewID()}}
-			dir := t.TempDir()
+			// Windows runners can use a short alias for TEMP. The digest cache
+			// requires a canonical APK directory, just like the installed app.
+			dir, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
 			path, pointer := filepath.Join(dir, name), filepath.Join(dir, "metadata.json")
 			data := bytes.Repeat([]byte("a"), 8192)
 			want := fileDigest(data)
